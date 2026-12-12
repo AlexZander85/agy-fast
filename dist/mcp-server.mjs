@@ -24092,6 +24092,7 @@ var MANIFEST_SKIP_SUBDIRS_LOWER = new Set(
     ...SNAPSHOT_COLLAPSE_DIRS
   ].map((d) => d.toLowerCase())
 );
+var SNAPSHOT_IGNORE_MAX_BYTES = 64 * 1024;
 
 // src/utils/session-workspace.ts
 function canonicalizeDirSync(dirPath) {

@@ -1956,4 +1956,69 @@ describe("session-start hook", () => {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("filters gitignored Layout entries (root + nested) and emits compact Workspaces/Paths anchor", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-snap-ws-ig-"));
+    try {
+      await fs.mkdir(path.join(tmpDir, "packages", "core"), { recursive: true });
+      await fs.mkdir(path.join(tmpDir, "packages", "ui"), { recursive: true });
+      await fs.mkdir(path.join(tmpDir, "video", "research"), { recursive: true });
+      await fs.mkdir(path.join(tmpDir, "video", "src"), { recursive: true });
+      await fs.mkdir(path.join(tmpDir, "smm", "research"), { recursive: true });
+      await fs.mkdir(path.join(tmpDir, "smm", "posts"), { recursive: true });
+      await fs.mkdir(path.join(tmpDir, "ignored_root_dir"), { recursive: true });
+
+      await fs.writeFile(
+        path.join(tmpDir, ".gitignore"),
+        ["/ignored_root_dir/", "/video/research/", "*.exe"].join("\n") + "\n",
+        "utf8",
+      );
+      await fs.writeFile(path.join(tmpDir, "smm", ".gitignore"), "/research/\n", "utf8");
+      await fs.writeFile(path.join(tmpDir, "tool.exe"), "bin", "utf8");
+      await fs.writeFile(path.join(tmpDir, "video", "src", "main.ts"), "export const v = 1;\n", "utf8");
+      await fs.writeFile(path.join(tmpDir, "smm", "AGENTS.md"), "# smm rules\n", "utf8");
+      await fs.writeFile(
+        path.join(tmpDir, "package.json"),
+        JSON.stringify({
+          name: "mono-snap",
+          type: "module",
+          workspaces: ["packages/*"],
+        }),
+        "utf8",
+      );
+      await fs.writeFile(
+        path.join(tmpDir, "packages", "core", "package.json"),
+        JSON.stringify({ name: "@acme/core" }),
+        "utf8",
+      );
+      await fs.writeFile(
+        path.join(tmpDir, "packages", "ui", "package.json"),
+        JSON.stringify({ name: "@acme/ui" }),
+        "utf8",
+      );
+      await fs.writeFile(
+        path.join(tmpDir, "tsconfig.json"),
+        '{\n  // jsonc\n  "compilerOptions": { "paths": { "@web/*": ["apps/web/*"], "@shared": ["packages/core/index.ts"] } }\n}\n',
+        "utf8",
+      );
+
+      const snap = await buildWorkspaceSnapshot(tmpDir, { scanTimeoutMs: 5000 });
+      assert.ok(snap);
+      assert.ok(Buffer.byteLength(snap, "utf8") <= 1500);
+      assert.match(
+        snap,
+        /^Workspaces: packages\/\* \(2 pkgs, @acme\/\*\) \| Paths: @web\/\*, @shared$/m,
+      );
+      assert.match(snap, /Rules: smm\/AGENTS\.md/);
+      const layoutBlock = snap.slice(snap.indexOf("Layout (2 levels):"));
+      assert.doesNotMatch(layoutBlock, /ignored_root_dir/);
+      assert.doesNotMatch(layoutBlock, /tool\.exe/);
+      assert.doesNotMatch(layoutBlock, /research\//);
+      assert.match(layoutBlock, /video\/ \(src\/\)/);
+      assert.match(layoutBlock, /smm\/ \(posts\//);
+      assert.match(layoutBlock, /\.gitignore/);
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
 });
