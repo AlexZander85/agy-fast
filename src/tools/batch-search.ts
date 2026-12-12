@@ -30,6 +30,7 @@ import {
   type TextFileEncoding,
   type WalkDirEntry,
 } from "../utils/fs-utils.js";
+import type { GitignoreRule } from "../utils/gitignore.js";
 import {
   computeWaterFillBudgets,
   DEFAULT_INLINE_MAX_BYTES,
@@ -94,6 +95,7 @@ interface QueryBudgetContext {
   walkTimeoutMs: number;
   walkMaxDirs: number;
   dirCache?: Map<string, Promise<WalkDirEntry[] | null>>;
+  ignoreCache?: Map<string, Promise<GitignoreRule[]>>;
 }
 
 function getRemainingMs(deadline: number): number {
@@ -1746,6 +1748,8 @@ async function runTextOrRegexWithNode(
       timeoutMs: walkRemainingMs,
       maxDirs: budget.walkMaxDirs,
       dirCache: budget.dirCache,
+      respectGitignore: true,
+      ignoreCache: budget.ignoreCache,
     });
     discoveryTruncated = walked.truncated;
     if (walked.timedOut || walked.dirsTruncated) {
@@ -2131,6 +2135,8 @@ async function runGlobQuery(
     timeoutMs: walkRemainingMs,
     maxDirs: budget.walkMaxDirs,
     dirCache: budget.dirCache,
+    respectGitignore: true,
+    ignoreCache: budget.ignoreCache,
     fileFilter: (relPosix) => {
       if (!matchesType(relPosix)) return false;
       if (matcher.test(relPosix)) return true;
@@ -2162,6 +2168,8 @@ async function runGlobQuery(
       timeoutMs: fallbackRemainingMs,
       maxDirs: budget.walkMaxDirs,
       dirCache: budget.dirCache,
+      respectGitignore: true,
+      ignoreCache: budget.ignoreCache,
       fileFilter: (relPosix) => {
         if (!matchesType(relPosix)) return false;
         const base = relPosix.split("/").pop() ?? relPosix;
@@ -2228,6 +2236,8 @@ async function runFuzzyQuery(
         timeoutMs: walkRemainingMs,
         maxDirs: budget.walkMaxDirs,
         dirCache: budget.dirCache,
+        respectGitignore: true,
+        ignoreCache: budget.ignoreCache,
       });
   if (
     !isFileTarget &&
@@ -3651,6 +3661,9 @@ export async function runBatchSearch(
     walkMaxDirs,
     ...(walkQueryCount >= 2 || hasGlobFallbackCandidate
       ? { dirCache: new Map<string, Promise<WalkDirEntry[] | null>>() }
+      : {}),
+    ...(walkQueryCount >= 1
+      ? { ignoreCache: new Map<string, Promise<GitignoreRule[]>>() }
       : {}),
   };
 

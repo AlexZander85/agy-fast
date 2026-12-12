@@ -872,6 +872,9 @@ import os3 from "node:os";
 import path3 from "node:path";
 import { performance } from "node:perf_hooks";
 
+// src/utils/gitignore.ts
+var MAX_IGNORE_FILE_BYTES = 256 * 1024;
+
 // src/utils/fs-utils.ts
 var DEFAULT_IGNORE_DIRS = /* @__PURE__ */ new Set([
   ".git",
