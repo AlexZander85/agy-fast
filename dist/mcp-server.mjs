@@ -3,7 +3,8 @@
 
 
 // src/cli-runner.ts
-import { promises as fs12 } from "node:fs";
+import { promises as fs13 } from "node:fs";
+import path14 from "node:path";
 
 // src/tools/apply-edits.ts
 import { isUtf8 } from "node:buffer";
@@ -21560,6 +21561,1058 @@ function clampInt2(val, min, max, fallback) {
   return Math.max(min, Math.min(max, Math.trunc(num)));
 }
 
+// src/utils/media-compress.ts
+import { spawn as spawn2 } from "node:child_process";
+import crypto2 from "node:crypto";
+import fsSync, { promises as fs12 } from "node:fs";
+import os4 from "node:os";
+import path13 from "node:path";
+var DEFAULT_MAX_EDGE = 1280;
+var DEFAULT_MIN_IMAGE_BYTES = 180 * 1024;
+var DEFAULT_MIN_VIDEO_BYTES = 1572864;
+var DEFAULT_MIN_AUDIO_BYTES = 512 * 1024;
+var DEFAULT_VIDEO_FPS = 1;
+var DEFAULT_VIDEO_CRF = 30;
+var DEFAULT_JPEG_QUALITY = 80;
+var DEFAULT_WEBP_QUALITY = 78;
+var DEFAULT_AUDIO_BITRATE_KBPS = 32;
+var DEFAULT_TIMEOUT_MS = 18e3;
+var MAX_MEDIA_INPUT_BYTES = 100 * 1024 * 1024;
+var MAX_IMAGE_DIMENSION = 16384;
+var MAX_IMAGE_PIXELS = 8e7;
+var MIN_SAVINGS_RATIO = 0.1;
+var MIN_SAVINGS_BYTES = 4096;
+var MEDIA_CONFIG_MAX_BYTES = 64 * 1024;
+var IMAGE_EXTS = /* @__PURE__ */ new Set([".png", ".jpg", ".jpeg", ".webp"]);
+var VIDEO_EXTS = /* @__PURE__ */ new Set([".mp4", ".mov", ".webm", ".mkv"]);
+var AUDIO_EXTS = /* @__PURE__ */ new Set([".wav", ".mp3", ".m4a", ".ogg", ".flac"]);
+var PNG_MAGIC = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+function classifyUploadedMediaFile(filePath) {
+  const ext = path13.extname(filePath).toLowerCase();
+  if (IMAGE_EXTS.has(ext)) return "image";
+  if (VIDEO_EXTS.has(ext)) return "video";
+  if (AUDIO_EXTS.has(ext)) return "audio";
+  return null;
+}
+function isJpegSofMarker(marker) {
+  return marker >= 192 && marker <= 207 && marker !== 196 && marker !== 200 && marker !== 204;
+}
+function inspectRasterImageHeader(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 10) return null;
+  if (buf.length >= 24 && buf.subarray(0, 8).equals(PNG_MAGIC) && buf.toString("ascii", 12, 16) === "IHDR") {
+    const ihdrLen = buf.readUInt32BE(8);
+    if (ihdrLen < 13) return null;
+    const width = buf.readUInt32BE(16);
+    const height = buf.readUInt32BE(20);
+    if (width > 0 && height > 0) {
+      return { format: "png", width, height };
+    }
+    return null;
+  }
+  if (buf[0] === 255 && buf[1] === 216) {
+    let offset = 2;
+    while (offset < buf.length) {
+      while (offset < buf.length && buf[offset] !== 255) {
+        offset++;
+      }
+      while (offset < buf.length && buf[offset] === 255) {
+        offset++;
+      }
+      if (offset >= buf.length) break;
+      const marker = buf[offset++];
+      if (marker === 217 || marker === 218) break;
+      if (marker === 0 || marker === 1 || marker >= 208 && marker <= 216) {
+        continue;
+      }
+      if (offset + 2 > buf.length) break;
+      const segLen = buf.readUInt16BE(offset);
+      if (segLen < 2) return null;
+      if (isJpegSofMarker(marker)) {
+        if (segLen < 7 || offset + 7 > buf.length) return null;
+        const height = buf.readUInt16BE(offset + 3);
+        const width = buf.readUInt16BE(offset + 5);
+        if (width > 0 && height > 0) {
+          return { format: "jpeg", width, height };
+        }
+        return null;
+      }
+      offset += segLen;
+    }
+    return null;
+  }
+  if (buf.length >= 20 && buf.toString("ascii", 0, 4) === "RIFF" && buf.toString("ascii", 8, 12) === "WEBP") {
+    const chunkType = buf.toString("ascii", 12, 16);
+    if (chunkType === "VP8 " && buf.length >= 30) {
+      if (buf[23] === 157 && buf[24] === 1 && buf[25] === 42) {
+        const width = buf.readUInt16LE(26) & 16383;
+        const height = buf.readUInt16LE(28) & 16383;
+        if (width > 0 && height > 0) {
+          return { format: "webp", width, height };
+        }
+      }
+      return null;
+    }
+    if (chunkType === "VP8L" && buf.length >= 25) {
+      if (buf[20] === 47) {
+        const bits = buf.readUInt32LE(21);
+        const width = (bits & 16383) + 1;
+        const height = (bits >> 14 & 16383) + 1;
+        if (width > 0 && height > 0) {
+          return { format: "webp", width, height };
+        }
+      }
+      return null;
+    }
+    if (chunkType === "VP8X" && buf.length >= 30) {
+      const width = 1 + (buf[24] | buf[25] << 8 | buf[26] << 16);
+      const height = 1 + (buf[27] | buf[28] << 8 | buf[29] << 16);
+      if (width > 0 && height > 0) {
+        return { format: "webp", width, height };
+      }
+      return null;
+    }
+    return null;
+  }
+  if (buf.length >= 10) {
+    const sig = buf.toString("ascii", 0, 6);
+    if (sig === "GIF87a" || sig === "GIF89a") {
+      const width = buf.readUInt16LE(6);
+      const height = buf.readUInt16LE(8);
+      if (width > 0 && height > 0) {
+        return { format: "gif", width, height };
+      }
+      return null;
+    }
+  }
+  if (buf.length >= 22 && buf[0] === 66 && buf[1] === 77) {
+    const dibSize = buf.readUInt32LE(14);
+    if (dibSize === 12) {
+      const width = buf.readUInt16LE(18);
+      const height = buf.readUInt16LE(20);
+      if (width > 0 && height > 0) {
+        return { format: "bmp", width, height };
+      }
+      return null;
+    }
+    if (dibSize >= 40 && buf.length >= 26) {
+      const width = Math.abs(buf.readInt32LE(18));
+      const height = Math.abs(buf.readInt32LE(22));
+      if (width > 0 && height > 0) {
+        return { format: "bmp", width, height };
+      }
+      return null;
+    }
+    return null;
+  }
+  return null;
+}
+function extMatchesImageHeader(ext, hdr) {
+  if (!hdr) return false;
+  const raw = ext.trim().toLowerCase();
+  if (!raw) return false;
+  const normalized = raw.startsWith(".") ? raw : `.${raw}`;
+  if (normalized === ".png") return hdr.format === "png";
+  if (normalized === ".jpg" || normalized === ".jpeg") return hdr.format === "jpeg";
+  if (normalized === ".webp") return hdr.format === "webp";
+  if (normalized === ".gif") return hdr.format === "gif";
+  if (normalized === ".bmp") return hdr.format === "bmp";
+  return false;
+}
+function extMatchesContainerHeader(ext, buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 4) return false;
+  const norm = ext.toLowerCase();
+  if (norm === ".mp4" || norm === ".mov" || norm === ".m4a") {
+    if (buf.length < 8) return false;
+    const box = buf.toString("ascii", 4, 8);
+    return box === "ftyp" || box === "moov" || box === "mdat" || box === "wide" || box === "free";
+  }
+  if (norm === ".webm" || norm === ".mkv") {
+    return buf[0] === 26 && buf[1] === 69 && buf[2] === 223 && buf[3] === 163;
+  }
+  if (norm === ".wav") {
+    return buf.length >= 12 && buf.toString("ascii", 0, 4) === "RIFF" && buf.toString("ascii", 8, 12) === "WAVE";
+  }
+  if (norm === ".flac") {
+    return buf.toString("ascii", 0, 4) === "fLaC";
+  }
+  if (norm === ".ogg") {
+    return buf.toString("ascii", 0, 4) === "OggS";
+  }
+  if (norm === ".mp3") {
+    if (buf.toString("ascii", 0, 3) === "ID3") return true;
+    return buf[0] === 255 && (buf[1] & 224) === 224;
+  }
+  return false;
+}
+async function readHeadBytes(filePath, maxBytes) {
+  const fh = await fs12.open(filePath, "r");
+  try {
+    const st = await fh.stat();
+    const len = Math.min(st.size, maxBytes);
+    if (len <= 0) return Buffer.alloc(0);
+    const buf = Buffer.allocUnsafe(len);
+    let offset = 0;
+    while (offset < len) {
+      const { bytesRead } = await fh.read(buf, offset, len - offset, offset);
+      if (bytesRead <= 0) break;
+      offset += bytesRead;
+    }
+    return offset === len ? buf : buf.subarray(0, offset);
+  } finally {
+    await fh.close();
+  }
+}
+async function readImageHeaderFromFile(filePath) {
+  const head = await readHeadBytes(filePath, 65536);
+  const hdr = inspectRasterImageHeader(head);
+  if (hdr) return hdr;
+  if (head.length === 65536 && head[0] === 255 && head[1] === 216) {
+    const larger = await readHeadBytes(filePath, 262144);
+    return inspectRasterImageHeader(larger);
+  }
+  return null;
+}
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+function isRetryableWindowsRenameError(err) {
+  const code = err?.code;
+  return code === "EPERM" || code === "EACCES" || code === "EBUSY";
+}
+async function replaceFileInPlaceSafe(targetPath, tmpPath) {
+  const tmpStat = await fs12.stat(tmpPath);
+  if (!tmpStat.isFile() || tmpStat.size <= 0) {
+    throw new Error("Replacement temp file is missing or empty.");
+  }
+  const targetDir = path13.dirname(targetPath);
+  const tmpDir = path13.dirname(tmpPath);
+  const sameDir = process.platform === "win32" || process.platform === "darwin" ? path13.resolve(targetDir).toLowerCase() === path13.resolve(tmpDir).toLowerCase() : path13.resolve(targetDir) === path13.resolve(tmpDir);
+  const rand = crypto2.randomBytes(4).toString("hex");
+  const ext = path13.extname(targetPath);
+  let swapSource = tmpPath;
+  let stagedSibling = null;
+  if (!sameDir) {
+    stagedSibling = path13.join(targetDir, `.agy-media-swap-${process.pid}-${rand}${ext}`);
+    await fs12.copyFile(tmpPath, stagedSibling);
+    swapSource = stagedSibling;
+  }
+  const retryDelays = [25, 60, 120];
+  let lastErr = null;
+  let swapped = false;
+  try {
+    for (let attempt = 0; attempt <= retryDelays.length; attempt++) {
+      try {
+        await fs12.rename(swapSource, targetPath);
+        swapped = true;
+        break;
+      } catch (err) {
+        lastErr = err;
+        if (!isRetryableWindowsRenameError(err) || attempt === retryDelays.length) {
+          break;
+        }
+        await sleep(retryDelays[attempt]);
+      }
+    }
+    if (!swapped && isRetryableWindowsRenameError(lastErr)) {
+      const bakPath = path13.join(targetDir, `.agy-media-bak-${process.pid}-${rand}${ext}`);
+      let movedTargetToBak = false;
+      try {
+        await fs12.rename(targetPath, bakPath);
+        movedTargetToBak = true;
+        await fs12.rename(swapSource, targetPath);
+        swapped = true;
+        await fs12.rm(bakPath, { force: true }).catch(() => {
+        });
+      } catch (backupErr) {
+        if (movedTargetToBak) {
+          await fs12.rename(bakPath, targetPath).catch(() => {
+          });
+        }
+        throw backupErr;
+      }
+    }
+    if (!swapped) {
+      throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
+    }
+    if (stagedSibling) {
+      await fs12.rm(tmpPath, { force: true }).catch(() => {
+      });
+    }
+  } catch (err) {
+    if (stagedSibling) {
+      await fs12.rm(stagedSibling, { force: true }).catch(() => {
+      });
+    }
+    throw err;
+  }
+}
+function runSubprocess(bin, args, timeoutMs, extraEnv) {
+  return new Promise((resolve) => {
+    let settled = false;
+    let timedOut = false;
+    let stderr = "";
+    const finish = (res) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(res);
+    };
+    let child;
+    try {
+      child = spawn2(bin, args, {
+        stdio: ["ignore", "ignore", "pipe"],
+        windowsHide: true,
+        shell: false,
+        env: extraEnv ? { ...process.env, ...extraEnv } : process.env
+      });
+    } catch (err) {
+      const code = err?.code;
+      finish({
+        ok: false,
+        code: null,
+        enoent: code === "ENOENT",
+        timedOut: false,
+        stderr: err instanceof Error ? err.message : String(err)
+      });
+      return;
+    }
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        child.kill("SIGKILL");
+      } catch {
+      }
+    }, Math.max(500, timeoutMs));
+    timer.unref();
+    child.stderr?.on("data", (chunk) => {
+      if (stderr.length < 2048) {
+        stderr += typeof chunk === "string" ? chunk : chunk.toString("utf8");
+      }
+    });
+    child.on("error", (err) => {
+      const code = err?.code;
+      finish({
+        ok: false,
+        code: null,
+        enoent: code === "ENOENT",
+        timedOut,
+        stderr: err.message
+      });
+    });
+    child.on("close", (code) => {
+      finish({
+        ok: !timedOut && code === 0,
+        code,
+        enoent: false,
+        timedOut,
+        stderr
+      });
+    });
+  });
+}
+function passesAntiBloatGuard(origSize, newSize, minSavingsRatio, minSavingsBytes) {
+  return newSize > 0 && newSize < origSize * (1 - minSavingsRatio) && origSize - newSize >= minSavingsBytes;
+}
+function computeTargetDimensions(width, height, maxEdge) {
+  const longest = Math.max(width, height);
+  if (longest <= maxEdge) {
+    return { targetWidth: width, targetHeight: height, needsResize: false };
+  }
+  const scale = maxEdge / longest;
+  return {
+    targetWidth: Math.max(1, Math.round(width * scale)),
+    targetHeight: Math.max(1, Math.round(height * scale)),
+    needsResize: true
+  };
+}
+function jpegQualityToFfmpegQv(quality) {
+  const clamped = Math.max(10, Math.min(100, Math.round(quality)));
+  const qv = Math.max(2, Math.min(31, Math.round(2 + (100 - clamped) / 90 * 26)));
+  return String(qv);
+}
+async function encodeImageWithFfmpeg(params) {
+  const {
+    inputPath,
+    outputPath,
+    format,
+    targetWidth,
+    targetHeight,
+    needsResize,
+    jpegQuality,
+    webpQuality,
+    timeoutMs,
+    origSize,
+    minSavingsRatio,
+    minSavingsBytes,
+    ext
+  } = params;
+  const scaleFilter = needsResize ? `scale=${targetWidth}:${targetHeight}:flags=lanczos` : "";
+  if (format === "png") {
+    const palettePrefix = scaleFilter ? `${scaleFilter},` : "";
+    const paletteArgs = [
+      "-y",
+      "-v",
+      "error",
+      "-i",
+      inputPath,
+      "-filter_complex",
+      `[0:v]${palettePrefix}split[s0][s1];[s0]palettegen=max_colors=256:reserve_transparent=1[p];[s1][p]paletteuse=dither=sierra2_4a:alpha_threshold=128`,
+      "-frames:v",
+      "1",
+      "-compression_level",
+      "9",
+      outputPath
+    ];
+    const pRes = await runSubprocess("ffmpeg", paletteArgs, timeoutMs);
+    if (pRes.enoent) {
+      return { engine: null, unavailable: true };
+    }
+    if (pRes.ok) {
+      const outStat = await fs12.stat(outputPath).catch(() => null);
+      if (outStat && outStat.size > 0) {
+        const outHdr = await readImageHeaderFromFile(outputPath);
+        if (extMatchesImageHeader(ext, outHdr) && passesAntiBloatGuard(origSize, outStat.size, minSavingsRatio, minSavingsBytes)) {
+          return { engine: "ffmpeg-png-palette", unavailable: false };
+        }
+      }
+    }
+    await fs12.rm(outputPath, { force: true }).catch(() => {
+    });
+    const stdArgs = [
+      "-y",
+      "-v",
+      "error",
+      "-i",
+      inputPath,
+      ...scaleFilter ? ["-vf", scaleFilter] : [],
+      "-frames:v",
+      "1",
+      "-compression_level",
+      "9",
+      outputPath
+    ];
+    const sRes = await runSubprocess("ffmpeg", stdArgs, timeoutMs);
+    if (sRes.enoent) return { engine: null, unavailable: true };
+    return { engine: sRes.ok ? "ffmpeg-png" : null, unavailable: false };
+  }
+  if (format === "jpeg") {
+    const args2 = [
+      "-y",
+      "-v",
+      "error",
+      "-i",
+      inputPath,
+      ...scaleFilter ? ["-vf", scaleFilter] : [],
+      "-frames:v",
+      "1",
+      "-q:v",
+      jpegQualityToFfmpegQv(jpegQuality),
+      outputPath
+    ];
+    const res2 = await runSubprocess("ffmpeg", args2, timeoutMs);
+    if (res2.enoent) return { engine: null, unavailable: true };
+    return { engine: res2.ok ? "ffmpeg-jpeg" : null, unavailable: false };
+  }
+  const args = [
+    "-y",
+    "-v",
+    "error",
+    "-i",
+    inputPath,
+    ...scaleFilter ? ["-vf", scaleFilter] : [],
+    "-frames:v",
+    "1",
+    "-c:v",
+    "libwebp",
+    "-quality",
+    String(Math.max(10, Math.min(100, Math.round(webpQuality)))),
+    "-compression_level",
+    "6",
+    outputPath
+  ];
+  const res = await runSubprocess("ffmpeg", args, timeoutMs);
+  if (res.enoent) return { engine: null, unavailable: true };
+  return { engine: res.ok ? "ffmpeg-webp" : null, unavailable: false };
+}
+var PYTHON_PILLOW_SCRIPT = [
+  "import sys",
+  "from PIL import Image",
+  "inp, out, fmt, tw, th, q = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), int(sys.argv[5]), int(sys.argv[6])",
+  "resample = getattr(getattr(Image, 'Resampling', Image), 'LANCZOS')",
+  "with Image.open(inp) as img:",
+  "    if img.size != (tw, th):",
+  "        img = img.resize((tw, th), resample)",
+  "    if fmt == 'png':",
+  "        try:",
+  "            if img.mode not in ('P', '1'):",
+  "                src = img.convert('RGBA') if 'A' in img.getbands() else img.convert('RGB')",
+  "                method = getattr(getattr(Image, 'Quantize', Image), 'FASTOCTREE', 2)",
+  "                img = src.quantize(colors=256, method=method)",
+  "        except Exception:",
+  "            pass",
+  "        img.save(out, format='PNG', optimize=True, compress_level=9)",
+  "    elif fmt == 'jpeg':",
+  "        if img.mode in ('RGBA', 'LA') or (img.mode == 'P' and 'transparency' in img.info):",
+  "            bg = Image.new('RGB', img.size, (255, 255, 255))",
+  "            rgba = img.convert('RGBA')",
+  "            bg.paste(rgba, mask=rgba.split()[-1])",
+  "            img = bg",
+  "        elif img.mode != 'RGB':",
+  "            img = img.convert('RGB')",
+  "        img.save(out, format='JPEG', quality=q, optimize=True, progressive=True)",
+  "    elif fmt == 'webp':",
+  "        img.save(out, format='WEBP', quality=q, method=6)",
+  "    else:",
+  "        sys.exit(2)"
+].join("\n");
+async function encodeImageWithPythonPillow(params) {
+  const candidates = params.platform === "win32" ? ["python", "python3"] : ["python3", "python"];
+  const args = [
+    "-c",
+    PYTHON_PILLOW_SCRIPT,
+    params.inputPath,
+    params.outputPath,
+    params.format,
+    String(params.targetWidth),
+    String(params.targetHeight),
+    String(Math.max(10, Math.min(100, Math.round(params.quality))))
+  ];
+  for (const pyBin of candidates) {
+    const res = await runSubprocess(pyBin, args, params.timeoutMs);
+    if (res.ok) return `pillow-${params.format}`;
+    if (!res.enoent) {
+      return null;
+    }
+  }
+  return null;
+}
+var WINDOWS_SYSTEM_DRAWING_PS = [
+  "$ErrorActionPreference = 'Stop'",
+  "Add-Type -AssemblyName System.Drawing",
+  "$inPath = $env:AGY_MEDIA_IN",
+  "$outPath = $env:AGY_MEDIA_OUT",
+  "$tw = [int]$env:AGY_MEDIA_W",
+  "$th = [int]$env:AGY_MEDIA_H",
+  "$fmt = $env:AGY_MEDIA_FMT",
+  "$q = [long]$env:AGY_MEDIA_Q",
+  "$img = [System.Drawing.Image]::FromFile($inPath)",
+  "$bmp = $null; $g = $null",
+  "try {",
+  "  $pf = if ($fmt -eq 'jpeg') { [System.Drawing.Imaging.PixelFormat]::Format24bppRgb } else { [System.Drawing.Imaging.PixelFormat]::Format32bppArgb }",
+  "  $bmp = New-Object System.Drawing.Bitmap($tw, $th, $pf)",
+  "  $g = [System.Drawing.Graphics]::FromImage($bmp)",
+  "  $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic",
+  "  $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::HighQuality",
+  "  $g.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality",
+  "  $g.CompositingQuality = [System.Drawing.Drawing2D.CompositingQuality]::HighQuality",
+  "  if ($fmt -eq 'jpeg') { $g.Clear([System.Drawing.Color]::White) }",
+  "  $g.DrawImage($img, 0, 0, $tw, $th)",
+  "  if ($fmt -eq 'png') {",
+  "    $bmp.Save($outPath, [System.Drawing.Imaging.ImageFormat]::Png)",
+  "  } elseif ($fmt -eq 'jpeg') {",
+  "    $codec = [System.Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object { $_.MimeType -eq 'image/jpeg' } | Select-Object -First 1",
+  "    $ep = New-Object System.Drawing.Imaging.EncoderParameters(1)",
+  "    $ep.Param[0] = New-Object System.Drawing.Imaging.EncoderParameter([System.Drawing.Imaging.Encoder]::Quality, $q)",
+  "    $bmp.Save($outPath, $codec, $ep)",
+  "    $ep.Dispose()",
+  "  } else { exit 2 }",
+  "} finally {",
+  "  if ($g) { $g.Dispose() }",
+  "  if ($bmp) { $bmp.Dispose() }",
+  "  if ($img) { $img.Dispose() }",
+  "}"
+].join("; ");
+async function encodeImageWithOsNative(params) {
+  if (params.format === "webp") return null;
+  if (params.platform === "win32") {
+    const sysRoot = process.env.SystemRoot || process.env.WINDIR || "";
+    const psBin = sysRoot ? path13.join(sysRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe") : "powershell.exe";
+    const bin = fsSync.existsSync(psBin) ? psBin : "powershell.exe";
+    const res = await runSubprocess(
+      bin,
+      ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", WINDOWS_SYSTEM_DRAWING_PS],
+      params.timeoutMs,
+      {
+        AGY_MEDIA_IN: params.inputPath,
+        AGY_MEDIA_OUT: params.outputPath,
+        AGY_MEDIA_W: String(params.targetWidth),
+        AGY_MEDIA_H: String(params.targetHeight),
+        AGY_MEDIA_FMT: params.format,
+        AGY_MEDIA_Q: String(Math.max(10, Math.min(100, Math.round(params.quality))))
+      }
+    );
+    return res.ok ? `win-system-drawing-${params.format}` : null;
+  }
+  if (params.platform === "darwin") {
+    const sipsArgs = [
+      "-z",
+      String(params.targetHeight),
+      String(params.targetWidth),
+      ...params.format === "jpeg" ? ["-s", "formatOptions", String(Math.max(10, Math.min(100, Math.round(params.quality))))] : [],
+      params.inputPath,
+      "--out",
+      params.outputPath
+    ];
+    const res = await runSubprocess("/usr/bin/sips", sipsArgs, params.timeoutMs);
+    return res.ok ? `macos-sips-${params.format}` : null;
+  }
+  return null;
+}
+async function encodeVideoWithFfmpeg(params) {
+  const safeFps = Number.isFinite(params.fps) && params.fps > 0 ? params.fps : DEFAULT_VIDEO_FPS;
+  const safeCrf = Number.isFinite(params.crf) && params.crf >= 0 && params.crf <= 51 ? Math.round(params.crf) : DEFAULT_VIDEO_CRF;
+  const safeEdge = Math.max(64, Math.round(params.maxEdge));
+  const vf = `fps=${safeFps},scale='min(${safeEdge},iw)':'min(${safeEdge},ih)':force_original_aspect_ratio=decrease,scale='max(2,trunc(iw/2)*2)':'max(2,trunc(ih/2)*2)'`;
+  const isWebm = params.ext === ".webm";
+  const videoCodecArgs = isWebm ? ["-c:v", "libvpx-vp9", "-crf", String(safeCrf), "-b:v", "0", "-deadline", "realtime", "-cpu-used", "6", "-pix_fmt", "yuv420p"] : [
+    "-c:v",
+    "libx264",
+    "-preset",
+    "veryfast",
+    "-crf",
+    String(safeCrf),
+    "-pix_fmt",
+    "yuv420p",
+    ...params.ext === ".mp4" || params.ext === ".mov" ? ["-movflags", "+faststart"] : []
+  ];
+  const audioCodecArgs = isWebm ? ["-c:a", "libopus", "-ac", "1", "-b:a", `${params.audioBitrateKbps}k`] : ["-c:a", "aac", "-ac", "1", "-b:a", `${params.audioBitrateKbps}k`];
+  const args = [
+    "-y",
+    "-v",
+    "error",
+    "-i",
+    params.inputPath,
+    "-map",
+    "0:v:0",
+    "-map",
+    "0:a:0?",
+    "-vf",
+    vf,
+    ...videoCodecArgs,
+    ...audioCodecArgs,
+    params.outputPath
+  ];
+  const res = await runSubprocess("ffmpeg", args, params.timeoutMs);
+  return res.ok ? isWebm ? "ffmpeg-vp9" : "ffmpeg-h264" : null;
+}
+async function encodeAudioWithFfmpeg(params) {
+  const bitrate = `${Math.max(12, Math.min(256, Math.round(params.audioBitrateKbps)))}k`;
+  const baseArgs = ["-y", "-v", "error", "-i", params.inputPath, "-vn", "-ac", "1", "-ar", "16000"];
+  if (params.ext === ".mp3") {
+    const res = await runSubprocess(
+      "ffmpeg",
+      [...baseArgs, "-c:a", "libmp3lame", "-b:a", bitrate, params.outputPath],
+      params.timeoutMs
+    );
+    return res.ok ? "ffmpeg-mp3" : null;
+  }
+  if (params.ext === ".m4a") {
+    const res = await runSubprocess(
+      "ffmpeg",
+      [...baseArgs, "-c:a", "aac", "-b:a", bitrate, "-movflags", "+faststart", params.outputPath],
+      params.timeoutMs
+    );
+    return res.ok ? "ffmpeg-aac" : null;
+  }
+  if (params.ext === ".ogg") {
+    const opusRes = await runSubprocess(
+      "ffmpeg",
+      [...baseArgs, "-c:a", "libopus", "-b:a", bitrate, params.outputPath],
+      params.timeoutMs
+    );
+    if (opusRes.ok) return "ffmpeg-opus";
+    if (opusRes.enoent) return null;
+    await fs12.rm(params.outputPath, { force: true }).catch(() => {
+    });
+    const vorbisRes = await runSubprocess(
+      "ffmpeg",
+      [...baseArgs, "-c:a", "libvorbis", "-b:a", bitrate, params.outputPath],
+      params.timeoutMs
+    );
+    return vorbisRes.ok ? "ffmpeg-vorbis" : null;
+  }
+  if (params.ext === ".wav") {
+    const res = await runSubprocess(
+      "ffmpeg",
+      [...baseArgs, "-c:a", "pcm_s16le", params.outputPath],
+      params.timeoutMs
+    );
+    return res.ok ? "ffmpeg-wav-16k" : null;
+  }
+  if (params.ext === ".flac") {
+    const res = await runSubprocess(
+      "ffmpeg",
+      [...baseArgs, "-c:a", "flac", "-compression_level", "8", params.outputPath],
+      params.timeoutMs
+    );
+    return res.ok ? "ffmpeg-flac-16k" : null;
+  }
+  return null;
+}
+function formatMediaByteSize(bytes) {
+  const safe = Number.isFinite(bytes) && bytes > 0 ? Math.trunc(bytes) : 0;
+  if (safe < 1024) return `${safe} B`;
+  if (safe < 1024 * 1024) return `${(safe / 1024).toFixed(1)} KB`;
+  return `${(safe / (1024 * 1024)).toFixed(2)} MB`;
+}
+function makeSkipped(filePath, kind, originalBytes, reason, extra) {
+  return {
+    filePath,
+    kind,
+    status: "skipped",
+    originalBytes,
+    optimizedBytes: originalBytes,
+    savedBytes: 0,
+    savedPct: 0,
+    reason,
+    ...extra
+  };
+}
+async function compressUploadedMediaInPlace(filePath, opts = {}) {
+  const kind = classifyUploadedMediaFile(filePath);
+  let st;
+  try {
+    st = await fs12.lstat(filePath);
+  } catch (err) {
+    return {
+      filePath,
+      kind,
+      status: "error",
+      originalBytes: 0,
+      optimizedBytes: 0,
+      savedBytes: 0,
+      savedPct: 0,
+      reason: err instanceof Error ? err.message : String(err)
+    };
+  }
+  if (st.isSymbolicLink() || !st.isFile()) {
+    return makeSkipped(filePath, kind, 0, "not-regular-file");
+  }
+  const origSize = st.size;
+  if (origSize <= 0) {
+    return makeSkipped(filePath, kind, 0, "empty-file");
+  }
+  if (origSize > MAX_MEDIA_INPUT_BYTES) {
+    return makeSkipped(filePath, kind, origSize, "exceeds-max-input-bytes");
+  }
+  if (!kind) {
+    return makeSkipped(filePath, null, origSize, "unsupported-extension");
+  }
+  const ext = path13.extname(filePath).toLowerCase();
+  const maxEdge = opts.maxEdge !== void 0 && Number.isFinite(opts.maxEdge) && opts.maxEdge >= 64 ? Math.round(opts.maxEdge) : DEFAULT_MAX_EDGE;
+  const minImageBytes = opts.minImageBytes ?? DEFAULT_MIN_IMAGE_BYTES;
+  const minVideoBytes = opts.minVideoBytes ?? DEFAULT_MIN_VIDEO_BYTES;
+  const minAudioBytes = opts.minAudioBytes ?? DEFAULT_MIN_AUDIO_BYTES;
+  const fps = opts.fps ?? DEFAULT_VIDEO_FPS;
+  const crf = opts.crf ?? DEFAULT_VIDEO_CRF;
+  const jpegQuality = opts.jpegQuality ?? DEFAULT_JPEG_QUALITY;
+  const webpQuality = opts.webpQuality ?? DEFAULT_WEBP_QUALITY;
+  const audioBitrateKbps = opts.audioBitrateKbps ?? DEFAULT_AUDIO_BITRATE_KBPS;
+  const minSavingsRatio = opts.minSavingsRatio ?? MIN_SAVINGS_RATIO;
+  const minSavingsBytes = opts.minSavingsBytes ?? MIN_SAVINGS_BYTES;
+  const timeoutMs = Math.max(1e3, opts.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+  const platform = opts.platform ?? process.platform;
+  const tmpOutPath = path13.join(
+    os4.tmpdir(),
+    `agy-media-${process.pid}-${crypto2.randomBytes(6).toString("hex")}${ext}`
+  );
+  try {
+    if (kind === "image") {
+      const hdr = await readImageHeaderFromFile(filePath);
+      if (!extMatchesImageHeader(ext, hdr) || !hdr) {
+        return makeSkipped(filePath, "image", origSize, "header-mismatch");
+      }
+      if (hdr.width > MAX_IMAGE_DIMENSION || hdr.height > MAX_IMAGE_DIMENSION || hdr.width * hdr.height > MAX_IMAGE_PIXELS) {
+        return makeSkipped(filePath, "image", origSize, "dimensions-exceeded", {
+          width: hdr.width,
+          height: hdr.height
+        });
+      }
+      const { targetWidth, targetHeight, needsResize } = computeTargetDimensions(
+        hdr.width,
+        hdr.height,
+        maxEdge
+      );
+      if (!needsResize && origSize < minImageBytes) {
+        return makeSkipped(filePath, "image", origSize, "below-threshold", {
+          width: hdr.width,
+          height: hdr.height,
+          targetWidth,
+          targetHeight
+        });
+      }
+      if (opts.dryRun) {
+        return {
+          filePath,
+          kind: "image",
+          status: "dry-run",
+          originalBytes: origSize,
+          optimizedBytes: origSize,
+          savedBytes: 0,
+          savedPct: 0,
+          width: hdr.width,
+          height: hdr.height,
+          targetWidth,
+          targetHeight,
+          reason: needsResize ? "would-resize-and-compress" : "would-compress"
+        };
+      }
+      const imgFormat = hdr.format;
+      const quality = imgFormat === "webp" ? webpQuality : jpegQuality;
+      let engineUsed2 = null;
+      if (opts.engines?.encodeImage) {
+        engineUsed2 = await opts.engines.encodeImage({
+          inputPath: filePath,
+          outputPath: tmpOutPath,
+          format: imgFormat,
+          width: hdr.width,
+          height: hdr.height,
+          targetWidth,
+          targetHeight,
+          quality,
+          timeoutMs
+        });
+      } else {
+        const ffRes = await encodeImageWithFfmpeg({
+          inputPath: filePath,
+          outputPath: tmpOutPath,
+          format: imgFormat,
+          targetWidth,
+          targetHeight,
+          needsResize,
+          jpegQuality,
+          webpQuality,
+          timeoutMs,
+          origSize,
+          minSavingsRatio,
+          minSavingsBytes,
+          ext
+        });
+        engineUsed2 = ffRes.engine;
+        if (!engineUsed2) {
+          await fs12.rm(tmpOutPath, { force: true }).catch(() => {
+          });
+          engineUsed2 = await encodeImageWithPythonPillow({
+            inputPath: filePath,
+            outputPath: tmpOutPath,
+            format: imgFormat,
+            targetWidth,
+            targetHeight,
+            quality,
+            timeoutMs,
+            platform
+          });
+        }
+        if (!engineUsed2) {
+          await fs12.rm(tmpOutPath, { force: true }).catch(() => {
+          });
+          engineUsed2 = await encodeImageWithOsNative({
+            inputPath: filePath,
+            outputPath: tmpOutPath,
+            format: imgFormat,
+            targetWidth,
+            targetHeight,
+            quality,
+            timeoutMs,
+            platform
+          });
+        }
+      }
+      if (!engineUsed2) {
+        return makeSkipped(filePath, "image", origSize, "no-encoder-available", {
+          width: hdr.width,
+          height: hdr.height,
+          targetWidth,
+          targetHeight
+        });
+      }
+      const outStat2 = await fs12.stat(tmpOutPath).catch(() => null);
+      if (!outStat2 || !outStat2.isFile() || outStat2.size <= 0) {
+        return makeSkipped(filePath, "image", origSize, "empty-output", {
+          engine: engineUsed2,
+          width: hdr.width,
+          height: hdr.height
+        });
+      }
+      const outHdr = await readImageHeaderFromFile(tmpOutPath);
+      if (!extMatchesImageHeader(ext, outHdr)) {
+        return makeSkipped(filePath, "image", origSize, "invalid-output-header", {
+          engine: engineUsed2,
+          width: hdr.width,
+          height: hdr.height
+        });
+      }
+      if (!passesAntiBloatGuard(origSize, outStat2.size, minSavingsRatio, minSavingsBytes)) {
+        return makeSkipped(filePath, "image", origSize, "anti-bloat", {
+          engine: engineUsed2,
+          width: hdr.width,
+          height: hdr.height,
+          targetWidth: outHdr?.width ?? targetWidth,
+          targetHeight: outHdr?.height ?? targetHeight
+        });
+      }
+      await replaceFileInPlaceSafe(filePath, tmpOutPath);
+      const savedBytes2 = origSize - outStat2.size;
+      return {
+        filePath,
+        kind: "image",
+        status: "compressed",
+        originalBytes: origSize,
+        optimizedBytes: outStat2.size,
+        savedBytes: savedBytes2,
+        savedPct: Number((savedBytes2 / origSize * 100).toFixed(1)),
+        engine: engineUsed2,
+        width: hdr.width,
+        height: hdr.height,
+        targetWidth: outHdr?.width ?? targetWidth,
+        targetHeight: outHdr?.height ?? targetHeight
+      };
+    }
+    if (kind === "video") {
+      if (origSize < minVideoBytes) {
+        return makeSkipped(filePath, "video", origSize, "below-threshold");
+      }
+      if (opts.dryRun) {
+        return {
+          filePath,
+          kind: "video",
+          status: "dry-run",
+          originalBytes: origSize,
+          optimizedBytes: origSize,
+          savedBytes: 0,
+          savedPct: 0,
+          reason: "would-compress-video"
+        };
+      }
+      const engineUsed2 = opts.engines?.encodeVideo ? await opts.engines.encodeVideo({
+        inputPath: filePath,
+        outputPath: tmpOutPath,
+        ext,
+        maxEdge,
+        fps,
+        crf,
+        audioBitrateKbps,
+        timeoutMs
+      }) : await encodeVideoWithFfmpeg({
+        inputPath: filePath,
+        outputPath: tmpOutPath,
+        ext,
+        maxEdge,
+        fps,
+        crf,
+        audioBitrateKbps,
+        timeoutMs
+      });
+      if (!engineUsed2) {
+        return makeSkipped(filePath, "video", origSize, "no-encoder-available");
+      }
+      const outStat2 = await fs12.stat(tmpOutPath).catch(() => null);
+      if (!outStat2 || !outStat2.isFile() || outStat2.size <= 0) {
+        return makeSkipped(filePath, "video", origSize, "empty-output", {
+          engine: engineUsed2
+        });
+      }
+      const head2 = await readHeadBytes(tmpOutPath, 16);
+      if (!extMatchesContainerHeader(ext, head2)) {
+        return makeSkipped(filePath, "video", origSize, "invalid-output-header", {
+          engine: engineUsed2
+        });
+      }
+      if (!passesAntiBloatGuard(origSize, outStat2.size, minSavingsRatio, minSavingsBytes)) {
+        return makeSkipped(filePath, "video", origSize, "anti-bloat", {
+          engine: engineUsed2
+        });
+      }
+      await replaceFileInPlaceSafe(filePath, tmpOutPath);
+      const savedBytes2 = origSize - outStat2.size;
+      return {
+        filePath,
+        kind: "video",
+        status: "compressed",
+        originalBytes: origSize,
+        optimizedBytes: outStat2.size,
+        savedBytes: savedBytes2,
+        savedPct: Number((savedBytes2 / origSize * 100).toFixed(1)),
+        engine: engineUsed2
+      };
+    }
+    if (origSize < minAudioBytes) {
+      return makeSkipped(filePath, "audio", origSize, "below-threshold");
+    }
+    if (opts.dryRun) {
+      return {
+        filePath,
+        kind: "audio",
+        status: "dry-run",
+        originalBytes: origSize,
+        optimizedBytes: origSize,
+        savedBytes: 0,
+        savedPct: 0,
+        reason: "would-compress-audio"
+      };
+    }
+    const engineUsed = opts.engines?.encodeAudio ? await opts.engines.encodeAudio({
+      inputPath: filePath,
+      outputPath: tmpOutPath,
+      ext,
+      audioBitrateKbps,
+      timeoutMs
+    }) : await encodeAudioWithFfmpeg({
+      inputPath: filePath,
+      outputPath: tmpOutPath,
+      ext,
+      audioBitrateKbps,
+      timeoutMs
+    });
+    if (!engineUsed) {
+      return makeSkipped(filePath, "audio", origSize, "no-encoder-available");
+    }
+    const outStat = await fs12.stat(tmpOutPath).catch(() => null);
+    if (!outStat || !outStat.isFile() || outStat.size <= 0) {
+      return makeSkipped(filePath, "audio", origSize, "empty-output", {
+        engine: engineUsed
+      });
+    }
+    const head = await readHeadBytes(tmpOutPath, 16);
+    if (!extMatchesContainerHeader(ext, head)) {
+      return makeSkipped(filePath, "audio", origSize, "invalid-output-header", {
+        engine: engineUsed
+      });
+    }
+    if (!passesAntiBloatGuard(origSize, outStat.size, minSavingsRatio, minSavingsBytes)) {
+      return makeSkipped(filePath, "audio", origSize, "anti-bloat", {
+        engine: engineUsed
+      });
+    }
+    await replaceFileInPlaceSafe(filePath, tmpOutPath);
+    const savedBytes = origSize - outStat.size;
+    return {
+      filePath,
+      kind: "audio",
+      status: "compressed",
+      originalBytes: origSize,
+      optimizedBytes: outStat.size,
+      savedBytes,
+      savedPct: Number((savedBytes / origSize * 100).toFixed(1)),
+      engine: engineUsed
+    };
+  } catch (err) {
+    return {
+      filePath,
+      kind,
+      status: "error",
+      originalBytes: origSize,
+      optimizedBytes: origSize,
+      savedBytes: 0,
+      savedPct: 0,
+      reason: err instanceof Error ? err.message : String(err)
+    };
+  } finally {
+    await fs12.rm(tmpOutPath, { force: true }).catch(() => {
+    });
+  }
+}
+
 // src/cli-runner.ts
 var MAX_CLI_STDIN_BYTES = 2 * 1024 * 1024;
 var IMPLICIT_STDIN_FIRST_BYTE_TIMEOUT_MS = 500;
@@ -21609,6 +22662,8 @@ function formatCliUsage() {
     "                          --path <file> --old <target> --new <replacement> [--replace-all] [--start-line <N>] [--end-line <N>]",
     "                          | --from-file <edits.json> | --json '<json>' | --json-b64 <base64> | --stdin",
     "                          (e.g. --cli edit --path src/a.ts --old 'v1' --new 'v2')",
+    "  media                   <paths...> [--max-edge <px>] [--fps <n>] [--crf <n>] [--dry-run] [--cwd <dir>]",
+    "                          Compress local images/videos/audio in-place while preserving format & magic bytes",
     "",
     "JSON input (works for every command using the exact MCP tool schema):",
     "  --json '<json>'         Pass tool arguments JSON object (or shorthand array) inline",
@@ -22348,6 +23403,175 @@ function parseToolFlags(tool, rawArgs) {
   }
   return opts;
 }
+var MEDIA_VALUE_LONG_FLAGS = /* @__PURE__ */ new Set(["--cwd", "--max-edge", "--fps", "--crf"]);
+function parsePositiveFloatFlag(flag, raw) {
+  if (raw === void 0 || !raw.trim()) {
+    throw new Error(`Expected positive number after ${flag}`);
+  }
+  const n = Number.parseFloat(raw.trim());
+  if (!Number.isFinite(n) || n <= 0) {
+    throw new Error(`Invalid positive number after ${flag}: ${raw}`);
+  }
+  return n;
+}
+async function runMediaCli(rawArgs, io) {
+  const paths = [];
+  let cwdOverride;
+  let maxEdge;
+  let fps;
+  let crf;
+  let dryRun = false;
+  let showHelp = false;
+  let afterDoubleDash = false;
+  try {
+    for (let i = 0; i < rawArgs.length; i++) {
+      const rawArg = rawArgs[i];
+      if (afterDoubleDash) {
+        paths.push(rawArg);
+        continue;
+      }
+      if (rawArg === "--") {
+        afterDoubleDash = true;
+        continue;
+      }
+      let arg = rawArg;
+      let inlineValue;
+      if (rawArg.startsWith("--")) {
+        const eqIdx = rawArg.indexOf("=");
+        if (eqIdx > 2 && MEDIA_VALUE_LONG_FLAGS.has(rawArg.slice(0, eqIdx))) {
+          arg = rawArg.slice(0, eqIdx);
+          inlineValue = rawArg.slice(eqIdx + 1);
+        }
+      }
+      const consumeValue = () => {
+        if (inlineValue !== void 0) return inlineValue;
+        const next = rawArgs[i + 1];
+        if (next === void 0) {
+          throw new Error(`Missing value after ${arg}`);
+        }
+        i += 1;
+        return next;
+      };
+      if (arg === "--help" || arg === "-h") {
+        showHelp = true;
+        continue;
+      }
+      if (arg === "--cwd") {
+        cwdOverride = consumeValue();
+        continue;
+      }
+      if (arg === "--max-edge") {
+        const px = parseIntFlag(arg, consumeValue());
+        if (px < 64 || px > 16384) {
+          throw new Error(`'--max-edge' must be between 64 and 16384 (got ${px}).`);
+        }
+        maxEdge = px;
+        continue;
+      }
+      if (arg === "--fps") {
+        const val = parsePositiveFloatFlag(arg, consumeValue());
+        if (val > 60) {
+          throw new Error(`'--fps' must be <= 60 (got ${val}).`);
+        }
+        fps = val;
+        continue;
+      }
+      if (arg === "--crf") {
+        const val = parseIntFlag(arg, consumeValue());
+        if (val < 0 || val > 51) {
+          throw new Error(`'--crf' must be between 0 and 51 (got ${val}).`);
+        }
+        crf = val;
+        continue;
+      }
+      if (arg === "--dry-run") {
+        dryRun = true;
+        continue;
+      }
+      if (arg.startsWith("-")) {
+        throw new Error(
+          `Unknown option '${rawArg}' for 'media'. Valid flags: --max-edge --fps --crf --dry-run --cwd --help.`
+        );
+      }
+      paths.push(rawArg);
+    }
+  } catch (err) {
+    io.stderr.write(`Error: ${err instanceof Error ? err.message : String(err)}
+`);
+    return 1;
+  }
+  if (showHelp) {
+    io.stdout.write(`${formatCliUsage()}
+`);
+    return 0;
+  }
+  if (cwdOverride !== void 0 && !cwdOverride.trim()) {
+    io.stderr.write("Error: '--cwd' must be a non-empty directory path.\n");
+    return 1;
+  }
+  if (paths.length === 0) {
+    io.stderr.write(
+      "Error: 'media' requires one or more file paths (e.g. --cli media shot.png clip.mp4 [--max-edge 1280] [--fps 1] [--crf 30] [--dry-run]).\n"
+    );
+    return 1;
+  }
+  const effectiveCwd = cwdOverride?.trim() ? resolvePath(cwdOverride.trim(), io.defaultCwd) : io.defaultCwd;
+  const compressOpts = {
+    ...maxEdge !== void 0 ? { maxEdge } : {},
+    ...fps !== void 0 ? { fps } : {},
+    ...crf !== void 0 ? { crf } : {},
+    dryRun
+  };
+  let compressedCount = 0;
+  let skippedCount = 0;
+  let dryRunCount = 0;
+  let errorCount = 0;
+  let totalOrigCompressed = 0;
+  let totalOptCompressed = 0;
+  for (const rawPath of paths) {
+    const absPath = resolvePath(rawPath, effectiveCwd);
+    const displayPath = path14.isAbsolute(rawPath) ? rawPath : rawPath;
+    const res = await compressUploadedMediaInPlace(absPath, compressOpts);
+    if (res.status === "compressed") {
+      compressedCount++;
+      totalOrigCompressed += res.originalBytes;
+      totalOptCompressed += res.optimizedBytes;
+      const dims = res.width && res.height && res.targetWidth && res.targetHeight && (res.width !== res.targetWidth || res.height !== res.targetHeight) ? `, ${res.width}x${res.height}->${res.targetWidth}x${res.targetHeight}` : "";
+      io.stdout.write(
+        `${displayPath}: ${formatMediaByteSize(res.originalBytes)} -> ${formatMediaByteSize(res.optimizedBytes)} (-${res.savedPct.toFixed(1)}%, ${res.engine ?? "ok"}${dims})
+`
+      );
+    } else if (res.status === "dry-run") {
+      dryRunCount++;
+      const dims = res.width && res.height && res.targetWidth && res.targetHeight ? ` ${res.width}x${res.height}->${res.targetWidth}x${res.targetHeight}` : "";
+      io.stdout.write(
+        `${displayPath}: dry-run (${res.kind ?? "media"}${dims}, ${formatMediaByteSize(res.originalBytes)}, ${res.reason ?? "eligible"})
+`
+      );
+    } else if (res.status === "skipped") {
+      skippedCount++;
+      io.stdout.write(
+        `${displayPath}: skipped (${res.reason ?? "unchanged"}, ${formatMediaByteSize(res.originalBytes)})
+`
+      );
+    } else {
+      errorCount++;
+      io.stdout.write(`${displayPath}: error (${res.reason ?? "failed"})
+`);
+    }
+  }
+  if (paths.length > 1) {
+    const totalSaved = totalOrigCompressed - totalOptCompressed;
+    const totalPct = totalOrigCompressed > 0 ? totalSaved / totalOrigCompressed * 100 : 0;
+    const parts = [`${compressedCount} compressed`, `${skippedCount} skipped`];
+    if (dryRunCount > 0) parts.push(`${dryRunCount} dry-run`);
+    if (errorCount > 0) parts.push(`${errorCount} error`);
+    const savingsPart = totalSaved > 0 ? ` (${formatMediaByteSize(totalOrigCompressed)} -> ${formatMediaByteSize(totalOptCompressed)}, -${totalPct.toFixed(1)}%)` : "";
+    io.stdout.write(`Summary: ${parts.join(", ")}${savingsPart}
+`);
+  }
+  return errorCount > 0 ? 1 : 0;
+}
 async function runAgyFastCli(argv, io = {}) {
   const stdin = io.stdin ?? process.stdin;
   const stdout = io.stdout ?? process.stdout;
@@ -22360,11 +23584,14 @@ async function runAgyFastCli(argv, io = {}) {
     return 0;
   }
   const rest = argv.slice(1);
+  if (cmdArg.trim().toLowerCase() === "media") {
+    return runMediaCli(rest, { stdout, stderr, defaultCwd });
+  }
   const tool = resolveCliToolAlias(cmdArg);
   if (!tool) {
     const cmdHint = UNKNOWN_COMMAND_HINTS[cmdArg.trim().toLowerCase()];
     stderr.write(
-      `Error: unknown --cli command '${cmdArg}'.${cmdHint ? ` ${cmdHint}` : ""} Expected one of: search, outline, slice, edit, check (or --help).
+      `Error: unknown --cli command '${cmdArg}'.${cmdHint ? ` ${cmdHint}` : ""} Expected one of: search, outline, slice, edit, check, media (or --help).
 `
     );
     return 1;
@@ -22416,19 +23643,19 @@ async function runAgyFastCli(argv, io = {}) {
       const fallbackFile = resolvePath(trimmedInputFile, defaultCwd);
       if (fallbackFile !== resolvedFile) {
         try {
-          await fs12.access(resolvedFile);
+          await fs13.access(resolvedFile);
         } catch (err) {
           const code = err?.code;
           if (code === "ENOENT") {
             try {
-              await fs12.access(fallbackFile);
+              await fs13.access(fallbackFile);
               resolvedFile = fallbackFile;
             } catch {
             }
           }
         }
       }
-      const preStat = await fs12.stat(resolvedFile);
+      const preStat = await fs13.stat(resolvedFile);
       if (!preStat.isFile()) {
         throw new Error(`--file path is not a regular file: ${opts.inputFile}`);
       }
@@ -22437,7 +23664,7 @@ async function runAgyFastCli(argv, io = {}) {
       }
       let fh;
       try {
-        fh = await fs12.open(resolvedFile, "r");
+        fh = await fs13.open(resolvedFile, "r");
       } catch (err) {
         if (err?.code === "EISDIR") {
           throw new Error(`--file path is not a regular file: ${opts.inputFile}`);
@@ -22690,8 +23917,8 @@ function shouldCliExitNonZero(tool, result) {
 }
 
 // src/mcp-server-core.ts
-import fs16 from "node:fs";
-import path16 from "node:path";
+import fs17 from "node:fs";
+import path18 from "node:path";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
 
 // src/protocol/mcp.ts
@@ -23333,13 +24560,13 @@ ${serialized}`);
 };
 
 // src/utils/mcp-cwd.ts
-import fs14 from "node:fs";
-import os4 from "node:os";
-import path14 from "node:path";
+import fs15 from "node:fs";
+import os5 from "node:os";
+import path16 from "node:path";
 
 // src/utils/session-workspace.ts
-import fs13 from "node:fs";
-import path13 from "node:path";
+import fs14 from "node:fs";
+import path15 from "node:path";
 
 // src/utils/snapshot.ts
 var SNAPSHOT_COLLAPSE_DIRS = /* @__PURE__ */ new Set([
@@ -23378,9 +24605,9 @@ var MANIFEST_SKIP_SUBDIRS_LOWER = new Set(
 
 // src/utils/session-workspace.ts
 function canonicalizeDirSync(dirPath) {
-  const resolved = path13.resolve(dirPath);
+  const resolved = path15.resolve(dirPath);
   try {
-    return typeof fs13.realpathSync.native === "function" ? fs13.realpathSync.native(resolved) : fs13.realpathSync(resolved);
+    return typeof fs14.realpathSync.native === "function" ? fs14.realpathSync.native(resolved) : fs14.realpathSync(resolved);
   } catch {
     return resolved;
   }
@@ -23389,8 +24616,8 @@ function isSameOrSubdir(candidate, root) {
   const caseInsensitive = process.platform === "win32" || process.platform === "darwin";
   const normCandidate = caseInsensitive ? candidate.toLowerCase() : candidate;
   const normRoot = caseInsensitive ? root.toLowerCase() : root;
-  const rel = path13.relative(normRoot, normCandidate);
-  return rel === "" || rel !== ".." && !rel.startsWith(`..${path13.sep}`) && !path13.isAbsolute(rel);
+  const rel = path15.relative(normRoot, normCandidate);
+  return rel === "" || rel !== ".." && !rel.startsWith(`..${path15.sep}`) && !path15.isAbsolute(rel);
 }
 function isInstalledPluginPath(dirPath) {
   const posix = dirPath.replace(/\\/g, "/");
@@ -23400,19 +24627,19 @@ function isInstalledPluginPath(dirPath) {
 }
 function detectPluginInstallDir(candidateDir, scriptPluginRoot, env = process.env, options = {}) {
   const allowLinkedDevCheckout = options.allowLinkedDevCheckout === true;
-  const resolvedCandidate = path13.resolve(candidateDir);
+  const resolvedCandidate = path15.resolve(candidateDir);
   const canonCandidate = canonicalizeDirSync(resolvedCandidate);
   for (const envRoot of [env.PLUGIN_ROOT, env.AGY_PLUGIN_ROOT]) {
     if (typeof envRoot === "string" && envRoot.trim()) {
       const trimmedEnvRoot = envRoot.trim();
-      const resolvedEnvRoot = path13.resolve(trimmedEnvRoot);
+      const resolvedEnvRoot = path15.resolve(trimmedEnvRoot);
       const canonEnvRoot = canonicalizeDirSync(resolvedEnvRoot);
       if (isSameOrSubdir(canonCandidate, canonEnvRoot)) {
         if (!allowLinkedDevCheckout) {
           return trimmedEnvRoot;
         }
-        const isDevCheckout = fs13.existsSync(
-          path13.join(canonEnvRoot, "src", "mcp-server.ts")
+        const isDevCheckout = fs14.existsSync(
+          path15.join(canonEnvRoot, "src", "mcp-server.ts")
         );
         if (!isDevCheckout || isSameOrSubdir(resolvedCandidate, resolvedEnvRoot) || isInstalledPluginPath(resolvedCandidate)) {
           return trimmedEnvRoot;
@@ -23420,10 +24647,10 @@ function detectPluginInstallDir(candidateDir, scriptPluginRoot, env = process.en
       }
     }
   }
-  const resolvedScriptRoot = path13.resolve(scriptPluginRoot);
+  const resolvedScriptRoot = path15.resolve(scriptPluginRoot);
   const canonScriptRoot = canonicalizeDirSync(resolvedScriptRoot);
   if (isSameOrSubdir(canonCandidate, canonScriptRoot)) {
-    const isRuntimeOnlyInstall = fs13.existsSync(path13.join(canonScriptRoot, "plugin.json")) && !fs13.existsSync(path13.join(canonScriptRoot, "src", "mcp-server.ts"));
+    const isRuntimeOnlyInstall = fs14.existsSync(path15.join(canonScriptRoot, "plugin.json")) && !fs14.existsSync(path15.join(canonScriptRoot, "src", "mcp-server.ts"));
     if (isInstalledPluginPath(resolvedCandidate) || isInstalledPluginPath(canonScriptRoot) || isRuntimeOnlyInstall) {
       return scriptPluginRoot;
     }
@@ -23437,7 +24664,7 @@ function isExplicitAbsolutePath(trimmed, platform = process.platform) {
   if (platform === "win32") {
     return /^[A-Za-z]:[\\/]/.test(trimmed) || /^\\\\[^\\/]+\\[^\\/]+/.test(trimmed);
   }
-  return path14.posix.isAbsolute(trimmed);
+  return path16.posix.isAbsolute(trimmed);
 }
 function isExplicitAbsoluteOrHomePath(raw, platform = process.platform) {
   if (typeof raw !== "string") return false;
@@ -23453,7 +24680,7 @@ function isSameDir(a, b, platform = process.platform) {
   return caseInsensitive ? a.toLowerCase() === b.toLowerCase() : a === b;
 }
 function isSameOrWithinDir(targetPath, containerDir, platform = process.platform) {
-  const pathMod = platform === "win32" ? path14.win32 : path14.posix;
+  const pathMod = platform === "win32" ? path16.win32 : path16.posix;
   const caseInsensitive = platform === "win32" || platform === "darwin";
   const normTarget = caseInsensitive ? targetPath.toLowerCase() : targetPath;
   const normContainer = caseInsensitive ? containerDir.toLowerCase() : containerDir;
@@ -23461,7 +24688,7 @@ function isSameOrWithinDir(targetPath, containerDir, platform = process.platform
   return rel === "" || rel !== ".." && !rel.startsWith(`..${pathMod.sep}`) && !pathMod.isAbsolute(rel);
 }
 function detectNonWorkspaceCwd(env, currentCwd, platform = process.platform) {
-  const pathMod = platform === "win32" ? path14.win32 : path14.posix;
+  const pathMod = platform === "win32" ? path16.win32 : path16.posix;
   const canonCwd = platform === process.platform ? canonicalizeDirSync(currentCwd) : pathMod.resolve(currentCwd);
   if (pathMod.parse(canonCwd).root === canonCwd) {
     return { dir: canonCwd, place: "the filesystem root" };
@@ -23470,7 +24697,7 @@ function detectNonWorkspaceCwd(env, currentCwd, platform = process.platform) {
   const homes = [env.HOME, env.USERPROFILE, driveHome].map((h) => typeof h === "string" ? h.trim() : "").filter((h) => h && isExplicitAbsolutePath(h, platform));
   if (homes.length === 0 && env === process.env && platform === process.platform) {
     try {
-      const osHome = os4.homedir();
+      const osHome = os5.homedir();
       if (isExplicitAbsolutePath(osHome, platform)) homes.push(osHome);
     } catch {
     }
@@ -23488,14 +24715,14 @@ function detectNonWorkspaceCwd(env, currentCwd, platform = process.platform) {
   return null;
 }
 function expandHomeIfNeeded(rawPath, env = process.env, platform = process.platform) {
-  const pathMod = platform === "win32" ? path14.win32 : path14.posix;
+  const pathMod = platform === "win32" ? path16.win32 : path16.posix;
   const trimmed = rawPath.trim();
   if (trimmed === "~" || trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
     const driveHome = platform === "win32" && typeof env.HOMEDRIVE === "string" && typeof env.HOMEPATH === "string" && env.HOMEDRIVE.trim() && env.HOMEPATH.trim() ? `${env.HOMEDRIVE.trim()}${env.HOMEPATH.trim()}` : "";
     let home = (platform === "win32" ? env.USERPROFILE?.trim() || driveHome || env.HOME?.trim() : env.HOME?.trim() || env.USERPROFILE?.trim()) || "";
     if (!home) {
       try {
-        home = os4.homedir().trim();
+        home = os5.homedir().trim();
       } catch {
         home = "";
       }
@@ -23533,11 +24760,11 @@ function parseArrayOrJsonString(raw, allowBareString = false) {
   return null;
 }
 function nearestExistingDirSync(targetPath, platform = process.platform) {
-  const pathMod = platform === "win32" ? path14.win32 : path14.posix;
+  const pathMod = platform === "win32" ? path16.win32 : path16.posix;
   let cur = pathMod.resolve(targetPath);
   for (let depth = 0; depth < 64; depth++) {
     try {
-      const st = fs14.statSync(cur);
+      const st = fs15.statSync(cur);
       if (st.isDirectory()) return cur;
     } catch {
     }
@@ -23549,7 +24776,7 @@ function nearestExistingDirSync(targetPath, platform = process.platform) {
 }
 function commonAncestorPath(dirs, platform) {
   if (dirs.length === 0) return null;
-  const pathMod = platform === "win32" ? path14.win32 : path14.posix;
+  const pathMod = platform === "win32" ? path16.win32 : path16.posix;
   const caseInsensitive = platform === "win32" || platform === "darwin";
   const splitSegments = (dir) => {
     const resolved = pathMod.resolve(dir);
@@ -23597,7 +24824,7 @@ var PROJECT_ROOT_MANIFESTS = [
   ".svn"
 ];
 function inferProjectRootSync(targetPath, env, platform) {
-  const pathMod = platform === "win32" ? path14.win32 : path14.posix;
+  const pathMod = platform === "win32" ? path16.win32 : path16.posix;
   const startDir = nearestExistingDirSync(targetPath, platform);
   if (!startDir || detectNonWorkspaceCwd(env, startDir, platform) !== null) return null;
   let cur = startDir;
@@ -23605,12 +24832,12 @@ function inferProjectRootSync(targetPath, env, platform) {
   for (let depth = 0; depth < 32; depth++) {
     if (detectNonWorkspaceCwd(env, cur, platform) !== null) break;
     try {
-      if (fs14.existsSync(pathMod.join(cur, ".git"))) {
+      if (fs15.existsSync(pathMod.join(cur, ".git"))) {
         return cur;
       }
       if (!nearestManifestDir) {
         for (const manifest of PROJECT_ROOT_MANIFESTS) {
-          if (fs14.existsSync(pathMod.join(cur, manifest))) {
+          if (fs15.existsSync(pathMod.join(cur, manifest))) {
             nearestManifestDir = cur;
             break;
           }
@@ -23762,9 +24989,9 @@ function inferCwdFromAllAbsoluteToolArgs(toolName, args, platform = process.plat
 }
 
 // src/utils/host-compat.ts
-import fs15 from "node:fs";
-import os5 from "node:os";
-import path15 from "node:path";
+import fs16 from "node:fs";
+import os6 from "node:os";
+import path17 from "node:path";
 var HOST_COMPAT_RULES = [
   {
     id: "agy-cli-1.5-call-mcp-tool-empty-edits",
@@ -24033,13 +25260,13 @@ function resolveHostCompat(signals = {}, rules = HOST_COMPAT_RULES) {
 }
 function getConfigPath(env = process.env) {
   const custom = env.AGY_FAST_CACHE_DIR?.trim();
-  const home = process.platform === "win32" ? env.USERPROFILE || env.HOME || os5.homedir() : env.HOME || env.USERPROFILE || os5.homedir();
-  const cacheDir = custom ? path15.resolve(custom) : path15.join(home, ".gemini", "cache", "agy-fast");
-  return path15.join(cacheDir, "config.json");
+  const home = process.platform === "win32" ? env.USERPROFILE || env.HOME || os6.homedir() : env.HOME || env.USERPROFILE || os6.homedir();
+  const cacheDir = custom ? path17.resolve(custom) : path17.join(home, ".gemini", "cache", "agy-fast");
+  return path17.join(cacheDir, "config.json");
 }
 function readSavedEditsFormatSync(env = process.env) {
   try {
-    const raw = fs15.readFileSync(getConfigPath(env), "utf8");
+    const raw = fs16.readFileSync(getConfigPath(env), "utf8");
     const parsed = JSON.parse(raw);
     return parseEditsFormatMode(parsed?.editsFormat) ?? void 0;
   } catch {
@@ -24049,8 +25276,8 @@ function readSavedEditsFormatSync(env = process.env) {
 
 // src/mcp-server-core.ts
 var SERVER_VERSION = "0.3.5";
-var DEFAULT_PLUGIN_ROOT = path16.resolve(
-  path16.dirname(fileURLToPath2(import.meta.url)),
+var DEFAULT_PLUGIN_ROOT = path18.resolve(
+  path18.dirname(fileURLToPath2(import.meta.url)),
   ".."
 );
 var ALL_MCP_TOOLS = [
@@ -24388,7 +25615,7 @@ function createAgyFastServer(options = {}) {
       if (defaultCwd) {
         return {
           ok: true,
-          value: { ...args, cwd: path16.resolve(defaultCwd, rawCwd) }
+          value: { ...args, cwd: path18.resolve(defaultCwd, rawCwd) }
         };
       }
       const pluginFallbackDir = detectPluginInstallCwd(
@@ -24434,7 +25661,7 @@ function createAgyFastServer(options = {}) {
       defaultCwd = void 0;
       for (const candidate of paths) {
         try {
-          if (fs16.statSync(candidate).isDirectory()) {
+          if (fs17.statSync(candidate).isDirectory()) {
             defaultCwd = candidate;
             return;
           }

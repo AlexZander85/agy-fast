@@ -83,6 +83,7 @@ const RUNTIME_FILES = [
   "assets/logo.svg",
   "dist/mcp-server.mjs",
   "dist/session-start.mjs",
+  "dist/pre-invocation-media.mjs",
   "dist/benchmark.mjs",
   "dist/updater.mjs",
   "scripts/install.mjs",
@@ -2825,14 +2826,31 @@ async function applyNodeCommandToCopiedHooks(pluginDir, nodeCommand) {
   }
   const hooksPath = path.join(pluginDir, "hooks.json");
   const cfg = await readJsonSafe(hooksPath);
-  const sessionStart = cfg?.["agy-fast-snapshot"]?.SessionStart;
-  if (!Array.isArray(sessionStart) || sessionStart.length === 0) {
+  if (!cfg || typeof cfg !== "object" || Array.isArray(cfg)) {
+    return { applied: false, reason: "invalid-hooks-config" };
+  }
+  const hookEntries = [];
+  for (const group of Object.values(cfg)) {
+    if (!group || typeof group !== "object" || Array.isArray(group)) continue;
+    for (const entries of Object.values(group)) {
+      if (!Array.isArray(entries)) continue;
+      for (const entry of entries) {
+        if (
+          entry &&
+          typeof entry === "object" &&
+          !Array.isArray(entry) &&
+          typeof entry.command === "string"
+        ) {
+          hookEntries.push(entry);
+        }
+      }
+    }
+  }
+  if (hookEntries.length === 0) {
     return { applied: false, reason: "invalid-hooks-config" };
   }
   let changed = false;
-  for (const entry of sessionStart) {
-    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
-    if (typeof entry.command !== "string") continue;
+  for (const entry of hookEntries) {
     const nodeArgs = extractSessionStartNodeArgs(entry.command);
     if (!nodeArgs) continue;
     const nextCmd = renderSessionStartHookCommand(nodeArgs, nodeCommand.trim());
@@ -5551,20 +5569,35 @@ async function runUpdate(opts) {
       existingCommand,
     }).command;
     const existingHooks = await readJsonSafe(path.join(resolvedDst, "hooks.json"));
-    const existingHookCmd = existingHooks?.["agy-fast-snapshot"]?.SessionStart?.[0]?.command;
+    const existingHookCmds = [];
+    if (existingHooks && typeof existingHooks === "object" && !Array.isArray(existingHooks)) {
+      for (const group of Object.values(existingHooks)) {
+        if (!group || typeof group !== "object" || Array.isArray(group)) continue;
+        for (const entries of Object.values(group)) {
+          if (!Array.isArray(entries)) continue;
+          for (const entry of entries) {
+            if (typeof entry?.command === "string") {
+              existingHookCmds.push(entry.command);
+            }
+          }
+        }
+      }
+    }
     const existingMcpCmd =
       typeof existingMcp?.mcpServers?.fast?.command === "string"
         ? existingMcp.mcpServers.fast.command.trim()
         : "";
-    const existingPinnedHookNode =
-      typeof existingHookCmd === "string" ? extractPinnedHookNodePath(existingHookCmd) : null;
+    const hasHookNeedingHeal = existingHookCmds.some((cmd) => {
+      if (/^node\s+/.test(cmd.trim())) return true;
+      const pinned = extractPinnedHookNodePath(cmd);
+      return pinned !== null && !isExecutableFileSync(pinned);
+    });
     const needsAutoNodeHeal =
       effectiveNodePathForUpdate === "auto" &&
       resolvedUpdateNodeCommand !== "node" &&
       (existingMcpCmd === "node" ||
         (existingMcpCmd !== "" && !isExecutableFileSync(existingMcpCmd)) ||
-        (typeof existingHookCmd === "string" && /^node\s+/.test(existingHookCmd.trim())) ||
-        (existingPinnedHookNode !== null && !isExecutableFileSync(existingPinnedHookNode)));
+        hasHookNeedingHeal);
     if (opts.toolLoading || opts.toolProfile || opts.nodePath || opts.force || needsAutoNodeHeal) {
       const effectiveMode = await resolveEffectiveToolLoading(opts.toolLoading);
       const effectiveProfile = await resolveEffectiveToolProfile(opts.toolProfile);
