@@ -13,6 +13,7 @@ import {
   formatRuleLimitNotice,
 } from "./utils/snapshot.js";
 import { resolveSessionWorkspaceDir } from "./utils/session-workspace.js";
+import { readFreshLedgerSummary } from "./utils/state-ledger.js";
 import {
   consumeSnapshotUpdateNotice,
   readInstalledVersion,
@@ -315,7 +316,21 @@ async function main(): Promise<void> {
       // Never block SessionStart on host-compat inspection
     }
 
+    let ledgerNotice: string | null = null;
+    try {
+      const source =
+        typeof payload.source === "string"
+          ? payload.source.trim().toLowerCase()
+          : "";
+      if (source === "compact" || source === "resume") {
+        ledgerNotice = readFreshLedgerSummary(workspaceDir, { env: process.env });
+      }
+    } catch {
+      // Never block SessionStart on ledger inspection
+    }
+
     const trailingNotices = [
+      ledgerNotice,
       ruleLimitNotice,
       compatNotice,
       cacheWarnNotice,

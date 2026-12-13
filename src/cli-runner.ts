@@ -28,6 +28,12 @@ import {
   type HandoffDigestMode,
   type SessionSearchScope,
 } from "./utils/session-handoff.js";
+import {
+  clearLedger,
+  isLedgerEnabled,
+  readFreshLedgerSummary,
+  sealLedgerTask,
+} from "./utils/state-ledger.js";
 
 export type CliCanonicalTool =
   | "batch_search"
@@ -102,6 +108,7 @@ export function formatCliUsage(): string {
     "  handoff                 [target] [--list] [--query <q>] [--scope all|qa|tools|commands] [--regex]",
     "                          [--mode compact|qa] [--preserve <csv>] [--drop <csv>] [--full]",
     "                          [--pre-turns <N>] [--max-tool-chars <N>] [--max-bytes <N>] [--limit <N>] [--app-data <dir>]",
+    "  ledger                  [snapshot|seal|clear] [--cwd <dir>] [--summary <text>]",
     "",
     "JSON input (works for every command using the exact MCP tool schema):",
     "  --json '<json>'         Pass tool arguments JSON object (or shorthand array) inline",
@@ -1327,12 +1334,14 @@ export async function runAgyFastCli(
   if (cmdArg.trim().toLowerCase() === "media") {
     return runMediaCli(rest, { stdout, stderr, defaultCwd });
   }
-
+  if (cmdArg.trim().toLowerCase() === "ledger") {
+    return runLedgerCli(rest, stdout, stderr, defaultCwd);
+  }
   const tool = resolveCliToolAlias(cmdArg);
   if (!tool) {
     const cmdHint = UNKNOWN_COMMAND_HINTS[cmdArg.trim().toLowerCase()];
     stderr.write(
-      `Error: unknown --cli command '${cmdArg}'.${cmdHint ? ` ${cmdHint}` : ""} Expected one of: search, outline, slice, edit, check, media, handoff (or --help).\n`,
+      `Error: unknown --cli command '${cmdArg}'.${cmdHint ? ` ${cmdHint}` : ""} Expected one of: search, outline, slice, edit, check, media, handoff, ledger (or --help).\n`,
     );
     return 1;
   }
@@ -1844,7 +1853,131 @@ const GIT_QUERY_ERROR_LINE_RE =
   /^## Query \d+ \[git\] [^\n]*\nERROR: (?:Path does not exist:|Query 'pattern' must be |multiline must be |enclosing must be |Invalid |Unsupported |Unterminated quote in git query|Empty git query\.|Git (?:query must start with |subcommand ')|Shell operator '|Flag '|Expected commit ref |Positional (?:branch|tag) argument|Mutating |Remote target '|git (?:query timed out|execution error:|exited with code )|fatal:|error:|usage: git |致命错误：|错误：|用法：git )/;
 
 const SLICE_VALID_BLOCK_RE =
-  /\n--- L\d+-L\d+ \((?:of \d+|out of bounds; file has \d+ lines)\) ---/;
+  /\n(?:--- L\d+-L\d+ \((?:of \d+|out of bounds; file has \d+ lines)\) ---|\[(?:unchanged|delta): )/;
+
+function runLedgerCli(
+  rawArgs: string[],
+  stdout: NodeJS.WritableStream,
+  stderr: NodeJS.WritableStream,
+  defaultCwd: string,
+): number {
+  let action: string | undefined;
+  let cwdArg: string | undefined;
+  let summaryArg: string | undefined;
+  const positionals: string[] = [];
+
+  for (let i = 0; i < rawArgs.length; i++) {
+    const raw = rawArgs[i]!;
+    if (raw === "--help" || raw === "-h") {
+      stdout.write(`${formatCliUsage()}\n`);
+      return 0;
+    }
+    let flag = raw;
+    let inlineVal: string | undefined;
+    if (raw.startsWith("--")) {
+      const eq = raw.indexOf("=");
+      if (eq > 2) {
+        const cand = raw.slice(0, eq);
+        if (cand === "--cwd" || cand === "--summary") {
+          flag = cand;
+          inlineVal = raw.slice(eq + 1);
+        }
+      }
+    }
+    const consumeVal = (): string | null => {
+      if (inlineVal !== undefined) return inlineVal;
+      const next = rawArgs[i + 1];
+      if (next === undefined) {
+        stderr.write(`Error: Missing value after ${flag}\n`);
+        return null;
+      }
+      i += 1;
+      return next;
+    };
+
+    if (flag === "--cwd") {
+      const val = consumeVal();
+      if (val === null) return 1;
+      cwdArg = val;
+      continue;
+    }
+    if (flag === "--summary") {
+      const val = consumeVal();
+      if (val === null) return 1;
+      summaryArg = val;
+      continue;
+    }
+    if (flag.startsWith("-")) {
+      stderr.write(
+        `Error: Unknown option '${raw}' for 'ledger'. Valid flags: --cwd --summary --help.\n`,
+      );
+      return 1;
+    }
+    if (!action) {
+      action = raw.trim().toLowerCase();
+    } else {
+      positionals.push(raw);
+    }
+  }
+
+  if (cwdArg !== undefined && !cwdArg.trim()) {
+    stderr.write("Error: '--cwd' must be a non-empty directory path.\n");
+    return 1;
+  }
+  const effectiveCwd = cwdArg?.trim()
+    ? resolvePath(cwdArg.trim(), defaultCwd)
+    : defaultCwd;
+  const subcommand = action || "snapshot";
+
+  if (subcommand === "snapshot") {
+    if (!isLedgerEnabled(process.env)) {
+      stdout.write("Ledger: disabled (AGY_FAST_LEDGER=0)\n");
+      return 0;
+    }
+    const summary = readFreshLedgerSummary(effectiveCwd, { env: process.env });
+    stdout.write(summary ? `${summary}\n` : "Ledger: (empty)\n");
+    return 0;
+  }
+
+  if (subcommand === "seal") {
+    const summary = (summaryArg ?? positionals.join(" ")).trim();
+    if (!summary) {
+      stderr.write(
+        "Error: 'ledger seal' requires '--summary <text>' (e.g. --cli ledger seal --summary \"Completed auth refactor\").\n",
+      );
+      return 1;
+    }
+    if (!isLedgerEnabled(process.env)) {
+      stderr.write("Error: ledger is disabled (AGY_FAST_LEDGER=0).\n");
+      return 1;
+    }
+    const sealed = sealLedgerTask(effectiveCwd, summary, { env: process.env });
+    if (!sealed) {
+      stderr.write("Error: failed to seal workspace ledger.\n");
+      return 1;
+    }
+    const latest = sealed.sealed[sealed.sealed.length - 1]!;
+    stdout.write(
+      `Ledger sealed: ${latest.summary} (changed: ${latest.changedCount}, verified: ${latest.verifiedCount})\n`,
+    );
+    return 0;
+  }
+
+  if (subcommand === "clear") {
+    const ok = clearLedger(effectiveCwd, { env: process.env });
+    if (!ok) {
+      stderr.write("Error: failed to clear workspace ledger.\n");
+      return 1;
+    }
+    stdout.write(`Ledger cleared: ${effectiveCwd}\n`);
+    return 0;
+  }
+
+  stderr.write(
+    `Error: unknown ledger action '${subcommand}'. Expected one of: snapshot, seal, clear.\n`,
+  );
+  return 1;
+}
 
 function isOutlineOrSliceErrorSection(sec: string): boolean {
   if (/^## (?:Outline|Skeleton): [^\n]*\nERROR: /.test(sec)) {

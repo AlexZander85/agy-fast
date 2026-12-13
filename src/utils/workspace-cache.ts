@@ -1,6 +1,7 @@
 import { promises as fs, type Stats } from "node:fs";
 import path from "node:path";
 import type { SymbolEntry } from "../tools/outliners/types.js";
+import { clearDeltaCache } from "./delta-cache.js";
 import { walkFiles, type TextFileEncoding } from "./fs-utils.js";
 import { invalidateModuleGraphCaches } from "./module-graph.js";
 import { isTsAstDisabled } from "./ts-ast-loader.js";
@@ -422,6 +423,7 @@ export function clearWorkspaceCaches(): void {
   inFlightFileIndex.clear();
   invalidateModuleGraphCaches();
   workspaceEpochs.clear();
+  clearDeltaCache();
 }
 
 export function getWorkspaceCacheStats(): { outlines: number; fileIndexes: number } {

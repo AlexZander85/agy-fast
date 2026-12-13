@@ -45,8 +45,13 @@ import {
   truncateWithByteNotice,
 } from "../utils/output-filter.js";
 import { formatDidYouMeanSuffix, isEnoentError } from "../utils/path-suggest.js";
+import { seedDeltaSnapshot } from "../utils/delta-cache.js";
 import { findInnermostSymbol } from "../utils/smart-search.js";
 import { reserveSpill } from "../utils/spill.js";
+import {
+  autoRecordLedgerEvent,
+  formatLedgerCheckOutcome,
+} from "../utils/state-ledger.js";
 import {
   bumpWorkspaceEpoch,
   invalidateCachesAfterWrite,
@@ -1905,6 +1910,25 @@ async function commitPlannedWrites(
         throw new Error(`Edit conflict: ${plan.relPath} changed after planning; re-read and retry`);
       }
     }
+    for (const plan of plans) {
+      if (
+        !plan.isNoOp &&
+        plan.existed &&
+        plan.originalBuffer !== null &&
+        isUtf8(plan.originalBuffer) &&
+        !isLikelyBinary(plan.originalBuffer)
+      ) {
+        const preEditText = (
+          hasUtf8Bom(plan.originalBuffer)
+            ? plan.originalBuffer.subarray(3)
+            : plan.originalBuffer
+        ).toString("utf8");
+        seedDeltaSnapshot(plan.absPath, preEditText);
+        if (plan.writeTargetPath !== plan.absPath) {
+          seedDeltaSnapshot(plan.writeTargetPath, preEditText);
+        }
+      }
+    }
     await writePlannedFiles(plans);
     const affectedPaths: string[] = [];
     let createdAny = false;
@@ -3348,8 +3372,16 @@ export async function runApplyEdits(
   });
   const noOpCount = plans.filter((p) => p.isNoOp).length;
   const writtenCount = plans.length - noOpCount;
+  const writtenRelPaths = plans.filter((p) => !p.isNoOp).map((p) => p.relPath);
 
   if (bestEffort && errors.length > 0) {
+    if (!input.dryRun && writtenRelPaths.length > 0) {
+      autoRecordLedgerEvent({
+        cwd: baseCwd,
+        changed: writtenRelPaths,
+        unverified: writtenRelPaths,
+      });
+    }
     const totalFiles = mergedByPath.size;
     const failedFileCount = Math.max(1, totalFiles - plans.length);
     const unchangedSuffix = noOpCount > 0 ? `, ${noOpCount} unchanged` : "";
@@ -3425,6 +3457,15 @@ export async function runApplyEdits(
       resetUnverifiedEdits(plans);
       churnedFiles = [];
     }
+    autoRecordLedgerEvent({
+      cwd: baseCwd,
+      ...(writtenRelPaths.length > 0 ? { changed: writtenRelPaths } : {}),
+      verified: [formatLedgerCheckOutcome(verifySpec.command, res)],
+      clearUnverifiedOnPass: status === "PASS",
+      ...(status !== "PASS" && writtenRelPaths.length > 0
+        ? { unverified: writtenRelPaths }
+        : {}),
+    });
     const verifyPrefix = `\n\nVerify [${status} in ${res.durationMs}ms] \`${verifySpec.command}\`:\n`;
     const rawPreparedVerify = prepareCompactCommandOutput({
       stdout: res.stdout,
@@ -3659,6 +3700,14 @@ export async function runApplyEdits(
       text: spillFooter ? `${finalText}${spillFooter}` : finalText,
       isError: false,
     };
+  }
+
+  if (!input.dryRun && writtenRelPaths.length > 0) {
+    autoRecordLedgerEvent({
+      cwd: baseCwd,
+      changed: writtenRelPaths,
+      unverified: writtenRelPaths,
+    });
   }
 
   const churnHint = input.dryRun ? "" : formatChurnHint(churnedFiles);

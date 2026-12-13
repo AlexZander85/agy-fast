@@ -26,6 +26,10 @@ import {
   internRepeatedPathsSections,
   pruneLowSignalLines,
 } from "../utils/compact-wire.js";
+import {
+  formatDeltaByteSize,
+  resolveSliceDelta,
+} from "../utils/delta-cache.js";
 import { formatDidYouMeanSuffix, isEnoentError } from "../utils/path-suggest.js";
 import { getCachedOutline, setCachedOutline } from "../utils/workspace-cache.js";
 import {
@@ -819,8 +823,8 @@ export async function runReadSlices(
         fullText: string;
       }
     | { kind: "skeleton"; header: string; blocks: SkeletonBlock[]; fullText: string }
-    | { kind: "prunable"; header: string; blocks: PrunableBlock[]; fullText: string }
-    | { kind: "static"; fullText: string };
+    | { kind: "prunable"; header: string; blocks: PrunableBlock[]; fullText: string; onCommit?: () => void }
+    | { kind: "static"; fullText: string; onCommit?: () => void };
 
   const sectionEntries: RenderedSection[] = [];
 
@@ -906,6 +910,7 @@ export async function runReadSlices(
           const { lines, encoding } = await loadLines(absPath);
           const totalLines = lines.length;
           const blocks: PrunableBlock[] = [];
+          const pendingCommits: Array<() => void> = [];
 
           for (const range of req.ranges) {
             if (!Array.isArray(range) || range.length < 2) {
@@ -935,18 +940,35 @@ export async function runReadSlices(
               continue;
             }
 
-            const width = String(end).length;
-            const blockHeader = `--- L${start}-L${end} (of ${totalLines}) ---`;
-            const bodyLines: string[] = [];
-            for (let ln = start; ln <= end; ln++) {
-              const num = String(ln).padStart(width, " ");
-              bodyLines.push(`${num}: ${lines[ln - 1] ?? ""}`);
-            }
-            blocks.push({
-              header: blockHeader,
-              lines: bodyLines,
-              fullText: `${blockHeader}\n${bodyLines.join("\n")}`,
+            const sliceLines = lines.slice(start - 1, end);
+            const deltaRes = resolveSliceDelta(absPath, start, end, sliceLines, {
+              relPath,
+              deferUpdate: true,
             });
+            if (deltaRes.commit) {
+              pendingCommits.push(deltaRes.commit);
+            }
+
+            if (deltaRes.mode === "unchanged") {
+              blocks.push({ fullText: deltaRes.summaryLine });
+            } else if (deltaRes.mode === "delta") {
+              blocks.push({
+                fullText: `[delta: ${relPath} L${start}-L${end} (saved ${deltaRes.savedPct}%, ${formatDeltaByteSize(deltaRes.savedBytes)})]\n${deltaRes.text}`,
+              });
+            } else {
+              const width = String(end).length;
+              const blockHeader = `--- L${start}-L${end} (of ${totalLines}) ---`;
+              const bodyLines: string[] = [];
+              for (let ln = start; ln <= end; ln++) {
+                const num = String(ln).padStart(width, " ");
+                bodyLines.push(`${num}: ${lines[ln - 1] ?? ""}`);
+              }
+              blocks.push({
+                header: blockHeader,
+                lines: bodyLines,
+                fullText: `${blockHeader}\n${bodyLines.join("\n")}`,
+              });
+            }
           }
 
           const sectionHeader = `## Slice: ${relPath} (${totalLines} lines)${formatEncodingTag(encoding)}`;
@@ -955,6 +977,13 @@ export async function runReadSlices(
             header: sectionHeader,
             blocks,
             fullText: `${sectionHeader}\n${blocks.map((b) => b.fullText).join("\n")}`,
+            ...(pendingCommits.length > 0
+              ? {
+                  onCommit: () => {
+                    for (const fn of pendingCommits) fn();
+                  },
+                }
+              : {}),
           };
         } catch (err) {
           const hint = await maybeDidYouMean(err, absPath);
@@ -1187,6 +1216,9 @@ export async function runReadSlices(
   const isOverBudget = rawChars > maxChars || rawBytes > maxBytes;
 
   if (!isOverBudget) {
+    for (const s of sectionEntries) {
+      if (s.kind === "static") s.onCommit?.();
+    }
     return {
       text: sectionEntries.map((s) => s.fullText).join(separator),
       isError: false,
@@ -1340,6 +1372,20 @@ export async function runReadSlices(
     }
   } else {
     body = joinedAfterPrune;
+  }
+
+  // Only commit delta snapshots for slice sections that were delivered untruncated
+  for (let idx = 0; idx < sectionEntries.length; idx++) {
+    const entry = sectionEntries[idx]!;
+    if (
+      (entry.kind === "prunable" || entry.kind === "static") &&
+      entry.onCommit &&
+      charSizes[idx]! <= charBudgets[idx]! &&
+      byteSizes[idx]! <= byteBudgets[idx]! &&
+      body.includes(entry.fullText)
+    ) {
+      entry.onCommit();
+    }
   }
 
   let actualFooter = "";
