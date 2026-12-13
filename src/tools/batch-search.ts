@@ -2,6 +2,7 @@ import { isUtf8 } from "node:buffer";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import {
+  coerceBatchSearchArgs,
   formatCorruptedArrayError,
   isPlainObject,
   parseMaybeJsonArray,
@@ -4194,12 +4195,13 @@ export async function runBatchSearch(
   input: BatchSearchInput,
   options: BatchSearchRuntimeOptions = {},
 ): Promise<{ text: string; isError: boolean }> {
-  const parsedQueries = parseMaybeJsonArray(input?.queries);
+  const normalizedInput = coerceBatchSearchArgs(input);
+  const parsedQueries = parseMaybeJsonArray(normalizedInput?.queries);
   if (!parsedQueries.ok) {
     if (
       parsedQueries.kind === "corrupted_literal" ||
       (parsedQueries.kind === "wrong_type" &&
-        (typeof input?.queries === "boolean" || input?.queries === null))
+        (typeof normalizedInput?.queries === "boolean" || normalizedInput?.queries === null))
     ) {
       return {
         text: formatCorruptedArrayError({
@@ -4209,7 +4211,9 @@ export async function runBatchSearch(
             {
               label: "queries",
               value:
-                parsedQueries.kind === "corrupted_literal" ? parsedQueries.value : input.queries,
+                parsedQueries.kind === "corrupted_literal"
+                  ? parsedQueries.value
+                  : normalizedInput.queries,
               expected: "an array of query objects",
             },
           ],
@@ -4268,7 +4272,7 @@ export async function runBatchSearch(
   }
   const queries = rawQueries as unknown as SearchQuery[];
 
-  const baseCwd = resolvePath(input.cwd || process.cwd());
+  const baseCwd = resolvePath(normalizedInput.cwd || process.cwd());
   try {
     const st = await fs.stat(baseCwd);
     if (!st.isDirectory()) {
@@ -4278,7 +4282,7 @@ export async function runBatchSearch(
     return { text: `Error: cwd does not exist: ${baseCwd}`, isError: true };
   }
 
-  const maxChars = clampInt(input.maxChars, 500, DEFAULT_INLINE_MAX_BYTES, 8_500);
+  const maxChars = clampInt(normalizedInput.maxChars, 500, DEFAULT_INLINE_MAX_BYTES, 8_500);
   const maxBytes = DEFAULT_INLINE_MAX_BYTES;
   const needsTextSearch = queries.some(
     (q) =>
