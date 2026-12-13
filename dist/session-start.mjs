@@ -6,6 +6,9 @@ import { promises as fs5 } from "node:fs";
 import path7 from "node:path";
 import { fileURLToPath } from "node:url";
 
+// src/utils/shape-digest.ts
+var MAX_JSON_INPUT_CHARS = 512 * 1024;
+
 // src/utils/output-filter.ts
 var DEFAULT_INLINE_MAX_BYTES = 8800;
 function sliceUtf8Bytes(text, maxBytes) {

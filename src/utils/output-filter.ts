@@ -1,4 +1,6 @@
 // Matches standard ANSI CSI / OSC escape sequences
+import { tryBuildShapeDigest } from "./shape-digest.js";
+
 const ANSI_REGEX =
   // eslint-disable-next-line no-control-regex
   /\x1B(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1B]*(?:\x07|\x1B\\)|[@-Z\\-_])/g;
@@ -878,8 +880,11 @@ function compactLongFailureLines(lines: string[], maxChars: number): string {
     keepIndices.add(i);
   }
 
-  // No real error markers found: fill backward from the very end across all lines
+  // No real error markers found: try structural shape digest (JSON outliers / Drain logs)
+  // before falling back to tail-only packing across raw lines.
   if (firstErrorLineIdx === -1) {
+    const shaped = tryBuildShapeDigest(fullText, limit);
+    if (shaped !== null) return shaped;
     const allIndices = Array.from({ length: lines.length }, (_, idx) => idx);
     const tailPacked = packTailIndices(lines, allIndices, limit, true, true);
     if (tailPacked.text) return tailPacked.text;
@@ -1104,6 +1109,125 @@ export function formatExitFailureLabel(
   return `exit ${exitCode ?? "err"}`;
 }
 
+export interface MaskedRunnerFailure {
+  runner: string;
+  summary: string;
+}
+
+const MASKED_NODE_TEST_FAIL_RE = /^(?:ℹ|#)\s*fail\s+([1-9]\d*)\s*$/;
+const MASKED_PYTEST_FAIL_RE =
+  /^={3,}\s+.*\b([1-9]\d*)\s+(failed|errors?)\b.*={3,}\s*$/i;
+const MASKED_VITEST_JEST_FAIL_RE =
+  /^\s*(?:Test Files|Test Suites|Tests)\s+(?:.*\b)?([1-9]\d*)\s+failed\b/;
+const MASKED_CARGO_FAIL_RE =
+  /^test result:\s+FAILED\.\s+\d+\s+passed;\s+([1-9]\d*)\s+failed\b/;
+const MASKED_CARGO_FAIL_BARE_RE = /^test result:\s+FAILED\./;
+const MASKED_GO_TEST_FAIL_RE = /^(?:--- FAIL:\s+(\S+)|FAIL\t(\S+)\s+)/;
+const MASKED_MOCHA_PASSING_RE = /^\s*\d+\s+passing\b/;
+const MASKED_MOCHA_FAILING_RE = /^\s*([1-9]\d*)\s+failing\b/;
+const MASKED_UNITTEST_FAIL_RE = /^FAILED\s+\((?:failures|errors)=([1-9]\d*)/;
+const MASKED_RSPEC_FAIL_RE = /^\d+\s+examples?,\s+([1-9]\d*)\s+failures?\b/;
+const MASKED_TAP_HEADER_RE = /^(?:TAP version \d+|1\.\.\d+)\s*$/;
+const MASKED_TAP_NOT_OK_RE = /^not ok\s+\d+\b/;
+
+/**
+ * Detects explicit test-runner failure summaries hidden behind a zero exit code
+ * (for example, `npm test | tail`, `pytest || true`, or shell wrappers that mask `$LASTEXITCODE`).
+ * Strictly requires count >= 1 on unambiguous runner summary lines so passing summaries
+ * (`0 failed`, `fail 0`) and ordinary prose never false-positive.
+ */
+export function detectMaskedRunnerFailure(
+  stdout: string,
+  stderr: string,
+): MaskedRunnerFailure | null {
+  const combined = [
+    normalizeTerminalOutput(stdout),
+    normalizeTerminalOutput(stderr),
+  ]
+    .filter(Boolean)
+    .join("\n");
+  if (!combined) return null;
+
+  const rawLines = combined.split("\n");
+  // Bound scan on huge logs: inspect first 500 + last 4000 lines
+  const lines =
+    rawLines.length <= 4_500
+      ? rawLines
+      : [...rawLines.slice(0, 500), ...rawLines.slice(-4_000)];
+
+  let sawTapHeader = false;
+  let tapNotOkCount = 0;
+  let sawMochaPassing = false;
+  let mochaFailingCount = 0;
+  let goFailCount = 0;
+  let firstGoFailName = "";
+
+  for (const rawLine of lines) {
+    const line = rawLine.trimEnd();
+    if (!line) continue;
+
+    const nodeMatch = MASKED_NODE_TEST_FAIL_RE.exec(line.trim());
+    if (nodeMatch) {
+      return { runner: "node:test", summary: `${nodeMatch[1]} failed` };
+    }
+    const pytestMatch = MASKED_PYTEST_FAIL_RE.exec(line.trim());
+    if (pytestMatch) {
+      return { runner: "pytest", summary: `${pytestMatch[1]} ${pytestMatch[2]!.toLowerCase()}` };
+    }
+    const vitestMatch = MASKED_VITEST_JEST_FAIL_RE.exec(line);
+    if (vitestMatch) {
+      return { runner: "vitest/jest", summary: `${vitestMatch[1]} failed` };
+    }
+    const cargoMatch = MASKED_CARGO_FAIL_RE.exec(line.trim());
+    if (cargoMatch) {
+      return { runner: "cargo test", summary: `${cargoMatch[1]} failed` };
+    }
+    if (MASKED_CARGO_FAIL_BARE_RE.test(line.trim())) {
+      return { runner: "cargo test", summary: "FAILED" };
+    }
+    const unittestMatch = MASKED_UNITTEST_FAIL_RE.exec(line.trim());
+    if (unittestMatch) {
+      return { runner: "unittest", summary: `${unittestMatch[1]} failed` };
+    }
+    const rspecMatch = MASKED_RSPEC_FAIL_RE.exec(line.trim());
+    if (rspecMatch) {
+      return { runner: "rspec", summary: `${rspecMatch[1]} failures` };
+    }
+
+    const goMatch = MASKED_GO_TEST_FAIL_RE.exec(line);
+    if (goMatch) {
+      goFailCount++;
+      if (!firstGoFailName) firstGoFailName = goMatch[1] || goMatch[2] || "";
+    }
+    if (MASKED_MOCHA_PASSING_RE.test(line)) {
+      sawMochaPassing = true;
+    }
+    const mochaFail = MASKED_MOCHA_FAILING_RE.exec(line);
+    if (mochaFail) {
+      mochaFailingCount = Number.parseInt(mochaFail[1]!, 10) || mochaFailingCount;
+    }
+    if (MASKED_TAP_HEADER_RE.test(line.trim())) {
+      sawTapHeader = true;
+    } else if (MASKED_TAP_NOT_OK_RE.test(line.trim())) {
+      tapNotOkCount++;
+    }
+  }
+
+  if (goFailCount > 0) {
+    return {
+      runner: "go test",
+      summary: goFailCount === 1 && firstGoFailName ? firstGoFailName : `${goFailCount} failed`,
+    };
+  }
+  if (mochaFailingCount > 0 && sawMochaPassing) {
+    return { runner: "mocha", summary: `${mochaFailingCount} failing` };
+  }
+  if (sawTapHeader && tapNotOkCount > 0) {
+    return { runner: "TAP", summary: `${tapNotOkCount} not ok` };
+  }
+  return null;
+}
+
 export interface FormatCompactCommandOutputParams {
   stdout: string;
   stderr: string;
@@ -1111,6 +1235,7 @@ export interface FormatCompactCommandOutputParams {
   signal?: NodeJS.Signals | null;
   timedOut: boolean;
   error?: string;
+  forceFailure?: boolean;
   maxChars: number;
 }
 
@@ -1405,7 +1530,7 @@ export function prepareCompactCommandOutput(
     };
   }
 
-  if (params.exitCode === 0) {
+  if (params.exitCode === 0 && !params.forceFailure) {
     if (!combined) {
       return {
         kind: "pass-empty",
