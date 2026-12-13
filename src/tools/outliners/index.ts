@@ -7,6 +7,7 @@ import {
   extractShellSymbols,
   extractTerraformSymbols,
 } from "./devops-schema.js";
+import { extractDiffSymbols, looksLikeUnifiedDiff } from "./diff.js";
 import { extractGdScriptSymbols } from "./gdscript.js";
 import { extractGoSymbols, extractRustSymbols } from "./go-rust.js";
 import {
@@ -141,7 +142,13 @@ export function extractSymbolsFromLines(filePath: string, lines: string[]): Symb
     case ".tfvars":
     case ".hcl":
       return extractTerraformSymbols(lines);
+    case ".diff":
+    case ".patch":
+      return extractDiffSymbols(lines);
     default:
+      if (looksLikeUnifiedDiff(lines)) {
+        return extractDiffSymbols(lines);
+      }
       return extractTsJsSymbols(lines);
   }
 }

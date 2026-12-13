@@ -3,13 +3,13 @@
 
 
 // src/benchmark.ts
-import { promises as fs3 } from "node:fs";
-import path3 from "node:path";
+import { promises as fs4 } from "node:fs";
+import path4 from "node:path";
 
 // src/benchmark-core.ts
-import { createReadStream, promises as fs } from "node:fs";
-import path from "node:path";
-import readline from "node:readline";
+import { createReadStream as createReadStream2, promises as fs3 } from "node:fs";
+import path3 from "node:path";
+import readline2 from "node:readline";
 
 // src/utils/symbol-shorthand.ts
 function splitSymbolShorthandSpec(raw) {
@@ -55,6 +55,789 @@ function splitSymbolShorthandSpec(raw) {
     filePath,
     namesPart: trimmed.slice(splitAt + sepLen)
   };
+}
+
+// src/utils/safety-audit.ts
+import { createReadStream, promises as fs2 } from "node:fs";
+import path2 from "node:path";
+import readline from "node:readline";
+
+// src/utils/benchmark-cli-helpers.ts
+import { promises as fs } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+var MAX_RELATIVE_TIME_VALUE = 36500;
+var MAX_DAYS_VALUE = 3650;
+var MAX_TIME_FILTER_LENGTH = 64;
+var POSITIVE_INT_RE = /^\d{1,16}$/;
+var RELATIVE_TIME_RE = /^(\d{1,5})([mhdw])$/i;
+var ISO_DATE_PREFIX_RE = /^(\d{4})-(\d{2})-(\d{2})(?:[T ](.+))?$/i;
+var ISO_TIME_PART_RE = /^(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?(?: ?(?:(z)|([+-])(\d{2}):?(\d{2})))?$/i;
+function hasUnsafeControlChars(value) {
+  return value.includes("\0") || value.includes("\r") || value.includes("\n");
+}
+function getEnvValue(env, key, platform) {
+  const direct = env[key];
+  if (direct !== void 0) return direct;
+  if (platform === "win32") {
+    const lower = key.toLowerCase();
+    for (const [k, v] of Object.entries(env)) {
+      if (k.toLowerCase() === lower) return v;
+    }
+  }
+  return void 0;
+}
+function getPathApi(platform) {
+  if (platform === process.platform) return path;
+  return platform === "win32" ? path.win32 : path.posix;
+}
+function parsePositiveInt(raw, max = Number.MAX_SAFE_INTEGER) {
+  if (!POSITIVE_INT_RE.test(raw)) return null;
+  const n = Number(raw);
+  if (!Number.isSafeInteger(n) || n < 1 || n > max) return null;
+  return n;
+}
+function isLeapYear(year) {
+  return year % 4 === 0 && year % 100 !== 0 || year % 400 === 0;
+}
+function daysInMonth(year, month) {
+  if (month === 2) return isLeapYear(year) ? 29 : 28;
+  if (month === 4 || month === 6 || month === 9 || month === 11) return 30;
+  return 31;
+}
+function isValidCalendarDate(year, month, day) {
+  if (!Number.isInteger(year) || !Number.isInteger(month) || !Number.isInteger(day)) {
+    return false;
+  }
+  if (month < 1 || month > 12) return false;
+  return day >= 1 && day <= daysInMonth(year, month);
+}
+function parseTimeFilter(raw, opts = {}) {
+  if (typeof raw !== "string" || hasUnsafeControlChars(raw)) return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > MAX_TIME_FILTER_LENGTH) return null;
+  const nowMs = opts.nowMs ?? Date.now();
+  if (!Number.isFinite(nowMs)) return null;
+  const endOfDayIfDateOnly = opts.endOfDayIfDateOnly ?? false;
+  const lower = trimmed.toLowerCase();
+  if (lower === "now") {
+    return nowMs;
+  }
+  if (lower === "today" || lower === "yesterday") {
+    const d = new Date(nowMs);
+    const year2 = d.getFullYear();
+    const month2 = d.getMonth();
+    const day2 = d.getDate() - (lower === "yesterday" ? 1 : 0);
+    const boundary = endOfDayIfDateOnly ? new Date(year2, month2, day2, 23, 59, 59, 999) : new Date(year2, month2, day2, 0, 0, 0, 0);
+    const ms2 = boundary.getTime();
+    return Number.isFinite(ms2) ? ms2 : null;
+  }
+  const relMatch = RELATIVE_TIME_RE.exec(trimmed);
+  if (relMatch) {
+    const amount = Number(relMatch[1]);
+    if (!Number.isSafeInteger(amount) || amount < 1 || amount > MAX_RELATIVE_TIME_VALUE) {
+      return null;
+    }
+    const unit = relMatch[2].toLowerCase();
+    const unitMs = unit === "m" ? 6e4 : unit === "h" ? 36e5 : unit === "d" ? 864e5 : 7 * 864e5;
+    const ms2 = nowMs - amount * unitMs;
+    return Number.isFinite(ms2) ? ms2 : null;
+  }
+  const isoMatch = ISO_DATE_PREFIX_RE.exec(trimmed);
+  if (!isoMatch) return null;
+  const yearStr = isoMatch[1];
+  const monthStr = isoMatch[2];
+  const dayStr = isoMatch[3];
+  const year = Number(yearStr);
+  const month = Number(monthStr);
+  const day = Number(dayStr);
+  if (!isValidCalendarDate(year, month, day)) return null;
+  const timePart = isoMatch[4];
+  if (timePart === void 0) {
+    const normalized2 = endOfDayIfDateOnly ? `${yearStr}-${monthStr}-${dayStr}T23:59:59.999Z` : `${yearStr}-${monthStr}-${dayStr}T00:00:00.000Z`;
+    const ms2 = Date.parse(normalized2);
+    return Number.isFinite(ms2) ? ms2 : null;
+  }
+  const timeMatch = ISO_TIME_PART_RE.exec(timePart);
+  if (!timeMatch) return null;
+  const hourStr = timeMatch[1];
+  const minStr = timeMatch[2];
+  const secStr = timeMatch[3] ?? "00";
+  const fracStr = timeMatch[4];
+  const zFlag = timeMatch[5];
+  const tzSign = timeMatch[6];
+  const tzHourStr = timeMatch[7];
+  const tzMinStr = timeMatch[8];
+  const hour = Number(hourStr);
+  const min = Number(minStr);
+  const sec = Number(secStr);
+  if (hour > 23 || min > 59 || sec > 59) return null;
+  let tzPart = "";
+  if (zFlag) {
+    tzPart = "Z";
+  } else if (tzSign && tzHourStr && tzMinStr) {
+    const tzHour = Number(tzHourStr);
+    const tzMin = Number(tzMinStr);
+    if (tzHour > 23 || tzMin > 59) return null;
+    tzPart = `${tzSign}${tzHourStr}:${tzMinStr}`;
+  }
+  const msPart = fracStr ? `.${fracStr.padEnd(3, "0").slice(0, 3)}` : "";
+  const normalized = `${yearStr}-${monthStr}-${dayStr}T${hourStr}:${minStr}:${secStr}${msPart}${tzPart}`;
+  const ms = Date.parse(normalized);
+  return Number.isFinite(ms) ? ms : null;
+}
+function getHomeDir(env = process.env, platform = process.platform) {
+  if (platform === "win32") {
+    const userProfile = getEnvValue(env, "USERPROFILE", platform)?.trim();
+    if (userProfile) return userProfile;
+    const drive = getEnvValue(env, "HOMEDRIVE", platform)?.trim();
+    const homePath = getEnvValue(env, "HOMEPATH", platform)?.trim();
+    if (drive && homePath) return `${drive}${homePath}`;
+    const home = getEnvValue(env, "HOME", platform)?.trim();
+    if (home) return home;
+    return os.homedir();
+  }
+  return env.HOME?.trim() || env.USERPROFILE?.trim() || os.homedir();
+}
+function expandHomePath(rawPath, env = process.env, platform = process.platform) {
+  if (typeof rawPath !== "string" || hasUnsafeControlChars(rawPath)) {
+    return null;
+  }
+  const trimmed = rawPath.trim();
+  if (!trimmed) return null;
+  if (trimmed === "~") {
+    const home = getHomeDir(env, platform);
+    return hasUnsafeControlChars(home) ? null : home;
+  }
+  if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
+    const home = getHomeDir(env, platform);
+    if (hasUnsafeControlChars(home)) return null;
+    const rest = trimmed.slice(2);
+    const pathApi = getPathApi(platform);
+    return rest ? pathApi.join(home, rest) : home;
+  }
+  return trimmed;
+}
+async function discoverLocalBrainDirs(env = process.env, platform = process.platform) {
+  const pathApi = getPathApi(platform);
+  const home = getHomeDir(env, platform);
+  const seen = /* @__PURE__ */ new Set();
+  const dirs = [];
+  const addDir = (p) => {
+    const resolved = pathApi.resolve(p);
+    const key = platform === "win32" || platform === "darwin" ? resolved.toLowerCase() : resolved;
+    if (seen.has(key)) return;
+    seen.add(key);
+    dirs.push(resolved);
+  };
+  if (home && !hasUnsafeControlChars(home)) {
+    addDir(pathApi.join(home, ".gemini", "antigravity", "brain"));
+    addDir(pathApi.join(home, ".gemini", "antigravity-acp", "brain"));
+    addDir(pathApi.join(home, ".gemini", "antigravity-cli", "brain"));
+    addDir(pathApi.join(home, ".gemini", "antigravity-ide", "brain"));
+  }
+  const addIfExistingDir = async (p) => {
+    try {
+      const st = await fs.stat(p);
+      if (st.isDirectory()) addDir(p);
+    } catch (err) {
+      const code = err && typeof err === "object" && "code" in err && typeof err.code === "string" ? err.code : "";
+      if (code === "EACCES" || code === "EPERM") {
+        addDir(p);
+      }
+    }
+  };
+  if (home && !hasUnsafeControlChars(home)) {
+    const t3ProvidersDir = pathApi.join(
+      home,
+      ".t3",
+      "userdata",
+      "providers",
+      "antigravity"
+    );
+    try {
+      const entries = await fs.readdir(t3ProvidersDir, { withFileTypes: true });
+      for (const entry of entries) {
+        if (!entry.isDirectory()) continue;
+        await addIfExistingDir(
+          pathApi.join(t3ProvidersDir, entry.name, "antigravity-acp", "brain")
+        );
+      }
+    } catch {
+    }
+  }
+  const rawGeminiHome = getEnvValue(env, "GEMINI_HOME", platform);
+  if (rawGeminiHome !== void 0) {
+    const expandedGeminiHome = expandHomePath(rawGeminiHome, env, platform);
+    if (expandedGeminiHome) {
+      const resolvedGeminiHome = pathApi.resolve(expandedGeminiHome);
+      await addIfExistingDir(
+        pathApi.join(resolvedGeminiHome, "antigravity", "brain")
+      );
+      await addIfExistingDir(
+        pathApi.join(resolvedGeminiHome, "antigravity-acp", "brain")
+      );
+      await addIfExistingDir(
+        pathApi.join(resolvedGeminiHome, "antigravity-cli", "brain")
+      );
+      await addIfExistingDir(
+        pathApi.join(resolvedGeminiHome, "antigravity-ide", "brain")
+      );
+    }
+  }
+  const rawAppDataDir = getEnvValue(env, "ANTIGRAVITY_APP_DATA_DIR", platform);
+  if (rawAppDataDir !== void 0) {
+    const expandedAppDataDir = expandHomePath(rawAppDataDir, env, platform);
+    if (expandedAppDataDir) {
+      const resolvedAppDataDir = pathApi.resolve(expandedAppDataDir);
+      await addIfExistingDir(pathApi.join(resolvedAppDataDir, "brain"));
+    }
+  }
+  return dirs;
+}
+function resolveSurfaceBrainDirs(env = process.env, platform = process.platform) {
+  const pathApi = getPathApi(platform);
+  const rawGeminiHome = getEnvValue(env, "GEMINI_HOME", platform);
+  if (rawGeminiHome !== void 0) {
+    if (hasUnsafeControlChars(rawGeminiHome)) {
+      throw new Error("GEMINI_HOME contains invalid control characters");
+    }
+    const expanded = expandHomePath(rawGeminiHome, env, platform);
+    if (expanded) {
+      const geminiRoot2 = pathApi.resolve(expanded);
+      return {
+        desktopBrain: pathApi.join(geminiRoot2, "antigravity", "brain"),
+        cliBrain: pathApi.join(geminiRoot2, "antigravity-cli", "brain"),
+        fromGeminiHome: true
+      };
+    }
+  }
+  const home = getHomeDir(env, platform);
+  if (hasUnsafeControlChars(home)) {
+    throw new Error("Home directory path contains invalid control characters");
+  }
+  const geminiRoot = pathApi.join(home, ".gemini");
+  return {
+    desktopBrain: pathApi.join(geminiRoot, "antigravity", "brain"),
+    cliBrain: pathApi.join(geminiRoot, "antigravity-cli", "brain"),
+    fromGeminiHome: false
+  };
+}
+function formatAnalyzeZeroSessionHint(opts) {
+  const { targets, isLocal, hasTimeFilter } = opts;
+  const maxPaths = 3;
+  let line1;
+  if (isLocal && targets.length > 0) {
+    line1 = `Hint: no matching sessions found across ${targets.length} scanned local brain dir(s).`;
+  } else if (targets.length <= maxPaths) {
+    line1 = `Hint: no matching sessions found in ${targets.join(", ")}.`;
+  } else {
+    line1 = `Hint: no matching sessions found across ${targets.length} scanned path(s) (e.g. ${targets.slice(0, maxPaths).join(", ")}).`;
+  }
+  const line2 = hasTimeFilter ? "Active time filter (--since/--until/--days) may have excluded older sessions; try a wider window or omit it." : isLocal ? "Verify transcripts exist under ~/.gemini/*/brain (or pass an explicit transcript path)." : "Verify the target contains Antigravity transcript.jsonl or transcript_full.jsonl files.";
+  return `${line1}
+${line2}
+`;
+}
+function formatSurfacesZeroSessionHint(opts) {
+  const {
+    desktopBrain,
+    cliBrain,
+    desktopSessions,
+    cliSessions,
+    hasTimeFilter,
+    fromGeminiHome
+  } = opts;
+  if (desktopSessions > 0 && cliSessions > 0) return null;
+  const missing = [];
+  if (desktopSessions === 0) missing.push(`Desktop 2.0 (${desktopBrain})`);
+  if (cliSessions === 0) missing.push(`CLI (${cliBrain})`);
+  const line1 = `Hint: 0 matching sessions found for ${missing.join(" and ")}.`;
+  const details = [];
+  if (hasTimeFilter) {
+    details.push(
+      "Active time filter (--since/--until/--days) may have excluded older sessions"
+    );
+  }
+  if (fromGeminiHome) {
+    details.push(
+      "GEMINI_HOME is explicitly set (unset GEMINI_HOME to scan ~/.gemini)"
+    );
+  }
+  if (details.length === 0) {
+    return `${line1}
+`;
+  }
+  return `${line1}
+${details.join("; ")}.
+`;
+}
+function isPermissionDeniedSkipped(item) {
+  if (item.code === "EACCES" || item.code === "EPERM") return true;
+  return /\b(?:EACCES|EPERM)\b/.test(item.reason);
+}
+function formatSkippedFilesWarning(skippedFiles) {
+  if (skippedFiles.length === 0) return null;
+  const maxShown = 10;
+  const lines = [
+    `Warning: skipped ${skippedFiles.length} unreadable/corrupted transcript file(s):`
+  ];
+  for (const item of skippedFiles.slice(0, maxShown)) {
+    lines.push(`  - ${item.path}: ${item.reason}`);
+  }
+  if (skippedFiles.length > maxShown) {
+    lines.push(`  ... and ${skippedFiles.length - maxShown} more`);
+  }
+  const permissionDenied = skippedFiles.filter(isPermissionDeniedSkipped);
+  if (permissionDenied.length > 0) {
+    const codes = [
+      ...new Set(
+        permissionDenied.map((item) => {
+          if (item.code === "EACCES" || item.code === "EPERM") return item.code;
+          const match = /\b(EACCES|EPERM)\b/.exec(item.reason);
+          return match ? match[1] : "EACCES/EPERM";
+        })
+      )
+    ];
+    const codeLabel = codes.length === 1 ? codes[0] : "EACCES/EPERM";
+    lines.push(
+      `Hint: ${permissionDenied.length} skipped path(s) blocked by permission denied (${codeLabel}) \u2014 check agent/OS sandbox read access to the brain directory or run outside sandbox.`
+    );
+  }
+  return `${lines.join("\n")}
+`;
+}
+
+// src/utils/safety-audit.ts
+var SIR_FLASH_LITE_RATE_CLIFF_5H = 4400;
+var SIR_FLASH_LITE_WARN_RATIO = 0.75;
+var FIVE_HOURS_MS = 5 * 36e5;
+var MAX_DISCOVER_DEPTH = 3;
+var SAFETY_LOG_NAME_RE = /^(?:language_server[^/\\]*|cli(?:[-_.][^/\\]*)?)\.log$/i;
+var GLUED_GLOG_SPLIT_RE = /(?=[IWEF]\d{4} \d{2}:\d{2}:\d{2}(?:\.\d{1,6})? \d+)/;
+var GLOG_TS_RE = /^[IWEF](\d{2})(\d{2}) (\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))? /;
+var ISO_TS_RE = /^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:?\d{2})?)/;
+var STAGE1_RE = /\bagy_tool_safety\b/;
+var STAGE1_ALLOW_RE = /\b(?:triggered\s*[:=]\s*false|allowed_tool|allowed_subcommand|allowed_tool_action|allowed_pipe_chain|allowed_command)\b/i;
+var STAGE1_ESCALATE_RE = /\b(?:triggered\s*[:=]\s*true|unsupported_tool|unquoted_shell_operators|unknown_command|empty_pipe_segment|unallowed_subcommand_flag)\b/i;
+var STAGE1_MCP_RE = /unsupported_tool\s*[:=]\s*mcp_/i;
+var STAGE2_RE = /\bsir_flash_lite\b/;
+var FAILSAFE_CASCADE_RE = /parent\s+sir_flash_lite\s+failed/i;
+var TRIGGERED_TRUE_RE = /\btriggered\s*[:=]\s*true\b/i;
+var STAGE3_RE = /\b(?:severe_internal_risks_agy|gemini-4-hydrogen-sonar)\b/;
+var HTTP_429_RE = /\b(?:HTTP(?:\/\d(?:\.\d)?)?\s+429|status(?:\s+code)?\s*[:=]\s*429|code\s*[:=]\s*429|429\s+Too\s+Many\s+Requests)\b/i;
+var RESOURCE_EXHAUSTED_RE = /\bRESOURCE_EXHAUSTED\b/;
+var KEYED_LATENCY_RE = /\b(?:latency|duration|elapsed|took|time)(?:_ms)?\s*[:= ]\s*(\d{1,7}(?:\.\d{1,4})?)\s*(ms|µs|us|s)\b/i;
+var KEYED_LATENCY_MS_RE = /\b(?:latency|duration|elapsed)_ms\s*[:=]\s*(\d{1,7}(?:\.\d{1,4})?)\b/i;
+var INLINE_LATENCY_RE = /(?:\bin\s+|\()(\d{1,7}(?:\.\d{1,4})?)\s*(ms|s)\b/i;
+var KEYED_PAYLOAD_RE = /\b(?:payload_chars|char_count|chars|prompt_chars|trajectory_chars|content_length|payload_size|payload|size|len|length)\s*[:=]\s*(\d{1,9}(?:\.\d{1,3})?)\s*(kb|kib|mb|mib|bytes|b|chars?)?\b/i;
+var INLINE_PAYLOAD_RE = /\b(\d{1,9}(?:\.\d{1,3})?)\s*(chars|characters|kb|kib|mb|mib|bytes)\b/i;
+function isSafetyLogFileName(fileName) {
+  return SAFETY_LOG_NAME_RE.test(fileName);
+}
+function round1(n) {
+  return Math.round(n * 10) / 10;
+}
+function extractTimestampMs(seg) {
+  const g = GLOG_TS_RE.exec(seg);
+  if (g) {
+    const mon = Number(g[1]);
+    const day = Number(g[2]);
+    const hr = Number(g[3]);
+    const min = Number(g[4]);
+    const sec = Number(g[5]);
+    const ms = g[6] ? Number(g[6].padEnd(3, "0").slice(0, 3)) : 0;
+    if (mon >= 1 && mon <= 12 && day >= 1 && day <= 31 && hr <= 23 && min <= 59 && sec <= 59) {
+      return Date.UTC(2026, mon - 1, day, hr, min, sec, ms);
+    }
+  }
+  const iso = ISO_TS_RE.exec(seg);
+  if (iso) {
+    const parsed = Date.parse(iso[1]);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return null;
+}
+function toMs(raw, unit) {
+  const val = Number(raw);
+  if (!Number.isFinite(val) || val < 0) return null;
+  const u = unit.toLowerCase();
+  const ms = u === "s" ? val * 1e3 : u === "us" || u === "\xB5s" ? val / 1e3 : val;
+  return ms <= 6e5 ? ms : null;
+}
+function extractLatencyMs(seg) {
+  const m1 = KEYED_LATENCY_RE.exec(seg);
+  if (m1) return toMs(m1[1], m1[2]);
+  const m2 = KEYED_LATENCY_MS_RE.exec(seg);
+  if (m2) return toMs(m2[1], "ms");
+  const m3 = INLINE_LATENCY_RE.exec(seg);
+  if (m3) return toMs(m3[1], m3[2]);
+  return null;
+}
+function extractPayloadChars(seg) {
+  const m = KEYED_PAYLOAD_RE.exec(seg) ?? INLINE_PAYLOAD_RE.exec(seg);
+  if (!m) return null;
+  const val = Number(m[1]);
+  if (!Number.isFinite(val) || val <= 0) return null;
+  const unit = (m[2] ?? "").toLowerCase();
+  const mult = unit === "mb" || unit === "mib" ? 1024 * 1024 : unit === "kb" || unit === "kib" ? 1024 : 1;
+  const chars = Math.round(val * mult);
+  return chars >= 1 && chars <= 5e7 ? chars : null;
+}
+function computePeak5h(timestamps, totalCount) {
+  if (timestamps.length === 0) return totalCount;
+  const sorted = [...timestamps].sort((a, b) => a - b);
+  let left = 0;
+  let peak = 0;
+  for (let right = 0; right < sorted.length; right++) {
+    while (sorted[right] - sorted[left] > FIVE_HOURS_MS) {
+      left++;
+    }
+    const count = right - left + 1;
+    if (count > peak) peak = count;
+  }
+  const untimestamped = Math.max(0, totalCount - timestamps.length);
+  return Math.max(peak, untimestamped);
+}
+function summarizeLatencies(samples) {
+  if (samples.length === 0) {
+    return { count: 0, avg: null, p50: null, p90: null, max: null, total: 0 };
+  }
+  const sorted = [...samples].sort((a, b) => a - b);
+  let sum = 0;
+  for (const v of sorted) sum += v;
+  const n = sorted.length;
+  const p50 = sorted[Math.floor((n - 1) * 0.5)];
+  const p90 = sorted[Math.floor((n - 1) * 0.9)];
+  return {
+    count: n,
+    avg: round1(sum / n),
+    p50: round1(p50),
+    p90: round1(p90),
+    max: round1(sorted[n - 1]),
+    total: round1(sum)
+  };
+}
+var SafetyAuditAccumulator = class {
+  filesScanned = 0;
+  linesScanned = 0;
+  bytesScanned = 0;
+  sources = [];
+  skippedFiles = [];
+  s1Total = 0;
+  s1Allowed = 0;
+  s1Escalated = 0;
+  s1McpEscalated = 0;
+  s2Count = 0;
+  s2Triggered = 0;
+  s2Latencies = [];
+  s2Timestamps = [];
+  s3Count = 0;
+  s3FailSafe = 0;
+  s3Latencies = [];
+  s3Payloads = [];
+  http429Count = 0;
+  resourceExhaustedCount = 0;
+  rateLimit429Total = 0;
+  processLine(rawLine) {
+    this.linesScanned++;
+    if (!rawLine) return;
+    const segments = rawLine.split(GLUED_GLOG_SPLIT_RE);
+    for (const seg of segments) {
+      if (!seg) continue;
+      if (STAGE1_RE.test(seg)) {
+        this.s1Total++;
+        if (STAGE1_ESCALATE_RE.test(seg)) {
+          this.s1Escalated++;
+          if (STAGE1_MCP_RE.test(seg)) this.s1McpEscalated++;
+        } else if (STAGE1_ALLOW_RE.test(seg)) {
+          this.s1Allowed++;
+        }
+      }
+      const isCascade = FAILSAFE_CASCADE_RE.test(seg);
+      if (!isCascade && STAGE2_RE.test(seg)) {
+        this.s2Count++;
+        if (TRIGGERED_TRUE_RE.test(seg)) this.s2Triggered++;
+        const lat = extractLatencyMs(seg);
+        if (lat !== null) this.s2Latencies.push(lat);
+        const ts = extractTimestampMs(seg);
+        if (ts !== null) this.s2Timestamps.push(ts);
+      }
+      if (STAGE3_RE.test(seg) || isCascade) {
+        this.s3Count++;
+        if (isCascade) this.s3FailSafe++;
+        const lat = extractLatencyMs(seg);
+        if (lat !== null) this.s3Latencies.push(lat);
+        const chars = extractPayloadChars(seg);
+        if (chars !== null) this.s3Payloads.push(chars);
+      }
+      const has429 = HTTP_429_RE.test(seg);
+      const hasResExh = RESOURCE_EXHAUSTED_RE.test(seg);
+      if (has429 || hasResExh) {
+        this.rateLimit429Total++;
+        if (has429) this.http429Count++;
+        if (hasResExh) this.resourceExhaustedCount++;
+      }
+    }
+  }
+  finalize() {
+    const s2Lat = summarizeLatencies(this.s2Latencies);
+    const s3Lat = summarizeLatencies(this.s3Latencies);
+    const peak5h = computePeak5h(this.s2Timestamps, this.s2Count);
+    const utilization = Math.round(peak5h / SIR_FLASH_LITE_RATE_CLIFF_5H * 1e4) / 1e4;
+    const approachingRateCliff = peak5h >= Math.floor(SIR_FLASH_LITE_RATE_CLIFF_5H * SIR_FLASH_LITE_WARN_RATIO);
+    let totalPayload = 0;
+    let maxPayload = null;
+    for (const c of this.s3Payloads) {
+      totalPayload += c;
+      if (maxPayload === null || c > maxPayload) maxPayload = c;
+    }
+    const warnings = [];
+    if (approachingRateCliff) {
+      warnings.push(
+        `Stage 2 sir_flash_lite peak 5h volume (${peak5h.toLocaleString("en-US")}) is at ${(utilization * 100).toFixed(1)}% of the ${SIR_FLASH_LITE_RATE_CLIFF_5H.toLocaleString("en-US")}/5h rate cliff \u2014 pack mutating/search/check ops into batched agy-fast calls to cut cloud reviews to 1/N.`
+      );
+    }
+    if (this.rateLimit429Total > 0) {
+      warnings.push(
+        `Observed ${this.rateLimit429Total} genuine HTTP 429 / RESOURCE_EXHAUSTED event(s) (HTTP 429: ${this.http429Count}, RESOURCE_EXHAUSTED: ${this.resourceExhaustedCount}).`
+      );
+    }
+    return {
+      filesScanned: this.filesScanned,
+      filesSkipped: this.skippedFiles.length,
+      linesScanned: this.linesScanned,
+      bytesScanned: this.bytesScanned,
+      sources: this.sources,
+      skippedFiles: this.skippedFiles,
+      stage1: {
+        total: this.s1Total,
+        allowed: this.s1Allowed,
+        escalated: this.s1Escalated,
+        mcpEscalated: this.s1McpEscalated
+      },
+      stage2: {
+        count: this.s2Count,
+        triggered: this.s2Triggered,
+        latencyCount: s2Lat.count,
+        avgLatencyMs: s2Lat.avg,
+        p50LatencyMs: s2Lat.p50,
+        p90LatencyMs: s2Lat.p90,
+        maxLatencyMs: s2Lat.max,
+        totalLatencyMs: s2Lat.total,
+        peak5hCount: peak5h,
+        rateCliffLimit5h: SIR_FLASH_LITE_RATE_CLIFF_5H,
+        rateCliffUtilization: utilization,
+        approachingRateCliff
+      },
+      stage3: {
+        count: this.s3Count,
+        failSafeCascades: this.s3FailSafe,
+        latencyCount: s3Lat.count,
+        avgLatencyMs: s3Lat.avg,
+        p50LatencyMs: s3Lat.p50,
+        p90LatencyMs: s3Lat.p90,
+        maxLatencyMs: s3Lat.max,
+        totalLatencyMs: s3Lat.total,
+        payloadSamples: this.s3Payloads.length,
+        avgPayloadChars: this.s3Payloads.length > 0 ? Math.round(totalPayload / this.s3Payloads.length) : null,
+        maxPayloadChars: maxPayload,
+        totalPayloadChars: totalPayload
+      },
+      rateLimit429: {
+        count: this.rateLimit429Total,
+        http429Count: this.http429Count,
+        resourceExhaustedCount: this.resourceExhaustedCount
+      },
+      warnings
+    };
+  }
+};
+async function collectLogsInDir(dirPath, depth, out, seen, platform) {
+  if (depth > MAX_DISCOVER_DEPTH) return;
+  let entries;
+  try {
+    entries = await fs2.readdir(dirPath, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    const full = path2.join(dirPath, entry.name);
+    if (entry.isFile() && isSafetyLogFileName(entry.name)) {
+      const key = platform === "win32" || platform === "darwin" ? full.toLowerCase() : full;
+      if (!seen.has(key)) {
+        seen.add(key);
+        out.push(full);
+      }
+    } else if (entry.isDirectory() && depth < MAX_DISCOVER_DEPTH) {
+      await collectLogsInDir(full, depth + 1, out, seen, platform);
+    }
+  }
+}
+async function discoverSafetyLogFiles(baseDirs, env = process.env, platform = process.platform) {
+  const out = [];
+  const seen = /* @__PURE__ */ new Set();
+  const addFile = (p) => {
+    const resolved = path2.resolve(p);
+    const key = platform === "win32" || platform === "darwin" ? resolved.toLowerCase() : resolved;
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push(resolved);
+    }
+  };
+  if (baseDirs && baseDirs.length > 0) {
+    for (const raw of baseDirs) {
+      const expanded = expandHomePath(raw, env, platform);
+      if (!expanded) continue;
+      const resolved = path2.resolve(expanded);
+      try {
+        const st = await fs2.stat(resolved);
+        if (st.isFile()) {
+          addFile(resolved);
+        } else if (st.isDirectory()) {
+          await collectLogsInDir(resolved, 0, out, seen, platform);
+        }
+      } catch {
+      }
+    }
+    return out.sort();
+  }
+  const candidateDirs = [];
+  const home = getHomeDir(env, platform);
+  if (home && !hasUnsafeControlChars(home)) {
+    candidateDirs.push(
+      path2.join(home, ".gemini", "antigravity", "logs"),
+      path2.join(home, ".gemini", "antigravity-cli", "logs"),
+      path2.join(home, ".gemini", "antigravity-acp", "logs"),
+      path2.join(home, ".gemini", "antigravity-ide", "logs"),
+      path2.join(home, ".gemini", "antigravity"),
+      path2.join(home, ".gemini", "antigravity-cli")
+    );
+    if (platform === "darwin") {
+      candidateDirs.push(
+        path2.join(home, "Library", "Logs", "Antigravity"),
+        path2.join(home, "Library", "Application Support", "Antigravity", "logs")
+      );
+    } else if (platform === "linux") {
+      candidateDirs.push(
+        path2.join(home, ".config", "Antigravity", "logs"),
+        path2.join(home, ".cache", "Antigravity", "logs")
+      );
+    }
+  }
+  if (platform === "win32") {
+    for (const key of ["APPDATA", "LOCALAPPDATA"]) {
+      const val = env[key]?.trim();
+      if (val && !hasUnsafeControlChars(val)) {
+        candidateDirs.push(path2.join(val, "Antigravity", "logs"));
+      }
+    }
+  }
+  for (const key of ["GEMINI_HOME", "ANTIGRAVITY_APP_DATA_DIR"]) {
+    const raw = env[key];
+    if (raw) {
+      const expanded = expandHomePath(raw, env, platform);
+      if (expanded) {
+        candidateDirs.push(
+          path2.resolve(expanded, "logs"),
+          path2.resolve(expanded, "antigravity", "logs"),
+          path2.resolve(expanded, "antigravity-cli", "logs"),
+          path2.resolve(expanded)
+        );
+      }
+    }
+  }
+  const visitedDirs = /* @__PURE__ */ new Set();
+  for (const dir of candidateDirs) {
+    const resolved = path2.resolve(dir);
+    const key = platform === "win32" || platform === "darwin" ? resolved.toLowerCase() : resolved;
+    if (visitedDirs.has(key)) continue;
+    visitedDirs.add(key);
+    await collectLogsInDir(resolved, 0, out, seen, platform);
+  }
+  return out.sort();
+}
+async function analyzeSafetyLogFiles(paths) {
+  const acc = new SafetyAuditAccumulator();
+  const filesToScan = [];
+  const seen = /* @__PURE__ */ new Set();
+  for (const raw of paths) {
+    const resolved = path2.resolve(raw);
+    try {
+      const st = await fs2.stat(resolved);
+      if (st.isDirectory()) {
+        await collectLogsInDir(resolved, 0, filesToScan, seen, process.platform);
+      } else if (st.isFile()) {
+        const key = process.platform === "win32" || process.platform === "darwin" ? resolved.toLowerCase() : resolved;
+        if (!seen.has(key)) {
+          seen.add(key);
+          filesToScan.push(resolved);
+        }
+      }
+    } catch (err) {
+      const code = err && typeof err === "object" && "code" in err && typeof err.code === "string" ? err.code : void 0;
+      acc.skippedFiles.push({
+        path: resolved,
+        reason: err instanceof Error ? err.message : String(err),
+        ...code ? { code } : {}
+      });
+    }
+  }
+  for (const filePath of filesToScan) {
+    try {
+      const st = await fs2.stat(filePath);
+      const stream = createReadStream(filePath, { encoding: "utf8" });
+      const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
+      try {
+        for await (const line of rl) {
+          acc.processLine(line);
+        }
+      } finally {
+        rl.close();
+        stream.destroy();
+      }
+      acc.filesScanned++;
+      acc.bytesScanned += st.size;
+      acc.sources.push(filePath);
+    } catch (err) {
+      const code = err && typeof err === "object" && "code" in err && typeof err.code === "string" ? err.code : void 0;
+      acc.skippedFiles.push({
+        path: filePath,
+        reason: err instanceof Error ? err.message : String(err),
+        ...code ? { code } : {}
+      });
+    }
+  }
+  return acc.finalize();
+}
+function formatSafetyAuditReport(summary) {
+  const { stage1: s1, stage2: s2, stage3: s3, rateLimit429: rl } = summary;
+  const s2LatText = s2.latencyCount > 0 ? `avg ${s2.avgLatencyMs}ms, p50 ${s2.p50LatencyMs}ms, p90 ${s2.p90LatencyMs}ms, max ${s2.maxLatencyMs}ms (${s2.latencyCount} samples)` : "n/a";
+  const s3LatText = s3.latencyCount > 0 ? `avg ${s3.avgLatencyMs}ms, max ${s3.maxLatencyMs}ms (${s3.latencyCount} samples)` : "n/a";
+  const s3PayloadText = s3.payloadSamples > 0 ? `avg ${s3.avgPayloadChars?.toLocaleString("en-US")} chars, max ${s3.maxPayloadChars?.toLocaleString("en-US")} chars (${s3.payloadSamples} samples)` : "n/a";
+  const cliffPct = `${(s2.rateCliffUtilization * 100).toFixed(1)}%`;
+  const lines = [
+    "## Safety Monitor Audit (Read-Only Local Logs)",
+    "",
+    "| Metric | Value |",
+    "| :--- | ---: |",
+    `| Log files scanned (lines) | ${summary.filesScanned} (${summary.linesScanned.toLocaleString("en-US")} lines) |`,
+    `| Stage 1 local allowlist (agy_tool_safety) | ${s1.total} (allowed: ${s1.allowed}, escalated: ${s1.escalated}${s1.mcpEscalated > 0 ? `, mcp: ${s1.mcpEscalated}` : ""}) |`,
+    `| Stage 2 cloud screen (sir_flash_lite) | ${s2.count} (triggered: ${s2.triggered}) |`,
+    `| Stage 2 latency | ${s2LatText} |`,
+    `| Stage 2 5h rate cliff (${s2.rateCliffLimit5h.toLocaleString("en-US")}/5h) | ${s2.peak5hCount.toLocaleString("en-US")} (${cliffPct})${s2.approachingRateCliff ? " [WARNING]" : ""} |`,
+    `| Stage 3 deep review (severe_internal_risks_agy / sonar) | ${s3.count}${s3.failSafeCascades > 0 ? ` (fail-safe cascades: ${s3.failSafeCascades})` : ""} |`,
+    `| Stage 3 latency | ${s3LatText} |`,
+    `| Stage 3 payload size | ${s3PayloadText} |`,
+    `| Rate limits (HTTP 429 / RESOURCE_EXHAUSTED) | ${rl.count} (429: ${rl.http429Count}, RESOURCE_EXHAUSTED: ${rl.resourceExhaustedCount}) |`
+  ];
+  if (summary.warnings.length > 0) {
+    lines.push("", "### Safety Audit Warnings", "");
+    for (const w of summary.warnings) {
+      lines.push(`- [warn] ${w}`);
+    }
+  }
+  return lines.join("\n");
 }
 
 // src/benchmark-core.ts
@@ -712,8 +1495,8 @@ function parseTranscriptJsonlLine(rawLine) {
 async function parseTranscriptJsonlFileDetailed(filePath) {
   const steps = [];
   let malformedLines = 0;
-  const stream = createReadStream(filePath, { encoding: "utf8" });
-  const rl = readline.createInterface({
+  const stream = createReadStream2(filePath, { encoding: "utf8" });
+  const rl = readline2.createInterface({
     input: stream,
     crlfDelay: Infinity
   });
@@ -2555,7 +3338,7 @@ async function collectTranscriptFiles(inputs, onSkipped) {
   const recordPermissionError = (targetPath, err) => {
     const code = extractErrorCode(err);
     if (code !== "EACCES" && code !== "EPERM") return;
-    const resolved = path.resolve(targetPath);
+    const resolved = path3.resolve(targetPath);
     if (seenSkippedPaths.has(resolved)) return;
     seenSkippedPaths.add(resolved);
     onSkipped?.(makeSkippedEntry(targetPath, err));
@@ -2563,9 +3346,9 @@ async function collectTranscriptFiles(inputs, onSkipped) {
   async function recordFile(filePath) {
     let key;
     try {
-      key = await fs.realpath(filePath);
+      key = await fs3.realpath(filePath);
     } catch {
-      key = path.resolve(filePath);
+      key = path3.resolve(filePath);
     }
     if (seenRealFiles.has(key)) return;
     seenRealFiles.add(key);
@@ -2575,7 +3358,7 @@ async function collectTranscriptFiles(inputs, onSkipped) {
     if (depth > 10) return;
     let stat;
     try {
-      stat = await fs.stat(target);
+      stat = await fs3.stat(target);
     } catch (err) {
       recordPermissionError(target, err);
       return;
@@ -2587,22 +3370,22 @@ async function collectTranscriptFiles(inputs, onSkipped) {
     if (!stat.isDirectory()) return;
     let realDir;
     try {
-      realDir = await fs.realpath(target);
+      realDir = await fs3.realpath(target);
     } catch {
-      realDir = path.resolve(target);
+      realDir = path3.resolve(target);
     }
     if (visitedRealDirs.has(realDir)) return;
     visitedRealDirs.add(realDir);
     let entries;
     try {
-      entries = await fs.readdir(target, { withFileTypes: true });
+      entries = await fs3.readdir(target, { withFileTypes: true });
     } catch (err) {
       recordPermissionError(target, err);
       return;
     }
     const resolvedEntries = [];
     for (const entry of entries) {
-      const fullPath = path.join(target, entry.name);
+      const fullPath = path3.join(target, entry.name);
       if (entry.isDirectory()) {
         resolvedEntries.push({
           name: entry.name,
@@ -2619,7 +3402,7 @@ async function collectTranscriptFiles(inputs, onSkipped) {
         });
       } else if (entry.isSymbolicLink()) {
         try {
-          const linkStat = await fs.stat(fullPath);
+          const linkStat = await fs3.stat(fullPath);
           resolvedEntries.push({
             name: entry.name,
             fullPath,
@@ -2637,15 +3420,15 @@ async function collectTranscriptFiles(inputs, onSkipped) {
     const fileNames = new Set(
       resolvedEntries.filter((e) => e.isFile).map((e) => e.name)
     );
-    const isSystemGeneratedDir = path.basename(target) === ".system_generated";
+    const isSystemGeneratedDir = path3.basename(target) === ".system_generated";
     const hasSystemGeneratedChild = dirNames.has(".system_generated");
     const brainContext = inBrainLayout || isSystemGeneratedDir || hasSystemGeneratedChild || isBrainPath(target);
     const hasFull = fileNames.has("transcript_full.jsonl");
     const hasBasic = fileNames.has("transcript.jsonl");
     if (hasFull) {
-      await recordFile(path.join(target, "transcript_full.jsonl"));
+      await recordFile(path3.join(target, "transcript_full.jsonl"));
     } else if (hasBasic) {
-      await recordFile(path.join(target, "transcript.jsonl"));
+      await recordFile(path3.join(target, "transcript.jsonl"));
     }
     for (const entry of resolvedEntries) {
       if (entry.isDir) {
@@ -2664,7 +3447,7 @@ async function collectTranscriptFiles(inputs, onSkipped) {
     }
   }
   for (const inp of inputs) {
-    await walk(path.resolve(inp));
+    await walk(path3.resolve(inp));
   }
   return found.sort();
 }
@@ -2708,7 +3491,7 @@ async function sortFilesByRecentMtime(files, onSkipped) {
     const results = await Promise.all(
       slice.map(async (file) => {
         try {
-          const stat = await fs.stat(file);
+          const stat = await fs3.stat(file);
           return { ok: true, file, mtimeMs: stat.mtimeMs };
         } catch (err) {
           return {
@@ -3184,352 +3967,6 @@ function formatUsageSplitMarkdown(split) {
   return lines.join("\n");
 }
 
-// src/utils/benchmark-cli-helpers.ts
-import { promises as fs2 } from "node:fs";
-import os from "node:os";
-import path2 from "node:path";
-var MAX_RELATIVE_TIME_VALUE = 36500;
-var MAX_DAYS_VALUE = 3650;
-var MAX_TIME_FILTER_LENGTH = 64;
-var POSITIVE_INT_RE = /^\d{1,16}$/;
-var RELATIVE_TIME_RE = /^(\d{1,5})([mhdw])$/i;
-var ISO_DATE_PREFIX_RE = /^(\d{4})-(\d{2})-(\d{2})(?:[T ](.+))?$/i;
-var ISO_TIME_PART_RE = /^(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?(?: ?(?:(z)|([+-])(\d{2}):?(\d{2})))?$/i;
-function hasUnsafeControlChars(value) {
-  return value.includes("\0") || value.includes("\r") || value.includes("\n");
-}
-function getEnvValue(env, key, platform) {
-  const direct = env[key];
-  if (direct !== void 0) return direct;
-  if (platform === "win32") {
-    const lower = key.toLowerCase();
-    for (const [k, v] of Object.entries(env)) {
-      if (k.toLowerCase() === lower) return v;
-    }
-  }
-  return void 0;
-}
-function getPathApi(platform) {
-  if (platform === process.platform) return path2;
-  return platform === "win32" ? path2.win32 : path2.posix;
-}
-function parsePositiveInt(raw, max = Number.MAX_SAFE_INTEGER) {
-  if (!POSITIVE_INT_RE.test(raw)) return null;
-  const n = Number(raw);
-  if (!Number.isSafeInteger(n) || n < 1 || n > max) return null;
-  return n;
-}
-function isLeapYear(year) {
-  return year % 4 === 0 && year % 100 !== 0 || year % 400 === 0;
-}
-function daysInMonth(year, month) {
-  if (month === 2) return isLeapYear(year) ? 29 : 28;
-  if (month === 4 || month === 6 || month === 9 || month === 11) return 30;
-  return 31;
-}
-function isValidCalendarDate(year, month, day) {
-  if (!Number.isInteger(year) || !Number.isInteger(month) || !Number.isInteger(day)) {
-    return false;
-  }
-  if (month < 1 || month > 12) return false;
-  return day >= 1 && day <= daysInMonth(year, month);
-}
-function parseTimeFilter(raw, opts = {}) {
-  if (typeof raw !== "string" || hasUnsafeControlChars(raw)) return null;
-  const trimmed = raw.trim();
-  if (!trimmed || trimmed.length > MAX_TIME_FILTER_LENGTH) return null;
-  const nowMs = opts.nowMs ?? Date.now();
-  if (!Number.isFinite(nowMs)) return null;
-  const endOfDayIfDateOnly = opts.endOfDayIfDateOnly ?? false;
-  const lower = trimmed.toLowerCase();
-  if (lower === "now") {
-    return nowMs;
-  }
-  if (lower === "today" || lower === "yesterday") {
-    const d = new Date(nowMs);
-    const year2 = d.getFullYear();
-    const month2 = d.getMonth();
-    const day2 = d.getDate() - (lower === "yesterday" ? 1 : 0);
-    const boundary = endOfDayIfDateOnly ? new Date(year2, month2, day2, 23, 59, 59, 999) : new Date(year2, month2, day2, 0, 0, 0, 0);
-    const ms2 = boundary.getTime();
-    return Number.isFinite(ms2) ? ms2 : null;
-  }
-  const relMatch = RELATIVE_TIME_RE.exec(trimmed);
-  if (relMatch) {
-    const amount = Number(relMatch[1]);
-    if (!Number.isSafeInteger(amount) || amount < 1 || amount > MAX_RELATIVE_TIME_VALUE) {
-      return null;
-    }
-    const unit = relMatch[2].toLowerCase();
-    const unitMs = unit === "m" ? 6e4 : unit === "h" ? 36e5 : unit === "d" ? 864e5 : 7 * 864e5;
-    const ms2 = nowMs - amount * unitMs;
-    return Number.isFinite(ms2) ? ms2 : null;
-  }
-  const isoMatch = ISO_DATE_PREFIX_RE.exec(trimmed);
-  if (!isoMatch) return null;
-  const yearStr = isoMatch[1];
-  const monthStr = isoMatch[2];
-  const dayStr = isoMatch[3];
-  const year = Number(yearStr);
-  const month = Number(monthStr);
-  const day = Number(dayStr);
-  if (!isValidCalendarDate(year, month, day)) return null;
-  const timePart = isoMatch[4];
-  if (timePart === void 0) {
-    const normalized2 = endOfDayIfDateOnly ? `${yearStr}-${monthStr}-${dayStr}T23:59:59.999Z` : `${yearStr}-${monthStr}-${dayStr}T00:00:00.000Z`;
-    const ms2 = Date.parse(normalized2);
-    return Number.isFinite(ms2) ? ms2 : null;
-  }
-  const timeMatch = ISO_TIME_PART_RE.exec(timePart);
-  if (!timeMatch) return null;
-  const hourStr = timeMatch[1];
-  const minStr = timeMatch[2];
-  const secStr = timeMatch[3] ?? "00";
-  const fracStr = timeMatch[4];
-  const zFlag = timeMatch[5];
-  const tzSign = timeMatch[6];
-  const tzHourStr = timeMatch[7];
-  const tzMinStr = timeMatch[8];
-  const hour = Number(hourStr);
-  const min = Number(minStr);
-  const sec = Number(secStr);
-  if (hour > 23 || min > 59 || sec > 59) return null;
-  let tzPart = "";
-  if (zFlag) {
-    tzPart = "Z";
-  } else if (tzSign && tzHourStr && tzMinStr) {
-    const tzHour = Number(tzHourStr);
-    const tzMin = Number(tzMinStr);
-    if (tzHour > 23 || tzMin > 59) return null;
-    tzPart = `${tzSign}${tzHourStr}:${tzMinStr}`;
-  }
-  const msPart = fracStr ? `.${fracStr.padEnd(3, "0").slice(0, 3)}` : "";
-  const normalized = `${yearStr}-${monthStr}-${dayStr}T${hourStr}:${minStr}:${secStr}${msPart}${tzPart}`;
-  const ms = Date.parse(normalized);
-  return Number.isFinite(ms) ? ms : null;
-}
-function getHomeDir(env = process.env, platform = process.platform) {
-  if (platform === "win32") {
-    const userProfile = getEnvValue(env, "USERPROFILE", platform)?.trim();
-    if (userProfile) return userProfile;
-    const drive = getEnvValue(env, "HOMEDRIVE", platform)?.trim();
-    const homePath = getEnvValue(env, "HOMEPATH", platform)?.trim();
-    if (drive && homePath) return `${drive}${homePath}`;
-    const home = getEnvValue(env, "HOME", platform)?.trim();
-    if (home) return home;
-    return os.homedir();
-  }
-  return env.HOME?.trim() || env.USERPROFILE?.trim() || os.homedir();
-}
-function expandHomePath(rawPath, env = process.env, platform = process.platform) {
-  if (typeof rawPath !== "string" || hasUnsafeControlChars(rawPath)) {
-    return null;
-  }
-  const trimmed = rawPath.trim();
-  if (!trimmed) return null;
-  if (trimmed === "~") {
-    const home = getHomeDir(env, platform);
-    return hasUnsafeControlChars(home) ? null : home;
-  }
-  if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
-    const home = getHomeDir(env, platform);
-    if (hasUnsafeControlChars(home)) return null;
-    const rest = trimmed.slice(2);
-    const pathApi = getPathApi(platform);
-    return rest ? pathApi.join(home, rest) : home;
-  }
-  return trimmed;
-}
-async function discoverLocalBrainDirs(env = process.env, platform = process.platform) {
-  const pathApi = getPathApi(platform);
-  const home = getHomeDir(env, platform);
-  const seen = /* @__PURE__ */ new Set();
-  const dirs = [];
-  const addDir = (p) => {
-    const resolved = pathApi.resolve(p);
-    const key = platform === "win32" || platform === "darwin" ? resolved.toLowerCase() : resolved;
-    if (seen.has(key)) return;
-    seen.add(key);
-    dirs.push(resolved);
-  };
-  if (home && !hasUnsafeControlChars(home)) {
-    addDir(pathApi.join(home, ".gemini", "antigravity", "brain"));
-    addDir(pathApi.join(home, ".gemini", "antigravity-acp", "brain"));
-    addDir(pathApi.join(home, ".gemini", "antigravity-cli", "brain"));
-    addDir(pathApi.join(home, ".gemini", "antigravity-ide", "brain"));
-  }
-  const addIfExistingDir = async (p) => {
-    try {
-      const st = await fs2.stat(p);
-      if (st.isDirectory()) addDir(p);
-    } catch (err) {
-      const code = err && typeof err === "object" && "code" in err && typeof err.code === "string" ? err.code : "";
-      if (code === "EACCES" || code === "EPERM") {
-        addDir(p);
-      }
-    }
-  };
-  if (home && !hasUnsafeControlChars(home)) {
-    const t3ProvidersDir = pathApi.join(
-      home,
-      ".t3",
-      "userdata",
-      "providers",
-      "antigravity"
-    );
-    try {
-      const entries = await fs2.readdir(t3ProvidersDir, { withFileTypes: true });
-      for (const entry of entries) {
-        if (!entry.isDirectory()) continue;
-        await addIfExistingDir(
-          pathApi.join(t3ProvidersDir, entry.name, "antigravity-acp", "brain")
-        );
-      }
-    } catch {
-    }
-  }
-  const rawGeminiHome = getEnvValue(env, "GEMINI_HOME", platform);
-  if (rawGeminiHome !== void 0) {
-    const expandedGeminiHome = expandHomePath(rawGeminiHome, env, platform);
-    if (expandedGeminiHome) {
-      const resolvedGeminiHome = pathApi.resolve(expandedGeminiHome);
-      await addIfExistingDir(
-        pathApi.join(resolvedGeminiHome, "antigravity", "brain")
-      );
-      await addIfExistingDir(
-        pathApi.join(resolvedGeminiHome, "antigravity-acp", "brain")
-      );
-      await addIfExistingDir(
-        pathApi.join(resolvedGeminiHome, "antigravity-cli", "brain")
-      );
-      await addIfExistingDir(
-        pathApi.join(resolvedGeminiHome, "antigravity-ide", "brain")
-      );
-    }
-  }
-  const rawAppDataDir = getEnvValue(env, "ANTIGRAVITY_APP_DATA_DIR", platform);
-  if (rawAppDataDir !== void 0) {
-    const expandedAppDataDir = expandHomePath(rawAppDataDir, env, platform);
-    if (expandedAppDataDir) {
-      const resolvedAppDataDir = pathApi.resolve(expandedAppDataDir);
-      await addIfExistingDir(pathApi.join(resolvedAppDataDir, "brain"));
-    }
-  }
-  return dirs;
-}
-function resolveSurfaceBrainDirs(env = process.env, platform = process.platform) {
-  const pathApi = getPathApi(platform);
-  const rawGeminiHome = getEnvValue(env, "GEMINI_HOME", platform);
-  if (rawGeminiHome !== void 0) {
-    if (hasUnsafeControlChars(rawGeminiHome)) {
-      throw new Error("GEMINI_HOME contains invalid control characters");
-    }
-    const expanded = expandHomePath(rawGeminiHome, env, platform);
-    if (expanded) {
-      const geminiRoot2 = pathApi.resolve(expanded);
-      return {
-        desktopBrain: pathApi.join(geminiRoot2, "antigravity", "brain"),
-        cliBrain: pathApi.join(geminiRoot2, "antigravity-cli", "brain"),
-        fromGeminiHome: true
-      };
-    }
-  }
-  const home = getHomeDir(env, platform);
-  if (hasUnsafeControlChars(home)) {
-    throw new Error("Home directory path contains invalid control characters");
-  }
-  const geminiRoot = pathApi.join(home, ".gemini");
-  return {
-    desktopBrain: pathApi.join(geminiRoot, "antigravity", "brain"),
-    cliBrain: pathApi.join(geminiRoot, "antigravity-cli", "brain"),
-    fromGeminiHome: false
-  };
-}
-function formatAnalyzeZeroSessionHint(opts) {
-  const { targets, isLocal, hasTimeFilter } = opts;
-  const maxPaths = 3;
-  let line1;
-  if (isLocal && targets.length > 0) {
-    line1 = `Hint: no matching sessions found across ${targets.length} scanned local brain dir(s).`;
-  } else if (targets.length <= maxPaths) {
-    line1 = `Hint: no matching sessions found in ${targets.join(", ")}.`;
-  } else {
-    line1 = `Hint: no matching sessions found across ${targets.length} scanned path(s) (e.g. ${targets.slice(0, maxPaths).join(", ")}).`;
-  }
-  const line2 = hasTimeFilter ? "Active time filter (--since/--until/--days) may have excluded older sessions; try a wider window or omit it." : isLocal ? "Verify transcripts exist under ~/.gemini/*/brain (or pass an explicit transcript path)." : "Verify the target contains Antigravity transcript.jsonl or transcript_full.jsonl files.";
-  return `${line1}
-${line2}
-`;
-}
-function formatSurfacesZeroSessionHint(opts) {
-  const {
-    desktopBrain,
-    cliBrain,
-    desktopSessions,
-    cliSessions,
-    hasTimeFilter,
-    fromGeminiHome
-  } = opts;
-  if (desktopSessions > 0 && cliSessions > 0) return null;
-  const missing = [];
-  if (desktopSessions === 0) missing.push(`Desktop 2.0 (${desktopBrain})`);
-  if (cliSessions === 0) missing.push(`CLI (${cliBrain})`);
-  const line1 = `Hint: 0 matching sessions found for ${missing.join(" and ")}.`;
-  const details = [];
-  if (hasTimeFilter) {
-    details.push(
-      "Active time filter (--since/--until/--days) may have excluded older sessions"
-    );
-  }
-  if (fromGeminiHome) {
-    details.push(
-      "GEMINI_HOME is explicitly set (unset GEMINI_HOME to scan ~/.gemini)"
-    );
-  }
-  if (details.length === 0) {
-    return `${line1}
-`;
-  }
-  return `${line1}
-${details.join("; ")}.
-`;
-}
-function isPermissionDeniedSkipped(item) {
-  if (item.code === "EACCES" || item.code === "EPERM") return true;
-  return /\b(?:EACCES|EPERM)\b/.test(item.reason);
-}
-function formatSkippedFilesWarning(skippedFiles) {
-  if (skippedFiles.length === 0) return null;
-  const maxShown = 10;
-  const lines = [
-    `Warning: skipped ${skippedFiles.length} unreadable/corrupted transcript file(s):`
-  ];
-  for (const item of skippedFiles.slice(0, maxShown)) {
-    lines.push(`  - ${item.path}: ${item.reason}`);
-  }
-  if (skippedFiles.length > maxShown) {
-    lines.push(`  ... and ${skippedFiles.length - maxShown} more`);
-  }
-  const permissionDenied = skippedFiles.filter(isPermissionDeniedSkipped);
-  if (permissionDenied.length > 0) {
-    const codes = [
-      ...new Set(
-        permissionDenied.map((item) => {
-          if (item.code === "EACCES" || item.code === "EPERM") return item.code;
-          const match = /\b(EACCES|EPERM)\b/.exec(item.reason);
-          return match ? match[1] : "EACCES/EPERM";
-        })
-      )
-    ];
-    const codeLabel = codes.length === 1 ? codes[0] : "EACCES/EPERM";
-    lines.push(
-      `Hint: ${permissionDenied.length} skipped path(s) blocked by permission denied (${codeLabel}) \u2014 check agent/OS sandbox read access to the brain directory or run outside sandbox.`
-    );
-  }
-  return `${lines.join("\n")}
-`;
-}
-
 // src/benchmark.ts
 function warnSkippedFiles(skippedFiles) {
   const warning = formatSkippedFilesWarning(skippedFiles);
@@ -3540,7 +3977,7 @@ function warnSkippedFiles(skippedFiles) {
 async function assertPathsExist(paths) {
   for (const p of paths) {
     try {
-      await fs3.stat(path3.resolve(p));
+      await fs4.stat(path4.resolve(p));
     } catch (err) {
       const code = err && typeof err === "object" && "code" in err && typeof err.code === "string" ? err.code : "";
       if (code === "EACCES" || code === "EPERM") {
@@ -3660,25 +4097,81 @@ function finalizeTimeWindow(state, nowMs) {
   if (untilMs !== void 0) resolved.untilMs = untilMs;
   return resolved;
 }
+async function resolveSafetyLogInputs(rawSpecs) {
+  const expanded = [];
+  for (const raw of rawSpecs) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    if (trimmed.includes(",")) {
+      try {
+        await fs4.stat(path4.resolve(trimmed));
+        expanded.push(trimmed);
+        continue;
+      } catch {
+        for (const part of trimmed.split(",")) {
+          const seg = part.trim();
+          if (seg) expanded.push(seg);
+        }
+        continue;
+      }
+    }
+    expanded.push(trimmed);
+  }
+  return expanded;
+}
+async function runSafetyAuditForSpecs(explicitSpecs) {
+  if (explicitSpecs.length > 0) {
+    const targets = await resolveSafetyLogInputs(explicitSpecs);
+    if (targets.length === 0) {
+      process.stderr.write("Error: --safety-logs requires at least one file or directory path\n");
+      return null;
+    }
+    if (!await assertPathsExist(targets)) {
+      return null;
+    }
+    const files2 = await discoverSafetyLogFiles(targets);
+    return analyzeSafetyLogFiles(files2);
+  }
+  const files = await discoverSafetyLogFiles();
+  return analyzeSafetyLogFiles(files);
+}
+function tryConsumeSafetyLogsFlag(args, index, outSpecs) {
+  const a = args[index];
+  if (a === "--safety-logs" || a.startsWith("--safety-logs=")) {
+    const fromEquals = a.startsWith("--safety-logs=");
+    const nextIndex = fromEquals ? index : index + 1;
+    const raw = fromEquals ? a.slice("--safety-logs=".length) : args[nextIndex];
+    if (!raw || !fromEquals && raw.startsWith("-")) {
+      process.stderr.write("Error: --safety-logs requires a file or directory path\n");
+      return { kind: "error" };
+    }
+    outSpecs.push(raw);
+    return { kind: "consumed", nextIndex };
+  }
+  return { kind: "unmatched" };
+}
 function printUsage() {
   process.stdout.write(
     [
       "Usage:",
-      "  node dist/benchmark.mjs analyze <path...> [--recent <N>] [--since <TIME>] [--until <TIME>] [--days <N>] [--split-usage] [--json]",
-      "  node dist/benchmark.mjs analyze --local [--recent <N>] [--since <TIME>] [--until <TIME>] [--days <N>] [--split-usage] [--json]",
+      "  node dist/benchmark.mjs analyze <path...> [--recent <N>] [--since <TIME>] [--until <TIME>] [--days <N>] [--split-usage] [--safety-logs <path>] [--safety-audit] [--json]",
+      "  node dist/benchmark.mjs analyze --local [--recent <N>] [--since <TIME>] [--until <TIME>] [--days <N>] [--split-usage] [--safety-logs <path>] [--safety-audit] [--json]",
       "  node dist/benchmark.mjs compare --before <path> --after <path> [--recent <N>] [--since <TIME>] [--until <TIME>] [--days <N>] [--json]",
       "  node dist/benchmark.mjs compare --surfaces [--recent <N>] [--since <TIME>] [--until <TIME>] [--days <N>] [--json]",
+      "  node dist/benchmark.mjs safety-audit [<path...>] [--safety-logs <path>] [--json]",
       "",
       "Options:",
-      "  --local         Scan local Antigravity brain dirs (Desktop 2.0, CLI, IDE, and ACP)",
-      "  --surfaces      Compare local Desktop 2.0 (~/.gemini/antigravity/brain) vs. CLI (~/.gemini/antigravity-cli/brain)",
-      "  --recent <N>    Analyze only the N most recently modified transcripts",
-      "  --since <TIME>  Include only steps at or after an ISO-8601 date/timestamp or relative time",
-      "                  (e.g. 2026-11-19T12:51:00+08:00, 2026-11-19, 7d, 24h, 30m, 2w, today, yesterday, now)",
-      "  --until <TIME>  Include only steps at or before an ISO-8601 date/timestamp or relative time",
-      "  --days <N>      Shorthand for --since <N>d (positive integer 1..3650; cannot combine with --since)",
-      "  --split-usage   Split metrics into sessions with vs. without agy-fast tool calls",
-      "  --json          Output raw JSON metrics"
+      "  --local                Scan local Antigravity brain dirs (Desktop 2.0, CLI, IDE, and ACP)",
+      "  --surfaces             Compare local Desktop 2.0 (~/.gemini/antigravity/brain) vs. CLI (~/.gemini/antigravity-cli/brain)",
+      "  --recent <N>           Analyze only the N most recently modified transcripts",
+      "  --since <TIME>         Include only steps at or after an ISO-8601 date/timestamp or relative time",
+      "                         (e.g. 2026-11-19T12:51:00+08:00, 2026-11-19, 7d, 24h, 30m, 2w, today, yesterday, now)",
+      "  --until <TIME>         Include only steps at or before an ISO-8601 date/timestamp or relative time",
+      "  --days <N>             Shorthand for --since <N>d (positive integer 1..3650; cannot combine with --since)",
+      "  --split-usage          Split metrics into sessions with vs. without agy-fast tool calls",
+      "  --safety-logs <path>   Scan local language_server*.log / cli*.log files (repeatable or comma-separated)",
+      "  --safety-audit         Append read-only safety monitor audit from local Antigravity logs",
+      "  --json                 Output raw JSON metrics"
     ].join("\n") + "\n"
   );
 }
@@ -3690,8 +4183,60 @@ async function main(argv) {
   }
   const cmd = args[0];
   const nowMs = Date.now();
+  if (cmd === "safety-audit") {
+    const safetySpecs = [];
+    let asJson = false;
+    let afterDoubleDash = false;
+    for (let i = 1; i < args.length; i++) {
+      const a = args[i];
+      if (!afterDoubleDash && a === "--") {
+        afterDoubleDash = true;
+        continue;
+      }
+      if (!afterDoubleDash && a === "--json") {
+        asJson = true;
+        continue;
+      }
+      if (!afterDoubleDash) {
+        const logRes = tryConsumeSafetyLogsFlag(args, i, safetySpecs);
+        if (logRes.kind === "error") {
+          process.exitCode = 1;
+          return;
+        }
+        if (logRes.kind === "consumed") {
+          i = logRes.nextIndex;
+          continue;
+        }
+        if (a.startsWith("-")) {
+          process.stderr.write(`Error: unknown option: ${a}
+`);
+          process.exitCode = 1;
+          return;
+        }
+      }
+      safetySpecs.push(a);
+    }
+    const safetyAudit = await runSafetyAuditForSpecs(safetySpecs);
+    if (safetyAudit === null) {
+      process.exitCode = 1;
+      return;
+    }
+    if (safetyAudit.filesScanned === 0) {
+      process.stderr.write(
+        "Hint: no language_server*.log or cli*.log files found. Pass --safety-logs <file-or-dir> to target specific logs.\n"
+      );
+    }
+    process.stdout.write(
+      asJson ? `${JSON.stringify({ safetyAudit }, null, 2)}
+` : `${formatSafetyAuditReport(safetyAudit)}
+`
+    );
+    return;
+  }
   if (cmd === "analyze") {
     const explicitTargets = [];
+    const safetySpecs = [];
+    let runSafetyAudit = false;
     let useLocal = false;
     let splitUsage = false;
     let asJson = false;
@@ -3715,7 +4260,21 @@ async function main(argv) {
         useLocal = true;
         continue;
       }
+      if (!afterDoubleDash && a === "--safety-audit") {
+        runSafetyAudit = true;
+        continue;
+      }
       if (!afterDoubleDash) {
+        const logRes = tryConsumeSafetyLogsFlag(args, i, safetySpecs);
+        if (logRes.kind === "error") {
+          process.exitCode = 1;
+          return;
+        }
+        if (logRes.kind === "consumed") {
+          runSafetyAudit = true;
+          i = logRes.nextIndex;
+          continue;
+        }
         const winRes = tryConsumeSharedWindowFlag(args, i, windowState, nowMs);
         if (winRes.kind === "error") {
           process.exitCode = 1;
@@ -3759,6 +4318,11 @@ async function main(argv) {
       process.exitCode = 1;
       return;
     }
+    const safetyAudit = runSafetyAudit ? await runSafetyAuditForSpecs(safetySpecs) : void 0;
+    if (runSafetyAudit && safetyAudit === null) {
+      process.exitCode = 1;
+      return;
+    }
     const skippedFiles = [];
     const opts = { ...windowOpts, skippedFiles };
     const hasTimeFilter = windowOpts.sinceMs !== void 0 || windowOpts.untilMs !== void 0;
@@ -3775,9 +4339,13 @@ async function main(argv) {
           })
         );
       }
+      const splitPayload = safetyAudit ? { ...split, safetyAudit } : split;
+      const splitMd = safetyAudit ? `${formatUsageSplitMarkdown(split)}
+
+${formatSafetyAuditReport(safetyAudit)}` : formatUsageSplitMarkdown(split);
       process.stdout.write(
-        asJson ? `${JSON.stringify(split, null, 2)}
-` : `${formatUsageSplitMarkdown(split)}
+        asJson ? `${JSON.stringify(splitPayload, null, 2)}
+` : `${splitMd}
 `
       );
       return;
@@ -3793,9 +4361,13 @@ async function main(argv) {
         })
       );
     }
+    const metricsPayload = safetyAudit ? { ...metrics, safetyAudit } : metrics;
+    const metricsMd = safetyAudit ? `${formatMetricsMarkdown(metrics)}
+
+${formatSafetyAuditReport(safetyAudit)}` : formatMetricsMarkdown(metrics);
     process.stdout.write(
-      asJson ? `${JSON.stringify(metrics, null, 2)}
-` : `${formatMetricsMarkdown(metrics)}
+      asJson ? `${JSON.stringify(metricsPayload, null, 2)}
+` : `${metricsMd}
 `
     );
     return;
