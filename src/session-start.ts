@@ -38,7 +38,6 @@ interface SessionStartPayload {
   model_name?: string;
   hookEventName?: string;
   hook_event_name?: string;
-  source?: string;
 }
 
 const MAX_STDIN_BYTES = 256 * 1024;

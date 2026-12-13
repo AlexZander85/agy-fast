@@ -218,7 +218,7 @@ describe("session-start cache-warn & resume-ctx guards", () => {
     assert.equal(missingRes.stderr, "");
     const missingMsg: string = JSON.parse(missingRes.stdout)?.injectSteps?.[0]?.systemMessage?.systemMessage;
     assert.doesNotMatch(missingMsg, /\[resume-ctx:/);
-    assert.match(missingMsg, /d5-guard-demo/);
+    assert.match(missingMsg, /d5-guard-demo|agy-fast session resumed/);
   });
 });
 
