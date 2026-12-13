@@ -321,17 +321,20 @@ describe("post-compact-anchor: extractUserRedlines & checkpoint markers", () => 
       const cp1 = findLatestCheckpointMarker(transcriptPath);
       assert.deepEqual(cp1, {
         index: 1,
-        key: "cp:1:2026-12-13T15:00:00Z",
+        key: "cp:ts:2026-12-13T15:00:00Z",
         timestamp: "2026-12-13T15:00:00Z",
+        userTurnsAfter: 0,
+        assistantTurnsAfter: 0,
       });
 
       const cp2Line = JSON.stringify({ type: "CHECKPOINT", summary: "second compaction" });
       await fs.appendFile(transcriptPath, `${cp2Line}\n`, "utf8");
       const cp2 = findLatestCheckpointMarker(transcriptPath);
-      assert.deepEqual(cp2, {
-        index: 2,
-        key: `cp:2:${Buffer.byteLength(cp2Line, "utf8")}`,
-      });
+      assert.ok(cp2 !== null);
+      assert.equal(cp2.index, 2);
+      assert.match(cp2.key, /^cp:h:[0-9a-f]{12}$/);
+      assert.equal(cp2.userTurnsAfter, 0);
+      assert.equal(cp2.assistantTurnsAfter, 0);
 
       const anchor = buildPostCompactAnchor({
         transcriptPath,
@@ -514,6 +517,112 @@ describe("pre-invocation-compact-anchor hook", () => {
         { stateDir, configPath, env: {}, skipGit: true },
       );
       assert.deepEqual(thirdTurn, {});
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("prevents spam regressions: tail-window offset shift, stale checkpoints, modified-files-only, and pasted telemetry quotes", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-anchor-reg-"));
+    try {
+      const stateDir = path.join(tmpDir, "state");
+      const configPath = path.join(tmpDir, "config.json");
+
+      // Regression 1: Growing transcript exceeding tail cap must keep marker.key 100% invariant
+      const bigPath = path.join(tmpDir, "big.jsonl");
+      const padLine = JSON.stringify({ type: "GENERIC", content: "x".repeat(400) });
+      await fs.writeFile(
+        bigPath,
+        [
+          ...Array.from({ length: 12 }, () => padLine),
+          JSON.stringify({
+            step_index: 42,
+            type: "CHECKPOINT",
+            created_at: "2026-12-13T18:00:00Z",
+          }),
+        ].join("\n") + "\n",
+        "utf8",
+      );
+      const m1 = findLatestCheckpointMarker(bigPath, 2048);
+      assert.ok(m1 !== null);
+      assert.equal(m1.key, "cp:s42:2026-12-13T18:00:00Z");
+
+      // Append more bytes so tail startOffset shifts
+      await fs.appendFile(bigPath, `${padLine}\n`, "utf8");
+      const m2 = findLatestCheckpointMarker(bigPath, 2048);
+      assert.ok(m2 !== null);
+      assert.equal(m2.key, m1.key, "marker.key must not shift when tail startOffset grows");
+
+      // Regression 2: Stale checkpoint with subsequent conversation turns must NOT fire
+      const stalePath = path.join(tmpDir, "stale.jsonl");
+      await fs.writeFile(
+        stalePath,
+        [
+          JSON.stringify({ type: "USER_INPUT", content: "Never edit D:\\uchitopia directly." }),
+          JSON.stringify({ step_index: 10, type: "CHECKPOINT", created_at: "2026-12-11T06:00:00Z" }),
+          JSON.stringify({ type: "USER_INPUT", content: "first turn after compact" }),
+          JSON.stringify({ type: "PLANNER_RESPONSE", content: "ok" }),
+          JSON.stringify({ type: "USER_INPUT", content: "second turn after compact" }),
+          JSON.stringify({ type: "PLANNER_RESPONSE", content: "done" }),
+        ].join("\n") + "\n",
+        "utf8",
+      );
+      const staleMarker = findLatestCheckpointMarker(stalePath);
+      assert.equal(staleMarker?.userTurnsAfter, 2);
+      assert.equal(staleMarker?.assistantTurnsAfter, 2);
+      const staleRes = evaluateCompactAnchorHook(
+        { conversationId: "stale-conv", transcriptPath: stalePath, prompt: "next" },
+        { stateDir, configPath, env: {}, skipGit: true },
+      );
+      assert.deepEqual(staleRes, {});
+
+      // Regression 3: Zero redlines + zero unresolved failures -> never emit Modified-files-only anchor
+      const emptySignalsPath = path.join(tmpDir, "empty-signals.jsonl");
+      await fs.writeFile(
+        emptySignalsPath,
+        [
+          JSON.stringify({ type: "USER_INPUT", content: "Please check why tests are slow." }),
+          JSON.stringify({ type: "CHECKPOINT", created_at: "2026-12-13T19:00:00Z" }),
+        ].join("\n") + "\n",
+        "utf8",
+      );
+      assert.equal(
+        buildPostCompactAnchor({
+          transcriptPath: emptySignalsPath,
+          cwd: "D:\\uchitopia",
+          modifiedFiles: ["a.ts", "b.ts", "c.ts"],
+        }),
+        "",
+      );
+      const emptyHookRes = evaluateCompactAnchorHook(
+        {
+          conversationId: "empty-conv",
+          transcriptPath: emptySignalsPath,
+          modifiedFiles: ["a.ts", "b.ts"],
+          prompt: "continue",
+        },
+        { stateDir, configPath, env: {}, skipGit: true },
+      );
+      assert.deepEqual(emptyHookRes, {});
+
+      // Regression 4: Pasted telemetry mentioning "read-only" or quoted/long paragraphs must NOT trigger redlines
+      const telemetryPath = path.join(tmpDir, "telemetry.jsonl");
+      await fs.writeFile(
+        telemetryPath,
+        [
+          JSON.stringify({
+            type: "USER_INPUT",
+            content: [
+              "> Quoted line: never edit this quoted text",
+              "@[Quote] Never touch this quoted header",
+              "| col | never edit table row |",
+              "Цена: воркеры делают 4.65 хода на 10 операций, сгенерировали 22 768 read-only поисковых run_command.",
+            ].join("\n"),
+          }),
+        ].join("\n") + "\n",
+        "utf8",
+      );
+      assert.deepEqual(extractUserRedlines(telemetryPath), []);
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }

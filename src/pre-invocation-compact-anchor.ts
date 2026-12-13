@@ -345,13 +345,24 @@ export function evaluateCompactAnchorHook(
       return {};
     }
 
+    // Freshness gate: only inject right after a fresh compaction boundary.
+    // Stale checkpoints from earlier turns/days must never disturb warm KV-cache sessions.
+    if ((marker.userTurnsAfter ?? 0) > 1 || (marker.assistantTurnsAfter ?? 0) > 2) {
+      return {};
+    }
+
     const convId = resolveConversationId(payload, transcriptPath);
     const stateDir =
       opts.stateDir ?? path.join(updaterPaths.cacheDir, "compact-anchor-state");
     const stateFile = path.join(stateDir, toSafeStateFilename(convId));
 
     const existing = readJsonFileSync<PersistedCompactAnchorState>(stateFile);
-    if (existing?.lastInjectedEpisodeKey === marker.key) {
+    if (
+      existing?.lastInjectedEpisodeKey === marker.key ||
+      (marker.timestamp &&
+        typeof existing?.lastInjectedEpisodeKey === "string" &&
+        existing.lastInjectedEpisodeKey.endsWith(`:${marker.timestamp}`))
+    ) {
       return {};
     }
 

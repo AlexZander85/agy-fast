@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
@@ -40,6 +41,8 @@ export interface CheckpointMarker {
   index: number;
   key: string;
   timestamp?: string;
+  userTurnsAfter?: number;
+  assistantTurnsAfter?: number;
 }
 
 export interface BuildPostCompactAnchorInput {
@@ -697,7 +700,7 @@ function readTranscriptLinesBounded(
 // ---------------------------------------------------------------------------
 
 const EN_CONSTRAINT_CUE_RE =
-  /\b(?:never|do\s+not|don['’]t|must\s+not|mustn['’]t|forbidden|prohibited|read[- ]only|only\s+(?:edit|modify|touch|write|change|work\s+in|use)|always\s+(?:keep|use|preserve|prepend|pass|stay|follow)|no\s+(?:edits?|writes?|deletions?|push(?:ing)?|force[- ]push|commits?)|stop\s+(?:editing|touching|modifying|deleting|using))\b/i;
+  /\b(?:never|do\s+not|don['’]t|must\s+not|mustn['’]t|forbidden|prohibited|(?:keep|leave|stay|remain(?:s)?|must\s+be|treat\s+as)\s+(?:\S+\s+){0,3}read[- ]only|only\s+(?:edit|modify|touch|write|change|work\s+in|use)|always\s+(?:keep|use|preserve|prepend|pass|stay|follow)|no\s+(?:edits?|writes?|deletions?|push(?:ing)?|force[- ]push|commits?)|stop\s+(?:editing|touching|modifying|deleting|using))\b/i;
 
 const RU_CONSTRAINT_CUE_RE =
   /(?:^|[^\p{L}\p{N}_])(?:не\s+трогай(?:те)?|не\s+удаляй(?:те)?|не\s+меняй(?:те)?|не\s+редактируй(?:те)?|не\s+пуш(?:ь|те)?|не\s+коммить(?:те)?|запрещено|никогда|только\s+в|только\s+для\s+чтения|всегда\s+(?:держи|сохраняй|используй|передавай|пиши)|нельзя|без\s+(?:моего\s+)?(?:разрешения|подтверждения|согласия))(?=$|[^\p{L}\p{N}_])/iu;
@@ -807,14 +810,18 @@ function extractValidatedUserText(parsed: unknown): string | null {
   return cleaned;
 }
 
+const QUOTED_OR_TABLE_LINE_RE = /^(?:>|@\[Quote\]|\|)/i;
+const MAX_REDLINE_CLAUSE_CHARS = 260;
+
 function splitCandidateClauses(rawText: string): string[] {
   const withoutFences = rawText.replace(CODE_FENCE_RE, "\n");
   const lines = withoutFences.replace(/\r\n/g, "\n").split("\n");
   const clauses: string[] = [];
 
   for (const rawLine of lines) {
-    const line = rawLine
-      .trim()
+    const trimmedRaw = rawLine.trim();
+    if (!trimmedRaw || QUOTED_OR_TABLE_LINE_RE.test(trimmedRaw)) continue;
+    const line = trimmedRaw
       .replace(/^[-*•]\s+/, "")
       .replace(/^\d+[.)]\s+/, "")
       .replace(/\s+/g, " ")
@@ -825,7 +832,9 @@ function splitCandidateClauses(rawText: string): string[] {
     const parts = line.split(/(?<=[.!?])\s+(?=[A-ZА-ЯЁ0-9"'«`])/);
     for (const part of parts) {
       const cleaned = part.trim();
-      if (cleaned) clauses.push(cleaned);
+      if (cleaned && cleaned.length <= MAX_REDLINE_CLAUSE_CHARS) {
+        clauses.push(cleaned);
+      }
     }
   }
   return clauses;
@@ -1013,9 +1022,50 @@ function extractCheckpointTimestamp(obj: Record<string, unknown>): string {
   return "";
 }
 
+function extractCheckpointStepIndex(obj: Record<string, unknown>): number | null {
+  for (const cand of [obj.step_index, obj.stepIndex]) {
+    if (typeof cand === "number" && Number.isInteger(cand) && cand >= 0) {
+      return cand;
+    }
+  }
+  return null;
+}
+
+function classifyTurnKind(obj: Record<string, unknown>): "user" | "assistant" | null {
+  const stepType = typeof obj.type === "string" ? obj.type.toUpperCase() : "";
+  if (
+    stepType === "USER_INPUT" ||
+    stepType === "USER" ||
+    stepType === "USER_MESSAGE"
+  ) {
+    return "user";
+  }
+  if (
+    stepType === "PLANNER_RESPONSE" ||
+    stepType === "ASSISTANT" ||
+    stepType === "MODEL"
+  ) {
+    return "assistant";
+  }
+  if (stepType) return null;
+
+  const role =
+    typeof obj.role === "string"
+      ? obj.role.toLowerCase()
+      : obj.message && typeof obj.message === "object" && !Array.isArray(obj.message)
+        ? typeof (obj.message as Record<string, unknown>).role === "string"
+          ? ((obj.message as Record<string, unknown>).role as string).toLowerCase()
+          : ""
+        : "";
+  if (role === "user") return "user";
+  if (role === "assistant" || role === "model") return "assistant";
+  return null;
+}
+
 /**
  * Fast bounded streaming scan detecting the latest `CHECKPOINT` / compaction boundary
- * in `transcript.jsonl`, producing a deterministic `compactionEpisodeKey` (`cp:<index>:<ts|len>`).
+ * in `transcript.jsonl`, producing an offset-invariant `compactionEpisodeKey` so growing
+ * `>16 MiB` transcripts never shift the key on subsequent turns, plus post-checkpoint turn counts.
  */
 export function findLatestCheckpointMarker(
   transcriptPath: string,
@@ -1024,16 +1074,43 @@ export function findLatestCheckpointMarker(
   if (!transcriptPath || typeof transcriptPath !== "string") return null;
   let latest: CheckpointMarker | null = null;
 
-  readTranscriptLinesBounded(transcriptPath, maxFileBytes, "tail", ({ lineIndex, text, byteLength }) => {
+  readTranscriptLinesBounded(transcriptPath, maxFileBytes, "tail", ({ lineIndex, text }) => {
     if (!text) return;
-    if (
-      !text.includes("CHECKPOINT") &&
-      !text.includes("checkpoint") &&
-      !text.includes("COMPACTION") &&
-      !text.includes("compaction")
-    ) {
+    const maybeCheckpoint =
+      text.includes("CHECKPOINT") ||
+      text.includes("checkpoint") ||
+      text.includes("COMPACTION") ||
+      text.includes("compaction");
+
+    if (!maybeCheckpoint) {
+      if (!latest) return;
+      if (
+        !text.includes("USER_INPUT") &&
+        !text.includes("USER_MESSAGE") &&
+        !text.includes("PLANNER_RESPONSE") &&
+        !text.includes("ASSISTANT") &&
+        !text.includes('"user"') &&
+        !text.includes('"assistant"') &&
+        !text.includes('"model"')
+      ) {
+        return;
+      }
+      let parsedTurn: unknown;
+      try {
+        parsedTurn = JSON.parse(text);
+      } catch {
+        return;
+      }
+      if (!parsedTurn || typeof parsedTurn !== "object" || Array.isArray(parsedTurn)) return;
+      const kind = classifyTurnKind(parsedTurn as Record<string, unknown>);
+      if (kind === "user") {
+        latest.userTurnsAfter = (latest.userTurnsAfter ?? 0) + 1;
+      } else if (kind === "assistant") {
+        latest.assistantTurnsAfter = (latest.assistantTurnsAfter ?? 0) + 1;
+      }
       return;
     }
+
     let parsed: unknown;
     try {
       parsed = JSON.parse(text);
@@ -1054,14 +1131,36 @@ export function findLatestCheckpointMarker(
       CHECKPOINT_TYPE_RE.test(kindStr) ||
       hasCheckpointObj;
 
-    if (!isCheckpoint) return;
+    if (!isCheckpoint) {
+      if (latest) {
+        const kind = classifyTurnKind(obj);
+        if (kind === "user") {
+          latest.userTurnsAfter = (latest.userTurnsAfter ?? 0) + 1;
+        } else if (kind === "assistant") {
+          latest.assistantTurnsAfter = (latest.assistantTurnsAfter ?? 0) + 1;
+        }
+      }
+      return;
+    }
 
     const ts = extractCheckpointTimestamp(obj);
-    const suffix = ts || String(byteLength);
+    const stepIdx = extractCheckpointStepIndex(obj);
+    let key: string;
+    if (stepIdx !== null && ts) {
+      key = `cp:s${stepIdx}:${ts}`;
+    } else if (ts) {
+      key = `cp:ts:${ts}`;
+    } else {
+      const digest = crypto.createHash("sha1").update(text).digest("hex").slice(0, 12);
+      key = stepIdx !== null ? `cp:s${stepIdx}:${digest}` : `cp:h:${digest}`;
+    }
+
     latest = {
-      index: lineIndex,
-      key: `cp:${lineIndex}:${suffix}`,
+      index: stepIdx ?? lineIndex,
+      key,
       ...(ts ? { timestamp: ts } : {}),
+      userTurnsAfter: 0,
+      assistantTurnsAfter: 0,
     };
   });
 
@@ -1126,7 +1225,9 @@ export function buildPostCompactAnchor(input: BuildPostCompactAnchorInput): stri
     modifiedFiles.push(clean);
   }
 
-  if (redlines.length === 0 && failures.length === 0 && modifiedFiles.length === 0) {
+  // Require at least one high-signal recovery anchor (user redlines or unresolved failures);
+  // never emit a noisy `Modified files:`-only dump from git status.
+  if (redlines.length === 0 && failures.length === 0) {
     return "";
   }
 
