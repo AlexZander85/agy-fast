@@ -1760,6 +1760,7 @@ const CLI_SEARCH_QUERY_FLAGS = new Set([
   "-s",
   "--related",
   "--impact",
+  "--map",
   "--glob",
   "-g",
   "--fuzzy",

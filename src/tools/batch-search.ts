@@ -49,9 +49,10 @@ import {
   runRelatedQuery,
 } from "../utils/smart-search.js";
 import { runImpactQuery } from "../utils/impact.js";
+import { runMapQuery } from "../utils/map.js";
 import { extractSymbols } from "./outliners/index.js";
 
-export type SearchQueryType = "text" | "regex" | "glob" | "fuzzy" | "git" | "symbol" | "related" | "impact";
+export type SearchQueryType = "text" | "regex" | "glob" | "fuzzy" | "git" | "symbol" | "related" | "impact" | "map";
 
 export interface SearchQuery {
   type: SearchQueryType;
@@ -3409,6 +3410,28 @@ async function executeSingleQuery(
       return { header, text: impact.text, customFit: impact.customFit };
     }
 
+    if (query.type === "map") {
+      const allowTests = Boolean(
+        effectivePath && /(?:^|[\\/])(?:test|tests|__tests__|spec|specs)(?:$|[\\/])/i.test(effectivePath),
+      );
+      const allowDocs = Boolean(
+        effectivePath && /(?:^|[\\/])(?:docs?|documentation)(?:$|[\\/])/i.test(effectivePath),
+      );
+      const mapSec = await runMapQuery({
+        header,
+        pattern: query.pattern,
+        baseCwd,
+        searchRoot: targetStat.isDirectory() ? searchRoot : path.dirname(searchRoot),
+        outputMode: query.outputMode,
+        maxResults: query.maxResults !== undefined ? clampInt(query.maxResults, 1, 200, 15) : undefined,
+        allowTests,
+        allowDocs,
+        remainingMs: getRemainingMs(budget.callDeadline),
+        dirCache: budget.dirCache,
+      });
+      return { header, text: mapSec.text, customFit: mapSec.customFit };
+    }
+
     if (query.type === "symbol" || query.type === "text" || query.type === "regex") {
       const isSymbol = query.type === "symbol";
       const symName = isSymbol ? query.pattern.trim() : "";
@@ -3664,7 +3687,7 @@ export async function runBatchSearch(
       ? Math.max(1, Math.trunc(options.walkMaxDirs))
       : DEFAULT_WALK_MAX_DIRS;
   const walkQueryCount = queries.reduce((count, q) => {
-    if (q.type === "glob" || q.type === "fuzzy") return count + 1;
+    if (q.type === "glob" || q.type === "fuzzy" || q.type === "map") return count + 1;
     if (
       !useRg &&
       (q.type === "text" || q.type === "regex" || q.type === "symbol" || q.type === "related" || q.type === "impact")

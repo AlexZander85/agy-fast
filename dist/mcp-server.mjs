@@ -3,7 +3,7 @@
 
 
 // src/cli-runner.ts
-import { promises as fs14 } from "node:fs";
+import { promises as fs15 } from "node:fs";
 
 // src/tools/apply-edits.ts
 import { isUtf8 } from "node:buffer";
@@ -5580,6 +5580,7 @@ var RESOLVER_CACHE_MAX = 8;
 var MAX_FILE_EXISTS_CACHE_ENTRIES = 2e4;
 var IMPORT_HEADER_CACHE_MAX = 8e3;
 var IMPORT_GRAPH_CACHE_TTL_MS = 1e4;
+var TIMED_OUT_GRAPH_CACHE_TTL_MS = 3e4;
 var IMPORT_GRAPH_CACHE_MAX = 6;
 var HEADER_READ_BYTES = 4096;
 var BARREL_HEADER_READ_BYTES = 16384;
@@ -5590,6 +5591,7 @@ var MAX_CONFIG_FILE_BYTES = 512 * 1024;
 var resolverCache = /* @__PURE__ */ new Map();
 var importHeaderCache = /* @__PURE__ */ new Map();
 var importGraphCache = /* @__PURE__ */ new Map();
+var inFlightImportGraphs = /* @__PURE__ */ new Map();
 var moduleGraphGeneration = 0;
 function normKey(p) {
   const resolved = path4.resolve(p);
@@ -5607,7 +5609,7 @@ function isInsideDir2(root, cand) {
   return rel !== ".." && !rel.startsWith(`..${path4.sep}`) && !path4.isAbsolute(rel);
 }
 function isModuleConfigBasename(baseLower) {
-  return baseLower === "package.json" || baseLower === "pnpm-workspace.yaml" || /^tsconfig(?:\.[^.]+)?\.json$/.test(baseLower) || /^jsconfig(?:\.[^.]+)?\.json$/.test(baseLower);
+  return baseLower === "package.json" || baseLower === "pnpm-workspace.yaml" || baseLower === "go.mod" || baseLower === "cargo.toml" || /^tsconfig(?:\.[^.]+)?\.json$/.test(baseLower) || /^jsconfig(?:\.[^.]+)?\.json$/.test(baseLower);
 }
 function invalidateModuleGraphCaches(writtenAbsPath, createdAny = false) {
   moduleGraphGeneration++;
@@ -5615,6 +5617,7 @@ function invalidateModuleGraphCaches(writtenAbsPath, createdAny = false) {
     resolverCache.clear();
     importHeaderCache.clear();
     importGraphCache.clear();
+    inFlightImportGraphs.clear();
     return;
   }
   const key = normKey(writtenAbsPath);
@@ -6133,12 +6136,15 @@ async function getWorkspaceModuleResolver(cwd) {
   const existsCache = /* @__PURE__ */ new Map();
   const packages = /* @__PURE__ */ new Map();
   const fileToSpecifiers = /* @__PURE__ */ new Map();
-  const [wsPatterns, ts1, ts2, js1] = await Promise.all([
+  const [wsPatterns, ts1, ts2, js1, goModRaw] = await Promise.all([
     readWorkspaceGlobs(resolvedCwd),
     loadTsConfigPaths(resolvedCwd, realCwd, "tsconfig.json"),
     loadTsConfigPaths(resolvedCwd, realCwd, "tsconfig.base.json"),
-    loadTsConfigPaths(resolvedCwd, realCwd, "jsconfig.json")
+    loadTsConfigPaths(resolvedCwd, realCwd, "jsconfig.json"),
+    readBoundedConfigFile(path4.join(resolvedCwd, "go.mod"))
   ]);
+  const goModuleMatch = goModRaw ? /^module\s+(\S+)/m.exec(goModRaw) : null;
+  const goModulePath = goModuleMatch?.[1]?.trim() || null;
   const baseUrls = [.../* @__PURE__ */ new Set([...ts1.baseUrls, ...ts2.baseUrls, ...js1.baseUrls])];
   const tsPaths = [...ts1.tsPaths, ...ts2.tsPaths, ...js1.tsPaths];
   for (const mapping of tsPaths) {
@@ -6284,7 +6290,8 @@ async function getWorkspaceModuleResolver(cwd) {
     packages,
     packageNamesLongestFirst,
     fileToSpecifiers,
-    fileExistsCache: existsCache
+    fileExistsCache: existsCache,
+    goModulePath
   };
   if (startGen === moduleGraphGeneration) {
     if (resolverCache.size >= RESOLVER_CACHE_MAX) {
@@ -6337,19 +6344,67 @@ function extractModuleImportRefs(content, ext) {
     refs.push({ spec: trimmed, isReExport, ...exportedNames ? { exportedNames } : {} });
   };
   if (ext === ".py" || ext === ".pyi") {
-    for (const m of content.matchAll(
-      /^[ \t]*from\s+(\.+)([A-Za-z0-9_.]*)\s+import\s+([^\n#]+)/gm
+    const pyClean = content.replace(/#[^\n]*/g, "");
+    for (const m of pyClean.matchAll(
+      /^[ \t]*from\s+(\.*)([A-Za-z0-9_.]*)\s+import\s+(?:\(([\s\S]*?)\)|([^\n]+))/gm
     )) {
-      const pfx = m[1].length === 1 ? "." : Array(m[1].length - 1).fill("..").join("/");
-      if (m[2]) {
-        pushRef(`${pfx}/${m[2].replace(/\./g, "/")}`, false);
-      } else {
-        for (const p of (m[3] || "").replace(/[()]/g, "").split(",")) {
-          const id = p.trim().split(/\s+as\s+/)[0]?.trim();
-          if (id && /^[A-Za-z_][A-Za-z0-9_]*$/.test(id)) {
-            pushRef(`${pfx}/${id}`, false);
+      const dots = m[1] ?? "";
+      const mod = m[2] ?? "";
+      const importedList = m[3] ?? m[4] ?? "";
+      if (dots.length > 0) {
+        const pfx = dots.length === 1 ? "." : Array(dots.length - 1).fill("..").join("/");
+        if (mod) {
+          pushRef(`${pfx}/${mod.replace(/\./g, "/")}`, false);
+        } else {
+          for (const p of importedList.split(",")) {
+            const id = p.trim().split(/\s+as\s+/)[0]?.trim();
+            if (id && /^[A-Za-z_][A-Za-z0-9_]*$/.test(id)) {
+              pushRef(`${pfx}/${id}`, false);
+            }
           }
         }
+      } else if (mod) {
+        pushRef(`py:${mod.replace(/\./g, "/")}`, false);
+      }
+    }
+    for (const m of pyClean.matchAll(/^[ \t]*import\s+([A-Za-z0-9_., \t]+)$/gm)) {
+      for (const part of (m[1] ?? "").split(",")) {
+        const mod = part.trim().split(/\s+as\s+/)[0]?.trim();
+        if (mod && /^[A-Za-z_][A-Za-z0-9_.]*$/.test(mod)) {
+          pushRef(`py:${mod.replace(/\./g, "/")}`, false);
+        }
+      }
+    }
+    return refs;
+  }
+  if (ext === ".go") {
+    const goClean = stripCommentsPreservingStrings(content, false);
+    for (const m of goClean.matchAll(/\bimport\s*\(([\s\S]*?)\)/g)) {
+      for (const q of (m[1] ?? "").matchAll(/"([^"]+)"/g)) {
+        if (q[1]) pushRef(`go:${q[1]}`, false);
+      }
+    }
+    for (const m of goClean.matchAll(/^[ \t]*import\s+(?:[A-Za-z0-9_.]+\s+)?"([^"]+)"/gm)) {
+      if (m[1]) pushRef(`go:${m[1]}`, false);
+    }
+    return refs;
+  }
+  if (ext === ".rs") {
+    const rsClean = stripCommentsPreservingStrings(content, false);
+    for (const m of rsClean.matchAll(/^[ \t]*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;/gm)) {
+      if (m[1]) pushRef(`rs-mod:${m[1]}`, false);
+    }
+    for (const m of rsClean.matchAll(/\buse\s+(crate|super|self)::([A-Za-z0-9_:]+)/g)) {
+      const rootKind = m[1];
+      const segs = (m[2] ?? "").split("::").filter(Boolean);
+      if (segs.length === 0) continue;
+      if (rootKind === "crate") {
+        pushRef(`rs-crate:${segs.slice(0, 2).join("/")}`, false);
+        if (segs.length >= 1) pushRef(`rs-crate:${segs[0]}`, false);
+      } else if (rootKind === "super") {
+        pushRef(`rs-super:${segs[0]}`, false);
+      } else {
+        pushRef(`rs-mod:${segs[0]}`, false);
       }
     }
     return refs;
@@ -6389,6 +6444,86 @@ function extractModuleImportRefs(content, ext) {
 async function resolveModuleSpecifier(spec, fromDirAbs, resolver, knownPosixFiles, knownCoversRoot) {
   const cleaned = spec.trim().replace(/[?#].*$/, "");
   if (!cleaned) return null;
+  if (cleaned.startsWith("py:")) {
+    const modRel = cleaned.slice(3);
+    for (const baseRoot of [resolver.cwd, path4.join(resolver.cwd, "src")]) {
+      const baseAbs = path4.resolve(baseRoot, modRel);
+      if (!isInsideDir2(resolver.cwd, baseAbs)) continue;
+      for (const cand of [`${baseAbs}.py`, `${baseAbs}.pyi`, path4.join(baseAbs, "__init__.py")]) {
+        if (!isInsideDir2(resolver.cwd, cand)) continue;
+        if (knownPosixFiles) {
+          const relPosix = toPosixPath(path4.relative(resolver.cwd, cand));
+          if (knownPosixFiles.has(relPosix)) return cand;
+          if (knownCoversRoot) continue;
+        }
+        if (await cachedIsRegFile(cand, resolver.fileExistsCache)) return cand;
+      }
+    }
+    return null;
+  }
+  if (cleaned.startsWith("go:")) {
+    const goPath = cleaned.slice(3);
+    const mod = resolver.goModulePath;
+    if (!mod || !goPath.startsWith(`${mod}/`) && goPath !== mod) return null;
+    const pkgRel = goPath === mod ? "" : goPath.slice(mod.length + 1);
+    const pkgBase = pkgRel ? path4.posix.basename(pkgRel) : "";
+    const prefix = pkgRel ? `${pkgRel}/` : "";
+    if (knownPosixFiles) {
+      let fallbackGo = null;
+      for (const f of knownPosixFiles) {
+        if (!f.endsWith(".go") || f.endsWith("_test.go")) continue;
+        if (prefix ? !f.startsWith(prefix) : f.includes("/")) continue;
+        const rest = prefix ? f.slice(prefix.length) : f;
+        if (rest.includes("/")) continue;
+        if (pkgBase && rest === `${pkgBase}.go`) return path4.resolve(resolver.cwd, f);
+        if (!fallbackGo || f < fallbackGo) fallbackGo = f;
+      }
+      if (fallbackGo) return path4.resolve(resolver.cwd, fallbackGo);
+    }
+    const pkgDirAbs = pkgRel ? path4.resolve(resolver.cwd, pkgRel) : resolver.cwd;
+    if (!isInsideDir2(resolver.cwd, pkgDirAbs)) return null;
+    if (pkgBase) {
+      const primary = path4.join(pkgDirAbs, `${pkgBase}.go`);
+      if (await cachedIsRegFile(primary, resolver.fileExistsCache)) return primary;
+    }
+    return null;
+  }
+  if (cleaned.startsWith("rs-mod:") || cleaned.startsWith("rs-super:") || cleaned.startsWith("rs-crate:")) {
+    const tryRustBase = async (baseAbs) => {
+      if (!isInsideDir2(resolver.cwd, baseAbs)) return null;
+      for (const cand of [`${baseAbs}.rs`, path4.join(baseAbs, "mod.rs")]) {
+        if (!isInsideDir2(resolver.cwd, cand)) continue;
+        if (knownPosixFiles) {
+          const relPosix = toPosixPath(path4.relative(resolver.cwd, cand));
+          if (knownPosixFiles.has(relPosix)) return cand;
+          if (knownCoversRoot) continue;
+        }
+        if (await cachedIsRegFile(cand, resolver.fileExistsCache)) return cand;
+      }
+      return null;
+    };
+    if (cleaned.startsWith("rs-mod:")) {
+      const name = cleaned.slice(7);
+      return tryRustBase(path4.resolve(fromDirAbs, name));
+    }
+    if (cleaned.startsWith("rs-super:")) {
+      const name = cleaned.slice(9);
+      return tryRustBase(path4.resolve(fromDirAbs, "..", name));
+    }
+    const crateRel = cleaned.slice(9);
+    let cur = fromDirAbs;
+    for (let depth = 0; depth < 8 && isInsideDir2(resolver.cwd, cur); depth++) {
+      if (path4.basename(cur) === "src") {
+        const hit = await tryRustBase(path4.resolve(cur, crateRel));
+        if (hit) return hit;
+        break;
+      }
+      const parent = path4.dirname(cur);
+      if (parent === cur) break;
+      cur = parent;
+    }
+    return tryRustBase(path4.resolve(resolver.cwd, "src", crateRel));
+  }
   if (cleaned.startsWith(".")) {
     return resolveFileFromBase(
       path4.resolve(fromDirAbs, cleaned),
@@ -6663,106 +6798,223 @@ async function getOrBuildWorkspaceImportGraph(cwd, searchRoot, options = {}) {
   const resolvedRoot = path4.resolve(searchRoot);
   const cacheKey = `${normKey(resolvedCwd)}\0${normKey(resolvedRoot)}`;
   const cached = importGraphCache.get(cacheKey);
-  if (cached && Date.now() - cached.createdAtMs <= IMPORT_GRAPH_CACHE_TTL_MS) {
-    return cached;
+  if (cached) {
+    const ttl = cached.timedOut ? TIMED_OUT_GRAPH_CACHE_TTL_MS : IMPORT_GRAPH_CACHE_TTL_MS;
+    if (Date.now() - cached.createdAtMs <= ttl) {
+      return cached;
+    }
+    importGraphCache.delete(cacheKey);
   }
   const startGen = moduleGraphGeneration;
-  const timeoutMs = Math.max(300, options.timeoutMs ?? 5500);
-  const deadline = Date.now() + timeoutMs;
-  const maxFiles = Math.min(options.maxFiles ?? 25e3, 3e4);
-  const [resolver, walked, realSearchRoot] = await Promise.all([
-    getWorkspaceModuleResolver(resolvedCwd),
-    walkFiles(resolvedRoot, {
-      maxFiles,
-      maxDirs: 2e4,
-      timeoutMs: Math.max(250, Math.floor(timeoutMs * 0.45)),
-      dirCache: options.dirCache
-    }),
-    fs4.realpath(resolvedRoot).catch(() => resolvedRoot)
-  ]);
-  const rootRelPrefix = toPosixPath(path4.relative(resolvedCwd, resolvedRoot));
-  const codeFiles = [];
-  const knownPosixFiles = /* @__PURE__ */ new Set();
-  for (const relInRoot of walked.files) {
-    const relPosix = rootRelPrefix && rootRelPrefix !== "." ? `${rootRelPrefix}/${relInRoot}` : relInRoot;
-    knownPosixFiles.add(relPosix);
-    const ext = path4.extname(relPosix).toLowerCase();
-    if (GRAPH_CODE_EXTS.has(ext)) {
-      codeFiles.push(relPosix);
-    }
+  const inFlight = inFlightImportGraphs.get(cacheKey);
+  if (inFlight && inFlight.gen === startGen) {
+    return inFlight.promise;
   }
-  const coversFullWorkspace = normKey(resolvedRoot) === normKey(resolvedCwd) && !walked.truncated && !walked.timedOut && !walked.dirsTruncated;
-  const outEdges = /* @__PURE__ */ new Map();
-  const inEdges = /* @__PURE__ */ new Map();
-  const barrels = /* @__PURE__ */ new Set();
-  let timedOut = Boolean(walked.timedOut);
-  let nextIdx = 0;
-  const concurrency = Math.min(32, Math.max(1, codeFiles.length));
-  await Promise.all(
-    Array.from({ length: concurrency }, async () => {
-      while (nextIdx < codeFiles.length) {
-        if (Date.now() >= deadline) {
-          timedOut = true;
-          return;
-        }
-        const relFile = codeFiles[nextIdx++];
-        const absFile = path4.resolve(resolvedCwd, relFile);
-        const header = await getCachedFileImportHeader(absFile);
-        if (!header) continue;
-        if (header.isBarrel) barrels.add(relFile);
-        if (header.refs.length === 0) continue;
-        const fromDir = path4.dirname(absFile);
-        const targets = /* @__PURE__ */ new Set();
-        for (const ref of header.refs) {
-          const targetAbs = await resolveModuleSpecifier(
-            ref.spec,
-            fromDir,
-            resolver,
-            knownPosixFiles,
-            coversFullWorkspace
-          );
-          if (!targetAbs) continue;
-          const targetRel = toPosixPath(path4.relative(resolvedCwd, targetAbs));
-          if (targetRel && targetRel !== relFile) {
-            targets.add(targetRel);
-          }
-        }
-        if (targets.size > 0) {
-          const targetList = [...targets];
-          outEdges.set(relFile, targetList);
-          for (const tgt of targetList) {
-            let incoming = inEdges.get(tgt);
-            if (!incoming) {
-              incoming = [];
-              inEdges.set(tgt, incoming);
-            }
-            incoming.push(relFile);
-          }
-        }
+  const buildPromise = (async () => {
+    const timeoutMs = Math.max(300, options.timeoutMs ?? 5500);
+    const deadline = Date.now() + timeoutMs;
+    const maxFiles = Math.min(options.maxFiles ?? 25e3, 3e4);
+    const [resolver, walked, realSearchRoot] = await Promise.all([
+      getWorkspaceModuleResolver(resolvedCwd),
+      walkFiles(resolvedRoot, {
+        maxFiles,
+        maxDirs: 2e4,
+        timeoutMs: Math.max(250, Math.floor(timeoutMs * 0.45)),
+        dirCache: options.dirCache
+      }),
+      fs4.realpath(resolvedRoot).catch(() => resolvedRoot)
+    ]);
+    const rootRelPrefix = toPosixPath(path4.relative(resolvedCwd, resolvedRoot));
+    const codeFiles = [];
+    const knownPosixFiles = /* @__PURE__ */ new Set();
+    for (const relInRoot of walked.files) {
+      const relPosix = rootRelPrefix && rootRelPrefix !== "." ? `${rootRelPrefix}/${relInRoot}` : relInRoot;
+      knownPosixFiles.add(relPosix);
+      const ext = path4.extname(relPosix).toLowerCase();
+      if (GRAPH_CODE_EXTS.has(ext)) {
+        codeFiles.push(relPosix);
       }
-    })
-  );
-  const graph = {
-    cwd: resolvedCwd,
-    realCwd: resolver.realCwd,
-    searchRoot: resolvedRoot,
-    realSearchRoot,
-    createdAtMs: Date.now(),
-    files: codeFiles,
-    outEdges,
-    inEdges,
-    barrels,
-    truncated: walked.truncated,
-    timedOut
-  };
-  if (!timedOut && startGen === moduleGraphGeneration) {
-    if (importGraphCache.size >= IMPORT_GRAPH_CACHE_MAX) {
-      const oldest = importGraphCache.keys().next().value;
-      if (oldest !== void 0) importGraphCache.delete(oldest);
     }
-    importGraphCache.set(cacheKey, graph);
+    const coversFullWorkspace = normKey(resolvedRoot) === normKey(resolvedCwd) && !walked.truncated && !walked.timedOut && !walked.dirsTruncated;
+    const outEdges = /* @__PURE__ */ new Map();
+    const inEdges = /* @__PURE__ */ new Map();
+    const barrels = /* @__PURE__ */ new Set();
+    let timedOut = Boolean(walked.timedOut);
+    let nextIdx = 0;
+    const concurrency = Math.min(16, Math.max(1, codeFiles.length));
+    await Promise.all(
+      Array.from({ length: concurrency }, async () => {
+        while (nextIdx < codeFiles.length) {
+          if (Date.now() >= deadline) {
+            timedOut = true;
+            return;
+          }
+          const relFile = codeFiles[nextIdx++];
+          const absFile = path4.resolve(resolvedCwd, relFile);
+          const header = await getCachedFileImportHeader(absFile);
+          if (!header) continue;
+          if (header.isBarrel) barrels.add(relFile);
+          if (header.refs.length === 0) continue;
+          const fromDir = path4.dirname(absFile);
+          const targets = /* @__PURE__ */ new Set();
+          for (const ref of header.refs) {
+            const targetAbs = await resolveModuleSpecifier(
+              ref.spec,
+              fromDir,
+              resolver,
+              knownPosixFiles,
+              coversFullWorkspace
+            );
+            if (!targetAbs) continue;
+            const targetRel = toPosixPath(path4.relative(resolvedCwd, targetAbs));
+            if (targetRel && targetRel !== relFile) {
+              targets.add(targetRel);
+            }
+          }
+          if (targets.size > 0) {
+            const targetList = [...targets];
+            outEdges.set(relFile, targetList);
+            for (const tgt of targetList) {
+              let incoming = inEdges.get(tgt);
+              if (!incoming) {
+                incoming = [];
+                inEdges.set(tgt, incoming);
+              }
+              incoming.push(relFile);
+            }
+          }
+        }
+      })
+    );
+    const graph = {
+      cwd: resolvedCwd,
+      realCwd: resolver.realCwd,
+      searchRoot: resolvedRoot,
+      realSearchRoot,
+      createdAtMs: Date.now(),
+      files: codeFiles,
+      outEdges,
+      inEdges,
+      barrels,
+      truncated: walked.truncated,
+      timedOut
+    };
+    if (startGen === moduleGraphGeneration) {
+      if (importGraphCache.size >= IMPORT_GRAPH_CACHE_MAX) {
+        const oldest = importGraphCache.keys().next().value;
+        if (oldest !== void 0) importGraphCache.delete(oldest);
+      }
+      importGraphCache.set(cacheKey, graph);
+    }
+    return graph;
+  })();
+  inFlightImportGraphs.set(cacheKey, { gen: startGen, promise: buildPromise });
+  try {
+    return await buildPromise;
+  } finally {
+    const cur = inFlightImportGraphs.get(cacheKey);
+    if (cur && cur.promise === buildPromise) {
+      inFlightImportGraphs.delete(cacheKey);
+    }
   }
-  return graph;
+}
+function computeImportPageRank(graph, options = {}) {
+  const damping = options.damping ?? 0.85;
+  const iterations = options.iterations ?? 20;
+  const forwardWeight = 0.75;
+  const reverseWeight = 0.25;
+  const isTest = options.excludeTests && options.isTestFile ? options.isTestFile : null;
+  const nodeSet = /* @__PURE__ */ new Set();
+  for (const f of graph.files) {
+    if (isTest && isTest(f)) continue;
+    nodeSet.add(f);
+  }
+  for (const targets of graph.outEdges.values()) {
+    for (const t of targets) {
+      if (isTest && isTest(t)) continue;
+      nodeSet.add(t);
+    }
+  }
+  const nodes = [...nodeSet];
+  const n = nodes.length;
+  const scores = /* @__PURE__ */ new Map();
+  if (n === 0) return scores;
+  const nodeIndex = /* @__PURE__ */ new Map();
+  for (let i = 0; i < n; i++) nodeIndex.set(nodes[i], i);
+  const outIdx = new Array(n);
+  const inIdx = Array.from({ length: n }, () => []);
+  for (let i = 0; i < n; i++) {
+    const raw = graph.outEdges.get(nodes[i]);
+    if (!raw || raw.length === 0) {
+      outIdx[i] = [];
+      continue;
+    }
+    const list = [];
+    for (const tgt of raw) {
+      const j = nodeIndex.get(tgt);
+      if (j !== void 0 && j !== i) {
+        list.push(j);
+        inIdx[j].push(i);
+      }
+    }
+    outIdx[i] = list;
+  }
+  const personal = new Float64Array(n);
+  const validSeeds = [];
+  if (options.seeds && options.seeds.size > 0) {
+    for (const s of options.seeds) {
+      const idx = nodeIndex.get(s);
+      if (idx !== void 0) validSeeds.push(idx);
+    }
+  }
+  if (validSeeds.length > 0) {
+    const seedWeight = 0.8 / validSeeds.length;
+    const baseWeight = 0.2 / n;
+    for (let i = 0; i < n; i++) personal[i] = baseWeight;
+    for (const idx of validSeeds) personal[idx] += seedWeight;
+  } else {
+    const u = 1 / n;
+    for (let i = 0; i < n; i++) personal[i] = u;
+  }
+  let rank = new Float64Array(n);
+  let next = new Float64Array(n);
+  for (let i = 0; i < n; i++) rank[i] = personal[i];
+  for (let iter = 0; iter < iterations; iter++) {
+    next.fill(0);
+    let danglingSum = 0;
+    for (let i = 0; i < n; i++) {
+      const outs = outIdx[i];
+      const ins = inIdx[i];
+      if (outs.length === 0 && ins.length === 0) {
+        danglingSum += rank[i];
+        continue;
+      }
+      const r = damping * rank[i];
+      if (outs.length > 0 && ins.length > 0) {
+        const fShare = r * forwardWeight / outs.length;
+        for (let k = 0; k < outs.length; k++) next[outs[k]] += fShare;
+        const bShare = r * reverseWeight / ins.length;
+        for (let k = 0; k < ins.length; k++) next[ins[k]] += bShare;
+      } else if (outs.length > 0) {
+        const share = r / outs.length;
+        for (let k = 0; k < outs.length; k++) next[outs[k]] += share;
+      } else {
+        const share = r / ins.length;
+        for (let k = 0; k < ins.length; k++) next[ins[k]] += share;
+      }
+    }
+    const teleportBase = 1 - damping + damping * danglingSum;
+    for (let i = 0; i < n; i++) {
+      next[i] += teleportBase * personal[i];
+    }
+    const tmp = rank;
+    rank = next;
+    next = tmp;
+  }
+  for (let i = 0; i < n; i++) {
+    scores.set(nodes[i], rank[i]);
+  }
+  return scores;
 }
 
 // src/utils/workspace-cache.ts
@@ -9044,23 +9296,23 @@ function computeLineDiffOps(oldLines, newLines, oldBase = 0, newBase = 0) {
   const aEnd = oldLines.length - suffix;
   const bEnd = newLines.length - suffix;
   const aLen = aEnd - prefix;
-  const bLen3 = bEnd - prefix;
-  if (aLen > 0 || bLen3 > 0) {
+  const bLen4 = bEnd - prefix;
+  if (aLen > 0 || bLen4 > 0) {
     if (aLen === 0) {
       for (let j = prefix; j < bEnd; j++) {
         ops.push({ kind: "+", line: newLines[j], oldIdx: oldBase + prefix, newIdx: newBase + j });
       }
-    } else if (bLen3 === 0) {
+    } else if (bLen4 === 0) {
       for (let i = prefix; i < aEnd; i++) {
         ops.push({ kind: "-", line: oldLines[i], oldIdx: oldBase + i, newIdx: newBase + prefix });
       }
-    } else if (aLen * bLen3 <= DIFF_LCS_CELL_LIMIT) {
-      const cols = bLen3 + 1;
+    } else if (aLen * bLen4 <= DIFF_LCS_CELL_LIMIT) {
+      const cols = bLen4 + 1;
       const dp = new Int32Array((aLen + 1) * cols);
       for (let i2 = aLen - 1; i2 >= 0; i2--) {
         const row = i2 * cols;
         const nextRow = (i2 + 1) * cols;
-        for (let j2 = bLen3 - 1; j2 >= 0; j2--) {
+        for (let j2 = bLen4 - 1; j2 >= 0; j2--) {
           if (oldLines[prefix + i2] === newLines[prefix + j2]) {
             dp[row + j2] = dp[nextRow + j2 + 1] + 1;
           } else {
@@ -9072,7 +9324,7 @@ function computeLineDiffOps(oldLines, newLines, oldBase = 0, newBase = 0) {
       }
       let i = 0;
       let j = 0;
-      while (i < aLen && j < bLen3) {
+      while (i < aLen && j < bLen4) {
         if (oldLines[prefix + i] === newLines[prefix + j]) {
           ops.push({
             kind: " ",
@@ -9109,7 +9361,7 @@ function computeLineDiffOps(oldLines, newLines, oldBase = 0, newBase = 0) {
         });
         i++;
       }
-      while (j < bLen3) {
+      while (j < bLen4) {
         ops.push({
           kind: "+",
           line: newLines[prefix + j],
@@ -10076,8 +10328,8 @@ ${packedDiff}`,
 
 // src/tools/batch-search.ts
 import { isUtf8 as isUtf82 } from "node:buffer";
-import { promises as fs11 } from "node:fs";
-import path13 from "node:path";
+import { promises as fs12 } from "node:fs";
+import path14 from "node:path";
 
 // src/utils/smart-search.ts
 import { promises as fs9 } from "node:fs";
@@ -18517,6 +18769,234 @@ async function runImpactQuery(params) {
   return renderBudgetedMultiSection(header, metaLines, sections);
 }
 
+// src/utils/map.ts
+import { promises as fs11 } from "node:fs";
+import path13 from "node:path";
+var DOCS_PATH_RE2 = /(?:^|\/)(?:docs?|documentation)\/|\.(?:md|mdx|markdown|rst|txt)$|(?:^|\/)(?:README|CHANGELOG|CONTRIBUTING|LICENSE)(?:\.[^/]+)?$/i;
+var isDocsFilePath2 = (rel) => DOCS_PATH_RE2.test(rel);
+var bLen3 = (s) => Buffer.byteLength(s, "utf8");
+var MAX_READ_BYTES2 = 2 * 1024 * 1024;
+async function runWithConcurrency3(items, concurrency, deadline, worker) {
+  if (items.length === 0) return;
+  let nextIdx = 0;
+  const count = Math.min(Math.max(1, Math.trunc(concurrency)), items.length);
+  await Promise.all(
+    Array.from({ length: count }, async () => {
+      while (nextIdx < items.length) {
+        if (Date.now() >= deadline) return;
+        const idx = nextIdx++;
+        await worker(items[idx]);
+      }
+    })
+  );
+}
+async function readLinesAndSymbols2(absPath) {
+  try {
+    const st = await fs11.stat(absPath);
+    if (!st.isFile() || st.size > MAX_READ_BYTES2) return null;
+    const buf = await fs11.readFile(absPath);
+    if (isLikelyBinary(buf)) return null;
+    const decoded = decodeTextBuffer(buf);
+    const lines = decoded.content.replace(/\r\n/g, "\n").split("\n");
+    const cached = getCachedOutline(absPath, st);
+    if (cached) {
+      return { lines, symbols: cached.symbols };
+    }
+    const symbols = extractSymbolsFromLines(absPath, lines);
+    setCachedOutline(absPath, st, {
+      lineCount: lines.length,
+      encoding: decoded.encoding,
+      symbols
+    });
+    return { lines, symbols };
+  } catch {
+    return null;
+  }
+}
+function formatCompactSignature(sym, lines) {
+  const rawLine = (lines[sym.startLine - 1] ?? "").trim().replace(/\s+/g, " ");
+  if (rawLine && rawLine.length <= 115 && !rawLine.startsWith("{")) {
+    const cleaned = rawLine.replace(/\s*\{\s*$/, "");
+    return `L${sym.startLine}: ${cleaned}`;
+  }
+  const range = sym.endLine > sym.startLine ? `L${sym.startLine}-L${sym.endLine}` : `L${sym.startLine}`;
+  const sig = rawLine ? `${sliceSafeChars(rawLine.replace(/\s*\{\s*$/, ""), 100)}...` : `[${sym.kind}] ${sym.name}`;
+  return `${range}: ${sig}`;
+}
+async function runMapQuery(params) {
+  const {
+    header,
+    pattern,
+    baseCwd,
+    searchRoot,
+    outputMode = "content",
+    allowTests = false,
+    allowDocs = false,
+    remainingMs,
+    dirCache
+  } = params;
+  const deadline = Date.now() + Math.max(500, remainingMs);
+  const trimmed = pattern.trim();
+  const isWildcardFocus = !trimmed || trimmed === "*" || trimmed === "**/*" || trimmed === "." || trimmed.toLowerCase() === "all";
+  const focusTokens = isWildcardFocus ? [] : trimmed.toLowerCase().split(/[\s,/\\]+/).map((t) => t.trim()).filter((t) => t.length >= 2);
+  const graph = await getOrBuildWorkspaceImportGraph(baseCwd, searchRoot, {
+    timeoutMs: Math.min(5500, Math.max(500, remainingMs)),
+    dirCache
+  });
+  const eligibleFiles = graph.files.filter((f) => {
+    if (!allowDocs && isDocsFilePath2(f)) return false;
+    if (!allowTests && isTestFilePath(f)) return false;
+    return true;
+  });
+  if (eligibleFiles.length === 0) {
+    return {
+      text: `${header}
+(no indexed JS/TS/Vue/Svelte/Python/Go/Rust source files in scope)`
+    };
+  }
+  const seeds = /* @__PURE__ */ new Set();
+  const tokenHits = /* @__PURE__ */ new Map();
+  if (focusTokens.length > 0) {
+    for (const f of eligibleFiles) {
+      const lower = f.toLowerCase();
+      let hits = 0;
+      for (const tok of focusTokens) {
+        if (lower.includes(tok)) hits += 1;
+      }
+      if (hits > 0) {
+        seeds.add(f);
+        tokenHits.set(f, hits);
+      }
+    }
+  }
+  const prScores = computeImportPageRank(graph, {
+    seeds: seeds.size > 0 ? seeds : void 0,
+    iterations: 20,
+    damping: 0.85,
+    excludeTests: !allowTests,
+    isTestFile: isTestFilePath
+  });
+  let totalEdges = 0;
+  for (const outs of graph.outEdges.values()) totalEdges += outs.length;
+  const ranked = eligibleFiles.map((file) => {
+    const inDeg = graph.inEdges.get(file)?.length ?? 0;
+    const outDeg = graph.outEdges.get(file)?.length ?? 0;
+    const pr = prScores.get(file) ?? 0;
+    const seedScore = tokenHits.get(file) ?? 0;
+    return { file, inDeg, outDeg, pr, seedScore, isBarrel: graph.barrels.has(file) };
+  }).sort(
+    (a, b) => b.seedScore - a.seedScore || b.pr - a.pr || b.inDeg - a.inDeg || (a.file < b.file ? -1 : a.file > b.file ? 1 : 0)
+  );
+  const defaultMax = outputMode === "content" ? 15 : 40;
+  const maxTop = outputMode === "content" ? Math.max(1, Math.min(40, params.maxResults ?? defaultMax)) : Math.max(1, Math.min(200, params.maxResults ?? defaultMax));
+  const picked = ranked.slice(0, maxTop);
+  const focusNote = focusTokens.length > 0 ? seeds.size > 0 ? ` \xB7 personalized (${seeds.size} seed${seeds.size === 1 ? "" : "s"} for "${trimmed}")` : ` \xB7 no path seeds for "${trimmed}" (global PageRank)` : " \xB7 global PageRank";
+  const statusFlags = [
+    ...graph.truncated ? ["file-cap reached"] : [],
+    ...graph.timedOut ? ["time-capped \u2014 narrow 'path' to a package/subdir"] : []
+  ];
+  const statusSuffix = statusFlags.length > 0 ? ` \xB7 ${statusFlags.join(", ")}` : "";
+  const summaryLine = `... [map: ${eligibleFiles.length} files \xB7 ${totalEdges} import edges \xB7 ${graph.barrels.size} barrels${focusNote}${statusSuffix}]`;
+  if (outputMode === "files_with_matches" || outputMode === "count") {
+    const lines = picked.map(
+      (r) => outputMode === "count" ? `${r.file}: in=${r.inDeg} out=${r.outDeg} pr=${r.pr.toFixed(4)}${r.isBarrel ? " [barrel]" : ""}` : r.file
+    );
+    const omitted = ranked.length - picked.length;
+    const footer = omitted > 0 ? `
+... (+${omitted} more files)` : "";
+    return { text: `${header}
+${summaryLine}
+${lines.join("\n")}${footer}` };
+  }
+  const sigByFile = /* @__PURE__ */ new Map();
+  await runWithConcurrency3(picked, 8, deadline, async (entry) => {
+    const parsed = await readLinesAndSymbols2(path13.resolve(baseCwd, entry.file));
+    if (parsed && parsed.symbols.length > 0) {
+      const topLevel = parsed.symbols.filter((s) => s.depth === 0);
+      const chosen = (topLevel.length > 0 ? topLevel : parsed.symbols).slice(0, 6);
+      const sigs = chosen.map((s) => formatCompactSignature(s, parsed.lines));
+      if (topLevel.length > 6) {
+        sigs.push(`... (+${topLevel.length - 6} more symbols)`);
+      }
+      sigByFile.set(entry.file, sigs);
+      return;
+    }
+    if (entry.isBarrel) {
+      const outs = graph.outEdges.get(entry.file) ?? [];
+      if (outs.length > 0) {
+        const fmtReExport = (p) => {
+          const base = path13.posix.basename(p);
+          if (base.toLowerCase().startsWith("index.")) {
+            const parent = path13.posix.basename(path13.posix.dirname(p));
+            return parent && parent !== "." ? `${parent}/${base}` : base;
+          }
+          return base;
+        };
+        const shown = outs.slice(0, 4).map(fmtReExport);
+        const more = outs.length > 4 ? ` +${outs.length - 4} more` : "";
+        sigByFile.set(entry.file, [`re-exports: ${shown.join(", ")}${more}`]);
+      }
+    }
+  });
+  const blocks = picked.map((entry) => {
+    const barrelTag = entry.isBarrel ? " \xB7 barrel" : "";
+    const fileHeader = `${entry.file} [in:${entry.inDeg} \xB7 out:${entry.outDeg}${barrelTag}]`;
+    const sigs = sigByFile.get(entry.file) ?? [];
+    const full = sigs.length > 0 ? `${fileHeader}
+${sigs.map((s) => `  ${s}`).join("\n")}` : fileHeader;
+    const compact = sigs.length > 0 ? `${fileHeader}
+  ${sigs[0]}` : fileHeader;
+    return { full, compact, fileHeader };
+  });
+  const render = (cb, bb) => {
+    const bounded = Number.isFinite(cb) || Number.isFinite(bb);
+    const hdr = `${header}
+${summaryLine}`;
+    if (bounded && (hdr.length + 24 > cb || bLen3(hdr) + 24 > bb)) return null;
+    const parts = [hdr];
+    let usedC = hdr.length;
+    let usedB = bLen3(hdr);
+    let shown = 0;
+    for (let i = 0; i < blocks.length; i++) {
+      const blk = blocks[i];
+      const remAfter = ranked.length - (i + 1);
+      const footerReserve = remAfter > 0 ? `
+... (+${remAfter} more ranked files)` : "";
+      const resC = bounded ? footerReserve.length : 0;
+      const resB = bounded ? bLen3(footerReserve) : 0;
+      const tryAppend = (chunkText) => {
+        const chunk = `
+${chunkText}`;
+        const cLen = chunk.length;
+        const cbLen = bLen3(chunk);
+        if (!bounded || usedC + cLen + resC <= cb && usedB + cbLen + resB <= bb) {
+          parts.push(chunk);
+          usedC += cLen;
+          usedB += cbLen;
+          shown += 1;
+          return true;
+        }
+        return false;
+      };
+      if (tryAppend(blk.full)) continue;
+      if (tryAppend(blk.compact)) continue;
+      if (tryAppend(blk.fileHeader)) continue;
+      break;
+    }
+    if (shown === 0) return null;
+    const omitted = ranked.length - shown;
+    if (omitted > 0) {
+      const ftr = `
+... (+${omitted} more ranked files)`;
+      if (!bounded || usedC + ftr.length <= cb && usedB + bLen3(ftr) <= bb) {
+        parts.push(ftr);
+      }
+    }
+    return parts.join("");
+  };
+  return { text: render(Infinity, Infinity), customFit: render };
+}
+
 // src/tools/batch-search.ts
 var MAX_CONTEXT_LINES = 20;
 var DEFAULT_BATCH_SEARCH_CALL_TIMEOUT_MS = 6e4;
@@ -19052,7 +19532,7 @@ function resolveFileTypeGlobs(fileType) {
 }
 function fileTypeMatcher(fileType) {
   const matchers = (resolveFileTypeGlobs(fileType) ?? []).map(globToRegExp);
-  return (file) => matchers.length === 0 || matchers.some((matcher) => matcher.test(path13.basename(file)));
+  return (file) => matchers.length === 0 || matchers.some((matcher) => matcher.test(path14.basename(file)));
 }
 function formatMatchedFileHeader(fm) {
   return fm.encoding === "gb18030" ? `${fm.file} [encoding: gb18030 (read-only)]` : fm.file;
@@ -19261,7 +19741,7 @@ function patternTargetsHiddenPath(raw) {
   return /(?:^|[/{,(\s])\.(?!\.?(?:\/|$|,|\}|\)|\s))/.test(norm);
 }
 function shouldIncludeHidden(searchRoot, baseCwd, ...patterns) {
-  const relSearchRoot = toPosixPath(path13.relative(baseCwd, searchRoot));
+  const relSearchRoot = toPosixPath(path14.relative(baseCwd, searchRoot));
   if (patternTargetsHiddenPath(relSearchRoot)) return true;
   return patterns.some((p) => patternTargetsHiddenPath(p));
 }
@@ -19360,7 +19840,7 @@ async function runTextOrRegexWithRg(query, searchRoot, baseCwd, budget, patternO
   const summary = query.outputMode === "count" || query.outputMode === "files_with_matches";
   const typeGlobs = resolveFileTypeGlobs(query.fileType);
   const matchesType = fileTypeMatcher(query.fileType);
-  const fileStat = await fs11.stat(searchRoot);
+  const fileStat = await fs12.stat(searchRoot);
   const isFileTarget = fileStat.isFile();
   if (isFileTarget) {
     if (typeGlobs && !matchesType(searchRoot)) {
@@ -19374,12 +19854,12 @@ async function runTextOrRegexWithRg(query, searchRoot, baseCwd, budget, patternO
       const rawGlob = negated ? query.glob.slice(1) : query.glob;
       const globRe = globToRegExp(rawGlob);
       const relPosix = relativeFile(baseCwd, searchRoot);
-      const matched = globRe.test(relPosix) || globRe.test(path13.basename(searchRoot));
+      const matched = globRe.test(relPosix) || globRe.test(path14.basename(searchRoot));
       if (negated ? matched : !matched) {
         return { files: [], totalMatches: 0, truncated: false };
       }
     }
-    const fh = await fs11.open(searchRoot, "r");
+    const fh = await fs12.open(searchRoot, "r");
     try {
       const head = Buffer.alloc(Math.min(fileStat.size, 8192));
       const { bytesRead } = await fh.read(head, 0, head.length, 0);
@@ -19409,10 +19889,10 @@ async function runTextOrRegexWithRg(query, searchRoot, baseCwd, budget, patternO
   if (query.glob) {
     args.push(`--glob=${query.glob}`);
   }
-  const relNative = path13.relative(baseCwd, searchRoot);
+  const relNative = path14.relative(baseCwd, searchRoot);
   const relRoot = toPosixPath(relNative);
-  const isInsideBaseCwd = relRoot === "" || relRoot !== ".." && !relRoot.startsWith("../") && !path13.isAbsolute(relRoot);
-  const rgSearchTarget = isInsideBaseCwd ? !relNative ? "." : relNative === "-" ? `.${path13.sep}-` : relNative : searchRoot;
+  const isInsideBaseCwd = relRoot === "" || relRoot !== ".." && !relRoot.startsWith("../") && !path14.isAbsolute(relRoot);
+  const rgSearchTarget = isInsideBaseCwd ? !relNative ? "." : relNative === "-" ? `.${path14.sep}-` : relNative : searchRoot;
   const rootSegments = isInsideBaseCwd ? relRoot ? relRoot.split("/") : [] : toPosixPath(searchRoot).split("/").filter(Boolean);
   const positiveGlob = query.glob && !query.glob.startsWith("!") ? query.glob : null;
   for (const dir of DEFAULT_IGNORE_DIRS) {
@@ -19575,9 +20055,9 @@ async function runTextOrRegexWithRg(query, searchRoot, baseCwd, budget, patternO
     }
   }
   const toRgArgPath = (rawFile) => {
-    const rel = path13.relative(baseCwd, path13.resolve(baseCwd, rawFile));
-    const chosenPath = rel && rel !== ".." && !rel.startsWith(`..${path13.sep}`) && !path13.isAbsolute(rel) ? rel : rawFile;
-    return chosenPath === "-" ? `.${path13.sep}-` : chosenPath;
+    const rel = path14.relative(baseCwd, path14.resolve(baseCwd, rawFile));
+    const chosenPath = rel && rel !== ".." && !rel.startsWith(`..${path14.sep}`) && !path14.isAbsolute(rel) ? rel : rawFile;
+    return chosenPath === "-" ? `.${path14.sep}-` : chosenPath;
   };
   const rgChunks = [];
   let currentChunk = [];
@@ -19846,13 +20326,13 @@ async function runTextOrRegexWithNode(query, searchRoot, baseCwd, budget) {
     }
     return globNegated ? !matched : matched;
   };
-  const stat = await fs11.stat(searchRoot);
+  const stat = await fs12.stat(searchRoot);
   const perFileCap = stat.isFile() ? maxResults : Math.min(maxResults, 50);
   let targetFiles;
   let discoveryBudgetExceeded = false;
   let permissionDeniedCount = 0;
   if (stat.isFile()) {
-    const relPosix = toPosixPath(path13.relative(baseCwd, searchRoot)) || path13.basename(searchRoot);
+    const relPosix = toPosixPath(path14.relative(baseCwd, searchRoot)) || path14.basename(searchRoot);
     targetFiles = globMatchesFile(relPosix, true) ? [{ abs: searchRoot, rel: relativeFile(baseCwd, searchRoot) }] : [];
   } else {
     const includeHidden = shouldIncludeHidden(searchRoot, baseCwd, query.glob);
@@ -19886,12 +20366,12 @@ async function runTextOrRegexWithNode(query, searchRoot, baseCwd, budget) {
     if (walked.permissionDeniedCount) {
       permissionDeniedCount += walked.permissionDeniedCount;
     }
-    const rootRel = toPosixPath(path13.relative(baseCwd, searchRoot));
+    const rootRel = toPosixPath(path14.relative(baseCwd, searchRoot));
     const useFastPrefix = Boolean(
-      rootRel === "" || !rootRel.startsWith("..") && !path13.isAbsolute(rootRel)
+      rootRel === "" || !rootRel.startsWith("..") && !path14.isAbsolute(rootRel)
     );
     targetFiles = walked.files.map((rel) => {
-      const abs = path13.join(searchRoot, rel);
+      const abs = path14.join(searchRoot, rel);
       const displayRel = useFastPrefix ? rootRel ? `${rootRel}/${rel}` : rel : relativeFile(baseCwd, abs);
       return { abs, rel: displayRel };
     });
@@ -19963,9 +20443,9 @@ async function runTextOrRegexWithNode(query, searchRoot, baseCwd, budget) {
     const results = await Promise.all(
       batch.map(async ({ abs: absFile, rel: relFile }) => {
         try {
-          const st = await fs11.stat(absFile);
+          const st = await fs12.stat(absFile);
           if (st.size > 2 * 1024 * 1024) return null;
-          const buf = await fs11.readFile(absFile);
+          const buf = await fs12.readFile(absFile);
           if (isLikelyBinary(buf)) return null;
           if (patternBuf && buf.indexOf(patternBuf) === -1) {
             if (patternIsAscii || isUtf82(buf)) return null;
@@ -20114,13 +20594,13 @@ function buildGlobFallbackPlan(pattern) {
   return null;
 }
 async function formatGlobWalkResult(walked, searchRoot, baseCwd, maxResults, sortBy, notePrefix) {
-  const relPrefix = toPosixPath(path13.relative(baseCwd, searchRoot));
+  const relPrefix = toPosixPath(path14.relative(baseCwd, searchRoot));
   const sortedFiles = [...walked.files].sort((a, b) => a < b ? -1 : a > b ? 1 : 0);
   if (sortBy === "mtime") {
     const mtimes = /* @__PURE__ */ new Map();
     for (let i = 0; i < sortedFiles.length; i += 32) {
       await Promise.all(sortedFiles.slice(i, i + 32).map(async (file) => {
-        const stat = await fs11.lstat(path13.join(searchRoot, file)).catch(() => void 0);
+        const stat = await fs12.lstat(path14.join(searchRoot, file)).catch(() => void 0);
         mtimes.set(file, stat?.mtimeMs ?? -Infinity);
       }));
     }
@@ -20160,8 +20640,8 @@ async function runGlobQuery(query, searchRoot, baseCwd, isFileTarget, budget) {
   const includeHidden = shouldIncludeHidden(searchRoot, baseCwd, pattern);
   if (isFileTarget) {
     if (!matchesType(searchRoot)) return "(no files matched)";
-    const rel = toPosixPath(path13.relative(baseCwd, searchRoot)) || path13.basename(searchRoot);
-    const base = path13.basename(searchRoot);
+    const rel = toPosixPath(path14.relative(baseCwd, searchRoot)) || path14.basename(searchRoot);
+    const base = path14.basename(searchRoot);
     const matched = matcher.test(rel) || matchBasename && matcher.test(base);
     if (matched) return rel;
     const fallback2 = buildGlobFallbackPlan(pattern);
@@ -20234,7 +20714,7 @@ ${rel}` : fallback2.emptyMessage;
   return "(no files matched)";
 }
 function relativeFile(baseCwd, file) {
-  return toPosixPath(path13.relative(baseCwd, path13.resolve(baseCwd, file))) || path13.basename(file);
+  return toPosixPath(path14.relative(baseCwd, path14.resolve(baseCwd, file))) || path14.basename(file);
 }
 async function runFuzzyQuery(query, searchRoot, baseCwd, isFileTarget, budget) {
   const pattern = query.pattern.trim();
@@ -20265,7 +20745,7 @@ async function runFuzzyQuery(query, searchRoot, baseCwd, isFileTarget, budget) {
     dirCache: budget.dirCache
   });
   if (!isFileTarget && !query.fileType && !query.glob && !walked.truncated && !walked.timedOut && !walked.dirsTruncated) {
-    const realRootDir = await fs11.realpath(searchRoot).catch(() => searchRoot);
+    const realRootDir = await fs12.realpath(searchRoot).catch(() => searchRoot);
     storeWorkspaceFileIndex(
       {
         rootDir: searchRoot,
@@ -20280,7 +20760,7 @@ async function runFuzzyQuery(query, searchRoot, baseCwd, isFileTarget, budget) {
       indexGen
     );
   }
-  const candidates = walked.files.map((file) => relativeFile(baseCwd, path13.resolve(searchRoot, file))).filter((rel) => !isFileTarget || matchesCandidate(rel));
+  const candidates = walked.files.map((file) => relativeFile(baseCwd, path14.resolve(searchRoot, file))).filter((rel) => !isFileTarget || matchesCandidate(rel));
   const { matches, totalMatched } = rankFuzzyPaths(pattern, candidates, maxResults);
   const budgetHit = Boolean(walked.timedOut || walked.dirsTruncated);
   if (matches.length === 0) {
@@ -21059,13 +21539,13 @@ async function executeSingleQuery(query, index, baseCwd, useRg, budget) {
     const searchRoot = effectivePath ? resolvePath(effectivePath, baseCwd) : baseCwd;
     let targetStat;
     try {
-      targetStat = await fs11.stat(searchRoot);
+      targetStat = await fs12.stat(searchRoot);
     } catch (err) {
       const hint = isEnoentError(err) ? await formatDidYouMeanSuffix(searchRoot, baseCwd, { allowDirs: true }) : "";
       throw new Error(`Path does not exist: ${effectivePath || baseCwd}${hint}`);
     }
     if (query.type === "git") {
-      const gitCwd = targetStat.isFile() ? path13.dirname(searchRoot) : searchRoot;
+      const gitCwd = targetStat.isFile() ? path14.dirname(searchRoot) : searchRoot;
       const out = await runGitQuery(query, gitCwd, budget);
       return { header, text: `${header}
 ${out}` };
@@ -21173,6 +21653,27 @@ ${out}` };
         }
       });
       return { header, text: impact.text, customFit: impact.customFit };
+    }
+    if (query.type === "map") {
+      const allowTests = Boolean(
+        effectivePath && /(?:^|[\\/])(?:test|tests|__tests__|spec|specs)(?:$|[\\/])/i.test(effectivePath)
+      );
+      const allowDocs = Boolean(
+        effectivePath && /(?:^|[\\/])(?:docs?|documentation)(?:$|[\\/])/i.test(effectivePath)
+      );
+      const mapSec = await runMapQuery({
+        header,
+        pattern: query.pattern,
+        baseCwd,
+        searchRoot: targetStat.isDirectory() ? searchRoot : path14.dirname(searchRoot),
+        outputMode: query.outputMode,
+        maxResults: query.maxResults !== void 0 ? clampInt(query.maxResults, 1, 200, 15) : void 0,
+        allowTests,
+        allowDocs,
+        remainingMs: getRemainingMs(budget.callDeadline),
+        dirCache: budget.dirCache
+      });
+      return { header, text: mapSec.text, customFit: mapSec.customFit };
     }
     if (query.type === "symbol" || query.type === "text" || query.type === "regex") {
       const isSymbol = query.type === "symbol";
@@ -21348,7 +21849,7 @@ async function runBatchSearch(input, options = {}) {
   const queries = rawQueries;
   const baseCwd = resolvePath(input.cwd || process.cwd());
   try {
-    const st = await fs11.stat(baseCwd);
+    const st = await fs12.stat(baseCwd);
     if (!st.isDirectory()) {
       return { text: `Error: cwd is not a directory: ${baseCwd}`, isError: true };
     }
@@ -21366,7 +21867,7 @@ async function runBatchSearch(input, options = {}) {
   const walkTimeoutMs = options.walkTimeoutMs !== void 0 && Number.isFinite(options.walkTimeoutMs) && options.walkTimeoutMs > 0 ? Math.max(1, Math.trunc(options.walkTimeoutMs)) : DEFAULT_WALK_TIMEOUT_MS;
   const walkMaxDirs = options.walkMaxDirs !== void 0 && Number.isFinite(options.walkMaxDirs) && options.walkMaxDirs > 0 ? Math.max(1, Math.trunc(options.walkMaxDirs)) : DEFAULT_WALK_MAX_DIRS;
   const walkQueryCount = queries.reduce((count, q) => {
-    if (q.type === "glob" || q.type === "fuzzy") return count + 1;
+    if (q.type === "glob" || q.type === "fuzzy" || q.type === "map") return count + 1;
     if (!useRg && (q.type === "text" || q.type === "regex" || q.type === "symbol" || q.type === "related" || q.type === "impact")) {
       return count + 1;
     }
@@ -21521,8 +22022,8 @@ function clampInt(val, min, max, fallback = min) {
 }
 
 // src/tools/read-slices.ts
-import { promises as fs12 } from "node:fs";
-import path14 from "node:path";
+import { promises as fs13 } from "node:fs";
+import path15 from "node:path";
 var MAX_OUTLINES = 40;
 var MAX_SLICE_FILES = 30;
 var SLICE_TRUNCATION_TIP = "\n[tip: MCP responses are hard-capped <=8.8KB inline; for >150 lines across files, use parallel read_file(StartLine, EndLine) (46KB/call, 0 remote check)]";
@@ -22121,12 +22622,12 @@ async function runReadSlices(input, outlineMode = "outline") {
     const outlineResults = await Promise.all(
       outlines.map(async (rawPath) => {
         const absPath = resolvePath(rawPath, baseCwd);
-        const relPath = toPosixPath(path14.relative(baseCwd, absPath)) || path14.basename(absPath);
+        const relPath = toPosixPath(path15.relative(baseCwd, absPath)) || path15.basename(absPath);
         try {
           let checkedOutlineCache = false;
           if (outlineMode === "outline" && !fileCache.has(absPath)) {
             checkedOutlineCache = true;
-            const stat2 = await fs12.stat(absPath);
+            const stat2 = await fs13.stat(absPath);
             if (!stat2.isFile()) {
               throw new Error(`Not a regular file: ${absPath}`);
             }
@@ -22179,7 +22680,7 @@ ERROR: ${err instanceof Error ? err.message : String(err)}${hint}`
           };
         }
         const absPath = resolvePath(req.path, baseCwd);
-        const relPath = toPosixPath(path14.relative(baseCwd, absPath)) || path14.basename(absPath);
+        const relPath = toPosixPath(path15.relative(baseCwd, absPath)) || path15.basename(absPath);
         if (!Array.isArray(req.ranges) || req.ranges.length === 0) {
           return {
             kind: "static",
@@ -22285,7 +22786,7 @@ ERROR: ${err instanceof Error ? err.message : String(err)}${hint}`
     const symbolResults = await Promise.all(
       symbolRequests.map(async (req) => {
         const absPath = resolvePath(req.path, baseCwd);
-        const relPath = toPosixPath(path14.relative(baseCwd, absPath)) || path14.basename(absPath);
+        const relPath = toPosixPath(path15.relative(baseCwd, absPath)) || path15.basename(absPath);
         try {
           const { lines, encoding, stat, rawBytes: rawBytes2 } = await loadLines(absPath);
           const totalLines = lines.length;
@@ -22580,7 +23081,7 @@ async function runQuickOutline(input) {
 }
 
 // src/tools/run-checks.ts
-import { promises as fs13 } from "node:fs";
+import { promises as fs14 } from "node:fs";
 import { performance } from "node:perf_hooks";
 async function mapWithConcurrency(items, concurrency, worker) {
   const results = new Array(items.length);
@@ -22791,7 +23292,7 @@ async function runChecks(input, budgetMs = MCP_CALL_BUDGET_SEC * 1e3) {
   }
   const baseCwd = resolvePath(input.cwd || process.cwd());
   try {
-    const st = await fs13.stat(baseCwd);
+    const st = await fs14.stat(baseCwd);
     if (!st.isDirectory()) {
       return { text: `Error: cwd is not a directory: ${baseCwd}`, isError: true };
     }
@@ -22833,7 +23334,7 @@ async function runChecks(input, budgetMs = MCP_CALL_BUDGET_SEC * 1e3) {
     const cmdCwd = trimmedSpecCwd ? resolvePath(trimmedSpecCwd, baseCwd) : baseCwd;
     if (trimmedSpecCwd) {
       try {
-        const st = await fs13.stat(cmdCwd);
+        const st = await fs14.stat(cmdCwd);
         if (!st.isDirectory()) {
           return {
             text: `Error: commands[${i}].cwd is not a directory: ${cmdCwd}`,
@@ -23618,7 +24119,7 @@ function formatCliUsage() {
     "Commands (aliases):",
     "  outline | quick_outline <file...> [--skeleton] [--mode outline|skeleton] [--cwd <dir>] [--max-chars <N>]",
     "  slice   | read_slices   <path:start-end | path::sym1,sym2...> [--outline <file>] [--symbol <path::sym>] [--cwd <dir>] (positional path:s-e, not --lineRanges)",
-    "  search  | batch_search  [--text <p>] [--regex <p>] [--symbol <id>] [--related <file>] [--impact <ref|file::sym>] [--glob <p>] [--fuzzy <p>] [--git <cmd>]",
+    "  search  | batch_search  [--text <p>] [--regex <p>] [--symbol <id>] [--related <file>] [--impact <ref|file::sym>] [--map <focus|*>] [--glob <p>] [--fuzzy <p>] [--git <cmd>]",
     "                          [--pattern|--query <p>] [--type text|regex|symbol|related|glob|fuzzy|git]",
     "                          [--path|--paths <dir>] [--file-type <t>] [--glob-filter <g>] [--enclosing]",
     "                          [--output-mode content|files_with_matches|count] [--sort-by path|mtime]",
@@ -23833,6 +24334,7 @@ var BATCH_SEARCH_VALUE_LONG_FLAGS = /* @__PURE__ */ new Set([
   "--symbol",
   "--related",
   "--impact",
+  "--map",
   "--glob",
   "--fuzzy",
   "--git",
@@ -23897,7 +24399,7 @@ function isKnownBatchSearchFlagToken(token) {
 }
 var MISUSED_FLAG_HINTS = {
   batch_search: {
-    "--queries": "Pass queries via --text/--regex/--glob/--fuzzy/--git flags (or --symbol/--related/--impact) or UTF-8 JSON (--from-file / --json / --stdin).",
+    "--queries": "Pass queries via --text/--regex/--glob/--fuzzy/--git flags (or --symbol/--related/--impact/--map) or UTF-8 JSON (--from-file / --json / --stdin).",
     "--rg": "Use --regex <pattern> (or -r) for regex search, or --text <pattern> for literal search.",
     "-e": "Use --regex <pattern> (or -r) instead.",
     "--regexp": "Use --regex <pattern> (or -r) instead.",
@@ -23941,7 +24443,7 @@ function getMisusedFlagHint(tool, flag) {
   return hint ? ` ${hint}` : "";
 }
 var VALID_FLAGS_HINT = {
-  batch_search: "--cwd --text -t --regex -r --symbol -s --related --impact --glob -g --fuzzy -f --git --pattern --query -q --type --path --paths -p --file-type --glob-filter --output-mode --sort-by --context -C --max-results -i --ignore-case --multiline --enclosing --max-chars --json --json-b64 --file --from-file --stdin",
+  batch_search: "--cwd --text -t --regex -r --symbol -s --related --impact --map --glob -g --fuzzy -f --git --pattern --query -q --type --path --paths -p --file-type --glob-filter --output-mode --sort-by --context -C --max-results -i --ignore-case --multiline --enclosing --max-chars --json --json-b64 --file --from-file --stdin",
   quick_outline: "--cwd --skeleton --mode --max-chars --json --json-b64 --file --from-file --stdin",
   read_slices: "--cwd --outline -o --symbol -s --max-chars --json --json-b64 --file --from-file --stdin",
   apply_edits: "--cwd --path --old --new --replace-all --start-line --end-line --best-effort --dry-run --diff --verify --verify-timeout --max-verify-chars --max-chars --json --json-b64 --file --from-file --stdin",
@@ -24137,6 +24639,10 @@ function parseToolFlags(tool, rawArgs) {
       }
       if (arg === "--impact") {
         pushScopedQuery({ type: "impact", pattern: consumeSearchPattern("impact") }, true);
+        continue;
+      }
+      if (arg === "--map") {
+        pushScopedQuery({ type: "map", pattern: consumeSearchPattern("map") }, true);
         continue;
       }
       if (arg === "--glob" || arg === "-g") {
@@ -24442,19 +24948,19 @@ async function runAgyFastCli(argv, io = {}) {
       const fallbackFile = resolvePath(trimmedInputFile, defaultCwd);
       if (fallbackFile !== resolvedFile) {
         try {
-          await fs14.access(resolvedFile);
+          await fs15.access(resolvedFile);
         } catch (err) {
           const code = err?.code;
           if (code === "ENOENT") {
             try {
-              await fs14.access(fallbackFile);
+              await fs15.access(fallbackFile);
               resolvedFile = fallbackFile;
             } catch {
             }
           }
         }
       }
-      const preStat = await fs14.stat(resolvedFile);
+      const preStat = await fs15.stat(resolvedFile);
       if (!preStat.isFile()) {
         throw new Error(`--file path is not a regular file: ${opts.inputFile}`);
       }
@@ -24463,7 +24969,7 @@ async function runAgyFastCli(argv, io = {}) {
       }
       let fh;
       try {
-        fh = await fs14.open(resolvedFile, "r");
+        fh = await fs15.open(resolvedFile, "r");
       } catch (err) {
         if (err?.code === "EISDIR") {
           throw new Error(`--file path is not a regular file: ${opts.inputFile}`);
@@ -24546,7 +25052,7 @@ async function runAgyFastCli(argv, io = {}) {
       ].map((q) => applySearchModifiers(q, opts.trailingSearchMods));
       if (queries.length === 0) {
         stderr.write(
-          "Error: 'search' requires at least one query (--text/--regex/--symbol/--related/--impact/--glob/--fuzzy/--git/--pattern, --json, --file, or JSON on stdin).\n"
+          "Error: 'search' requires at least one query (--text/--regex/--symbol/--related/--impact/--map/--glob/--fuzzy/--git/--pattern, --json, --file, or JSON on stdin).\n"
         );
         return 1;
       }
@@ -24716,8 +25222,8 @@ function shouldCliExitNonZero(tool, result) {
 }
 
 // src/mcp-server-core.ts
-import fs18 from "node:fs";
-import path18 from "node:path";
+import fs19 from "node:fs";
+import path19 from "node:path";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
 
 // src/protocol/mcp.ts
@@ -25359,13 +25865,13 @@ ${serialized}`);
 };
 
 // src/utils/mcp-cwd.ts
-import fs16 from "node:fs";
+import fs17 from "node:fs";
 import os4 from "node:os";
-import path16 from "node:path";
+import path17 from "node:path";
 
 // src/utils/session-workspace.ts
-import fs15 from "node:fs";
-import path15 from "node:path";
+import fs16 from "node:fs";
+import path16 from "node:path";
 
 // src/utils/snapshot.ts
 var SNAPSHOT_COLLAPSE_DIRS = /* @__PURE__ */ new Set([
@@ -25404,9 +25910,9 @@ var MANIFEST_SKIP_SUBDIRS_LOWER = new Set(
 
 // src/utils/session-workspace.ts
 function canonicalizeDirSync(dirPath) {
-  const resolved = path15.resolve(dirPath);
+  const resolved = path16.resolve(dirPath);
   try {
-    return typeof fs15.realpathSync.native === "function" ? fs15.realpathSync.native(resolved) : fs15.realpathSync(resolved);
+    return typeof fs16.realpathSync.native === "function" ? fs16.realpathSync.native(resolved) : fs16.realpathSync(resolved);
   } catch {
     return resolved;
   }
@@ -25415,8 +25921,8 @@ function isSameOrSubdir(candidate, root) {
   const caseInsensitive = process.platform === "win32" || process.platform === "darwin";
   const normCandidate = caseInsensitive ? candidate.toLowerCase() : candidate;
   const normRoot = caseInsensitive ? root.toLowerCase() : root;
-  const rel = path15.relative(normRoot, normCandidate);
-  return rel === "" || rel !== ".." && !rel.startsWith(`..${path15.sep}`) && !path15.isAbsolute(rel);
+  const rel = path16.relative(normRoot, normCandidate);
+  return rel === "" || rel !== ".." && !rel.startsWith(`..${path16.sep}`) && !path16.isAbsolute(rel);
 }
 function isInstalledPluginPath(dirPath) {
   const posix = dirPath.replace(/\\/g, "/");
@@ -25426,19 +25932,19 @@ function isInstalledPluginPath(dirPath) {
 }
 function detectPluginInstallDir(candidateDir, scriptPluginRoot, env = process.env, options = {}) {
   const allowLinkedDevCheckout = options.allowLinkedDevCheckout === true;
-  const resolvedCandidate = path15.resolve(candidateDir);
+  const resolvedCandidate = path16.resolve(candidateDir);
   const canonCandidate = canonicalizeDirSync(resolvedCandidate);
   for (const envRoot of [env.PLUGIN_ROOT, env.AGY_PLUGIN_ROOT]) {
     if (typeof envRoot === "string" && envRoot.trim()) {
       const trimmedEnvRoot = envRoot.trim();
-      const resolvedEnvRoot = path15.resolve(trimmedEnvRoot);
+      const resolvedEnvRoot = path16.resolve(trimmedEnvRoot);
       const canonEnvRoot = canonicalizeDirSync(resolvedEnvRoot);
       if (isSameOrSubdir(canonCandidate, canonEnvRoot)) {
         if (!allowLinkedDevCheckout) {
           return trimmedEnvRoot;
         }
-        const isDevCheckout = fs15.existsSync(
-          path15.join(canonEnvRoot, "src", "mcp-server.ts")
+        const isDevCheckout = fs16.existsSync(
+          path16.join(canonEnvRoot, "src", "mcp-server.ts")
         );
         if (!isDevCheckout || isSameOrSubdir(resolvedCandidate, resolvedEnvRoot) || isInstalledPluginPath(resolvedCandidate)) {
           return trimmedEnvRoot;
@@ -25446,10 +25952,10 @@ function detectPluginInstallDir(candidateDir, scriptPluginRoot, env = process.en
       }
     }
   }
-  const resolvedScriptRoot = path15.resolve(scriptPluginRoot);
+  const resolvedScriptRoot = path16.resolve(scriptPluginRoot);
   const canonScriptRoot = canonicalizeDirSync(resolvedScriptRoot);
   if (isSameOrSubdir(canonCandidate, canonScriptRoot)) {
-    const isRuntimeOnlyInstall = fs15.existsSync(path15.join(canonScriptRoot, "plugin.json")) && !fs15.existsSync(path15.join(canonScriptRoot, "src", "mcp-server.ts"));
+    const isRuntimeOnlyInstall = fs16.existsSync(path16.join(canonScriptRoot, "plugin.json")) && !fs16.existsSync(path16.join(canonScriptRoot, "src", "mcp-server.ts"));
     if (isInstalledPluginPath(resolvedCandidate) || isInstalledPluginPath(canonScriptRoot) || isRuntimeOnlyInstall) {
       return scriptPluginRoot;
     }
@@ -25463,7 +25969,7 @@ function isExplicitAbsolutePath(trimmed, platform = process.platform) {
   if (platform === "win32") {
     return /^[A-Za-z]:[\\/]/.test(trimmed) || /^\\\\[^\\/]+\\[^\\/]+/.test(trimmed);
   }
-  return path16.posix.isAbsolute(trimmed);
+  return path17.posix.isAbsolute(trimmed);
 }
 function isExplicitAbsoluteOrHomePath(raw, platform = process.platform) {
   if (typeof raw !== "string") return false;
@@ -25479,7 +25985,7 @@ function isSameDir(a, b, platform = process.platform) {
   return caseInsensitive ? a.toLowerCase() === b.toLowerCase() : a === b;
 }
 function isSameOrWithinDir(targetPath, containerDir, platform = process.platform) {
-  const pathMod = platform === "win32" ? path16.win32 : path16.posix;
+  const pathMod = platform === "win32" ? path17.win32 : path17.posix;
   const caseInsensitive = platform === "win32" || platform === "darwin";
   const normTarget = caseInsensitive ? targetPath.toLowerCase() : targetPath;
   const normContainer = caseInsensitive ? containerDir.toLowerCase() : containerDir;
@@ -25487,7 +25993,7 @@ function isSameOrWithinDir(targetPath, containerDir, platform = process.platform
   return rel === "" || rel !== ".." && !rel.startsWith(`..${pathMod.sep}`) && !pathMod.isAbsolute(rel);
 }
 function detectNonWorkspaceCwd(env, currentCwd, platform = process.platform) {
-  const pathMod = platform === "win32" ? path16.win32 : path16.posix;
+  const pathMod = platform === "win32" ? path17.win32 : path17.posix;
   const canonCwd = platform === process.platform ? canonicalizeDirSync(currentCwd) : pathMod.resolve(currentCwd);
   if (pathMod.parse(canonCwd).root === canonCwd) {
     return { dir: canonCwd, place: "the filesystem root" };
@@ -25514,7 +26020,7 @@ function detectNonWorkspaceCwd(env, currentCwd, platform = process.platform) {
   return null;
 }
 function expandHomeIfNeeded(rawPath, env = process.env, platform = process.platform) {
-  const pathMod = platform === "win32" ? path16.win32 : path16.posix;
+  const pathMod = platform === "win32" ? path17.win32 : path17.posix;
   const trimmed = rawPath.trim();
   if (trimmed === "~" || trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
     const driveHome = platform === "win32" && typeof env.HOMEDRIVE === "string" && typeof env.HOMEPATH === "string" && env.HOMEDRIVE.trim() && env.HOMEPATH.trim() ? `${env.HOMEDRIVE.trim()}${env.HOMEPATH.trim()}` : "";
@@ -25559,11 +26065,11 @@ function parseArrayOrJsonString(raw, allowBareString = false) {
   return null;
 }
 function nearestExistingDirSync(targetPath, platform = process.platform) {
-  const pathMod = platform === "win32" ? path16.win32 : path16.posix;
+  const pathMod = platform === "win32" ? path17.win32 : path17.posix;
   let cur = pathMod.resolve(targetPath);
   for (let depth = 0; depth < 64; depth++) {
     try {
-      const st = fs16.statSync(cur);
+      const st = fs17.statSync(cur);
       if (st.isDirectory()) return cur;
     } catch {
     }
@@ -25575,7 +26081,7 @@ function nearestExistingDirSync(targetPath, platform = process.platform) {
 }
 function commonAncestorPath(dirs, platform) {
   if (dirs.length === 0) return null;
-  const pathMod = platform === "win32" ? path16.win32 : path16.posix;
+  const pathMod = platform === "win32" ? path17.win32 : path17.posix;
   const caseInsensitive = platform === "win32" || platform === "darwin";
   const splitSegments = (dir) => {
     const resolved = pathMod.resolve(dir);
@@ -25623,7 +26129,7 @@ var PROJECT_ROOT_MANIFESTS = [
   ".svn"
 ];
 function inferProjectRootSync(targetPath, env, platform) {
-  const pathMod = platform === "win32" ? path16.win32 : path16.posix;
+  const pathMod = platform === "win32" ? path17.win32 : path17.posix;
   const startDir = nearestExistingDirSync(targetPath, platform);
   if (!startDir || detectNonWorkspaceCwd(env, startDir, platform) !== null) return null;
   let cur = startDir;
@@ -25631,12 +26137,12 @@ function inferProjectRootSync(targetPath, env, platform) {
   for (let depth = 0; depth < 32; depth++) {
     if (detectNonWorkspaceCwd(env, cur, platform) !== null) break;
     try {
-      if (fs16.existsSync(pathMod.join(cur, ".git"))) {
+      if (fs17.existsSync(pathMod.join(cur, ".git"))) {
         return cur;
       }
       if (!nearestManifestDir) {
         for (const manifest of PROJECT_ROOT_MANIFESTS) {
-          if (fs16.existsSync(pathMod.join(cur, manifest))) {
+          if (fs17.existsSync(pathMod.join(cur, manifest))) {
             nearestManifestDir = cur;
             break;
           }
@@ -25792,9 +26298,9 @@ function inferCwdFromAllAbsoluteToolArgs(toolName, args, platform = process.plat
 }
 
 // src/utils/host-compat.ts
-import fs17 from "node:fs";
+import fs18 from "node:fs";
 import os5 from "node:os";
-import path17 from "node:path";
+import path18 from "node:path";
 var HOST_COMPAT_RULES = [
   {
     id: "agy-cli-1.5-call-mcp-tool-empty-edits",
@@ -26064,12 +26570,12 @@ function resolveHostCompat(signals = {}, rules = HOST_COMPAT_RULES) {
 function getConfigPath(env = process.env) {
   const custom = env.AGY_FAST_CACHE_DIR?.trim();
   const home = process.platform === "win32" ? env.USERPROFILE || env.HOME || os5.homedir() : env.HOME || env.USERPROFILE || os5.homedir();
-  const cacheDir = custom ? path17.resolve(custom) : path17.join(home, ".gemini", "cache", "agy-fast");
-  return path17.join(cacheDir, "config.json");
+  const cacheDir = custom ? path18.resolve(custom) : path18.join(home, ".gemini", "cache", "agy-fast");
+  return path18.join(cacheDir, "config.json");
 }
 function readSavedEditsFormatSync(env = process.env) {
   try {
-    const raw = fs17.readFileSync(getConfigPath(env), "utf8");
+    const raw = fs18.readFileSync(getConfigPath(env), "utf8");
     const parsed = JSON.parse(raw);
     return parseEditsFormatMode(parsed?.editsFormat) ?? void 0;
   } catch {
@@ -26079,8 +26585,8 @@ function readSavedEditsFormatSync(env = process.env) {
 
 // src/mcp-server-core.ts
 var SERVER_VERSION = "0.3.5";
-var DEFAULT_PLUGIN_ROOT = path18.resolve(
-  path18.dirname(fileURLToPath2(import.meta.url)),
+var DEFAULT_PLUGIN_ROOT = path19.resolve(
+  path19.dirname(fileURLToPath2(import.meta.url)),
   ".."
 );
 var ALL_MCP_TOOLS = [
@@ -26418,7 +26924,7 @@ function createAgyFastServer(options = {}) {
       if (defaultCwd) {
         return {
           ok: true,
-          value: { ...args, cwd: path18.resolve(defaultCwd, rawCwd) }
+          value: { ...args, cwd: path19.resolve(defaultCwd, rawCwd) }
         };
       }
       const pluginFallbackDir = detectPluginInstallCwd(
@@ -26464,7 +26970,7 @@ function createAgyFastServer(options = {}) {
       defaultCwd = void 0;
       for (const candidate of paths) {
         try {
-          if (fs18.statSync(candidate).isDirectory()) {
+          if (fs19.statSync(candidate).isDirectory()) {
             defaultCwd = candidate;
             return;
           }
@@ -26477,7 +26983,7 @@ function createAgyFastServer(options = {}) {
     server.registerTool(
       applySchemaCompat({
         name: "batch_search",
-        description: "Parallel search. type: text|regex|symbol|related|impact|fuzzy|glob(*/{a,b},no |)|git(read-only). outputMode (not type): content|files_with_matches|count. path (alias cwd); abs cwd if no roots/list. symbol=def-first; related=imports/tests; impact=blast-radius; enclosing=fn/class; skips lockfiles,*.min.*,*.map. Defaults: outputMode=content, contextLines=0(<=20), maxResults=40, maxChars=8500 (8800B).",
+        description: "type: text|regex|symbol|related|impact|map|fuzzy|glob(*/{a,b},no |)|git(read-only). outputMode (not type): content|files_with_matches|count. path(alias cwd); abs cwd if no roots/list. symbol=def-first; related=imports/tests; impact=blast; map=PageRank; enclosing=fn/class; skips lockfiles,*.min.*,*.map. Defaults: outputMode=content, contextLines=0(<=20), maxResults=40, maxChars=8500(8800B).",
         inputSchema: {
           type: "object",
           properties: {
@@ -26491,7 +26997,7 @@ function createAgyFastServer(options = {}) {
                 properties: {
                   type: {
                     type: "string",
-                    enum: ["text", "regex", "glob", "fuzzy", "git", "symbol", "related", "impact"]
+                    enum: ["text", "regex", "glob", "fuzzy", "git", "symbol", "related", "impact", "map"]
                   },
                   pattern: { type: "string" },
                   path: { type: "string" },
