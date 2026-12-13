@@ -226,8 +226,15 @@ async function main(): Promise<void> {
     if (sessionSource === "resume") {
       const resumeCtxNotice = await detectHeavyResumeTranscriptNotice(source, transcriptPath);
       const cacheWarnNotice = formatLowCacheModelNotice(modelName);
+      let ledgerNotice: string | null = null;
+      try {
+        ledgerNotice = readFreshLedgerSummary(workspaceDir, { env: process.env });
+      } catch {
+        // Never block SessionStart on ledger inspection
+      }
       const resumeParts = [
         `[agy-fast session resumed] Workspace: ${workspaceDir} (use batch_search / quick_outline / read_slices)`,
+        ledgerNotice,
         cacheWarnNotice,
         resumeCtxNotice,
       ].filter((n): n is string => Boolean(n));

@@ -1217,7 +1217,7 @@ export async function runReadSlices(
 
   if (!isOverBudget) {
     for (const s of sectionEntries) {
-      if (s.kind === "static") s.onCommit?.();
+      if (s.kind === "prunable" || s.kind === "static") s.onCommit?.();
     }
     return {
       text: sectionEntries.map((s) => s.fullText).join(separator),
