@@ -1,4 +1,5 @@
 import { promises as fs } from "node:fs";
+import path from "node:path";
 import { runApplyEdits, type ApplyEditsInput } from "./tools/apply-edits.js";
 import {
   runBatchSearch,
@@ -66,13 +67,13 @@ export function formatCliUsage(): string {
     "  node <plugin>/dist/mcp-server.mjs --cli <command> [options] [args...]",
     "",
     "Commands (aliases):",
-    "  outline | quick_outline <file...> [--skeleton] [--mode outline|skeleton] [--cwd <dir>] [--max-chars <N>]",
+    "  outline | quick_outline <file...> [--skeleton] [--mode outline|skeleton] [--abs] [--cwd <dir>] [--max-chars <N>]",
     "  slice   | read_slices   <path:start-end | path::sym1,sym2...> [--outline <file>] [--symbol <path::sym>] [--cwd <dir>] (positional path:s-e, not --lineRanges)",
     "  search  | batch_search  [--text <p>] [--regex <p>] [--symbol <id>] [--related <file>] [--impact <ref|file::sym>] [--map <focus|*>] [--glob <p>] [--fuzzy <p>] [--git <cmd>]",
     "                          [--pattern|--query <p>] [--type text|regex|symbol|related|glob|fuzzy|git]",
     "                          [--path|--paths <dir>] [--file-type <t>] [--glob-filter <g>] [--enclosing]",
     "                          [--output-mode content|files_with_matches|count] [--sort-by path|mtime]",
-    "                          [--context <0..20>] [--max-results <N>] [-i|--ignore-case] [--multiline]",
+    "                          [--context <0..20>] [--max-results <N>] [-i|--ignore-case] [--multiline] [--abs]",
     "                          (modifiers before a query scope only to that query; trailing modifiers apply to all; one --path per query scope)",
     "  check   | run_checks    <cmd...> [--compact|--full] [--output-mode compact|full] [--fail-fast] [--concurrency <N>] [--timeout <sec>] (defaults to --compact)",
     "  edit    | apply_edits   [--best-effort] [--dry-run] [--diff] [--verify <cmd>]",
@@ -87,6 +88,7 @@ export function formatCliUsage(): string {
     "  --file|--from-file <p>  Read tool arguments JSON from a UTF-8 file",
     "  --stdin                 Read tool arguments JSON from stdin (or pipe/heredoc with no positional args)",
     "  --cwd <dir>             Override working directory (defaults to shell CWD)",
+    "  --abs|--absolute-paths  Emit Root: header and absolute file paths (search, outline)",
     "  --max-chars <N>         Override output character cap (hard UTF-8 ceiling <= 8800 bytes)",
   ].join("\n");
 }
@@ -395,6 +397,8 @@ const BATCH_SEARCH_BOOL_LONG_FLAGS = new Set([
   "--ignore-case",
   "--multiline",
   "--enclosing",
+  "--abs",
+  "--absolute-paths",
   "--stdin",
 ]);
 
@@ -467,9 +471,9 @@ function getMisusedFlagHint(tool: CliCanonicalTool, flag: string): string {
 
 const VALID_FLAGS_HINT: Record<CliCanonicalTool, string> = {
   batch_search:
-    "--cwd --text -t --regex -r --symbol -s --related --impact --map --glob -g --fuzzy -f --git --pattern --query -q --type --path --paths -p --file-type --glob-filter --output-mode --sort-by --context -C --max-results -i --ignore-case --multiline --enclosing --max-chars --json --json-b64 --file --from-file --stdin",
+    "--cwd --text -t --regex -r --symbol -s --related --impact --map --glob -g --fuzzy -f --git --pattern --query -q --type --path --paths -p --file-type --glob-filter --output-mode --sort-by --context -C --max-results -i --ignore-case --multiline --enclosing --abs --absolute-paths --max-chars --json --json-b64 --file --from-file --stdin",
   quick_outline:
-    "--cwd --skeleton --mode --max-chars --json --json-b64 --file --from-file --stdin",
+    "--cwd --skeleton --mode --abs --absolute-paths --max-chars --json --json-b64 --file --from-file --stdin",
   read_slices:
     "--cwd --outline -o --symbol -s --max-chars --json --json-b64 --file --from-file --stdin",
   apply_edits:
@@ -507,6 +511,8 @@ interface ParsedCliOptions {
   trailingSearchMods: SearchQueryModifiers;
   // outline flags
   outlineMode?: "outline" | "skeleton";
+  // search/outline output formatting
+  absPaths?: boolean;
   // slice flags
   outlineFiles: string[];
   symbolSpecs: string[];
@@ -824,9 +830,17 @@ function parseToolFlags(tool: CliCanonicalTool, rawArgs: string[]): ParsedCliOpt
         pendingMods.enclosing = true;
         continue;
       }
+      if (arg === "--abs" || arg === "--absolute-paths") {
+        opts.absPaths = true;
+        continue;
+      }
     } else if (tool === "quick_outline") {
       if (arg === "--skeleton") {
         opts.outlineMode = "skeleton";
+        continue;
+      }
+      if (arg === "--abs" || arg === "--absolute-paths") {
+        opts.absPaths = true;
         continue;
       }
       if (arg === "--mode") {
@@ -1334,8 +1348,129 @@ export async function runAgyFastCli(
     result = await runChecks(payload);
   }
 
-  stdout.write(result.text.endsWith("\n") ? result.text : `${result.text}\n`);
+  const outputText =
+    opts.absPaths &&
+    !result.isError &&
+    (tool === "batch_search" || tool === "quick_outline")
+      ? formatCliOutputWithAbsolutePaths(tool, result.text, effectiveCwd)
+      : result.text;
+
+  stdout.write(outputText.endsWith("\n") ? outputText : `${outputText}\n`);
   return shouldCliExitNonZero(tool, result) ? 1 : 0;
+}
+
+const OUTLINE_HEADER_RE =
+  /^## (Outline|Skeleton): (.+?)( \(\d+ lines\)(?: \[encoding: [^\]]+\])?)?$/;
+const QUERY_HEADER_RE = /^## Query \d+ \[([a-z]+)\]/;
+const NON_PATH_BRACKET_RE =
+  /^\[(?:note:|warning:|definitions\]|exports\/imports\]|usages\]|tests\/comments\]|Full output saved)/;
+const NON_PATH_PAREN_RE = /^\((?:no matches|no files matched|empty output)\b/;
+const SEARCH_COUNT_LINE_RE =
+  /^(.+?)( \[encoding: [^\]]+\])?(: \d+ (?:matching lines|matches))$/;
+const SEARCH_ENCODING_LINE_RE = /^(.+?)( \[encoding: [^\]]+\])$/;
+const RELATED_SECTION_HEADER_RE =
+  /^(Imports|Imported by|Tests|Git co-change):(?: \(none\))?$/;
+const RELATED_COCHANGE_ITEM_RE = /^  (.+?)( \(\d+\/\d+\))$/;
+
+export function formatCliOutputWithAbsolutePaths(
+  tool: "batch_search" | "quick_outline",
+  text: string,
+  effectiveCwd: string,
+): string {
+  const resolvedRoot = path.resolve(effectiveCwd);
+  const toAbs = (relPath: string): string => path.resolve(resolvedRoot, relPath);
+  const lines = text.split("\n");
+  const out: string[] = [`Root: ${resolvedRoot}`];
+
+  if (tool === "quick_outline") {
+    for (const line of lines) {
+      const match = OUTLINE_HEADER_RE.exec(line);
+      if (match) {
+        const kind = match[1]!;
+        const rawPath = match[2]!;
+        const suffix = match[3] ?? "";
+        const resolved =
+          rawPath.startsWith("(") && rawPath.endsWith(")") ? rawPath : toAbs(rawPath);
+        out.push(`## ${kind}: ${resolved}${suffix}`);
+      } else {
+        out.push(line);
+      }
+    }
+    return out.join("\n");
+  }
+
+  let activeQueryType: string | null = null;
+  let inRelatedCoChange = false;
+  let inQueryError = false;
+  for (const line of lines) {
+    const qMatch = QUERY_HEADER_RE.exec(line);
+    if (qMatch) {
+      activeQueryType = qMatch[1]!;
+      inRelatedCoChange = false;
+      inQueryError = false;
+      out.push(line);
+      continue;
+    }
+    if (!activeQueryType || activeQueryType === "git") {
+      out.push(line);
+      continue;
+    }
+    if (line.startsWith("ERROR: ")) {
+      inQueryError = true;
+      out.push(line);
+      continue;
+    }
+    if (inQueryError) {
+      out.push(line);
+      continue;
+    }
+    if (activeQueryType === "related") {
+      const relHdr = RELATED_SECTION_HEADER_RE.exec(line);
+      if (relHdr) {
+        inRelatedCoChange = relHdr[1] === "Git co-change" && !line.endsWith("(none)");
+        out.push(line);
+        continue;
+      }
+      if (line.startsWith("  ") && !line.startsWith("  ...")) {
+        if (inRelatedCoChange) {
+          const coMatch = RELATED_COCHANGE_ITEM_RE.exec(line);
+          if (coMatch) {
+            out.push(`  ${toAbs(coMatch[1]!)}${coMatch[2]!}`);
+            continue;
+          }
+        }
+        out.push(`  ${toAbs(line.slice(2))}`);
+        continue;
+      }
+      out.push(line);
+      continue;
+    }
+
+    if (
+      !line ||
+      line.startsWith(" ") ||
+      line.startsWith("\t") ||
+      line.startsWith("> ") ||
+      line.startsWith("...") ||
+      NON_PATH_BRACKET_RE.test(line) ||
+      NON_PATH_PAREN_RE.test(line)
+    ) {
+      out.push(line);
+      continue;
+    }
+    const countMatch = SEARCH_COUNT_LINE_RE.exec(line);
+    if (countMatch) {
+      out.push(`${toAbs(countMatch[1]!)}${countMatch[2] ?? ""}${countMatch[3]!}`);
+      continue;
+    }
+    const encMatch = SEARCH_ENCODING_LINE_RE.exec(line);
+    if (encMatch) {
+      out.push(`${toAbs(encMatch[1]!)}${encMatch[2]!}`);
+      continue;
+    }
+    out.push(toAbs(line));
+  }
+  return out.join("\n");
 }
 
 // Anchored prefix matcher for real batch_search [git] failures; excludes arbitrary
