@@ -10644,11 +10644,16 @@ async function findDirectReverseImporters(params) {
       const quotedSpecs = [...t.matchAll(/['"]([^'"]+)['"]/g)].map((m) => m[1]);
       if (quotedSpecs.length > 0) {
         let resolvedHit = false;
+        const unresolvedSpecs = [];
         for (const sp of quotedSpecs) {
           const resolved = await resolveModuleSpecifier(sp, fromDir, resolver);
-          if (resolved && normPathEq(resolved, targetAbs)) {
-            resolvedHit = true;
-            break;
+          if (resolved) {
+            if (normPathEq(resolved, targetAbs)) {
+              resolvedHit = true;
+              break;
+            }
+          } else {
+            unresolvedSpecs.push(sp);
           }
         }
         if (resolvedHit) {
@@ -10660,7 +10665,7 @@ async function findDirectReverseImporters(params) {
           (pkgName) => (sp === pkgName || sp.startsWith(`${pkgName}/`)) && !isInsideDir2(resolver.packages.get(pkgName).dirAbs, targetAbs)
         );
         const allowAliasSegFallback = !isIndexFile || Boolean(parent) && parent !== "." && !GENERIC_CONTAINER_DIRS.has(parent.toLowerCase());
-        if (segRe && allowAliasSegFallback && quotedSpecs.some(
+        if (segRe && allowAliasSegFallback && unresolvedSpecs.some(
           (q) => !q.startsWith(".") && !isDifferentKnownPkg(q) && segRe.test(q)
         )) {
           matchedImporter = true;
