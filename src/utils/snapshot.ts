@@ -2,6 +2,7 @@ import { promises as fs, type Dirent } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
+import { formatEnvFactsSnapshotLine } from "./envfacts.js";
 import { execBinaryAsync, withNonInteractiveGitEnv } from "./exec-utils.js";
 import { DEFAULT_IGNORE_DIRS } from "./fs-utils.js";
 import { sliceSafeChars, sliceUtf8Bytes, truncateWithByteNotice } from "./output-filter.js";
@@ -1627,6 +1628,7 @@ export async function buildWorkspaceSnapshot(
   ]);
   const { treeSummary, rulesSummary } = treeAndRules;
   const { projectSummary, envSummary } = projectAndEnv;
+  const cmdHintsSummary = formatEnvFactsSnapshotLine(workspaceDir);
 
   const header = `[agy-fast startup snapshot] Workspace: ${workspaceDir}`;
   const sections = [
@@ -1635,6 +1637,7 @@ export async function buildWorkspaceSnapshot(
     projectSummary,
     envSummary,
     rulesSummary,
+    cmdHintsSummary,
     treeSummary,
   ].filter((s): s is string => Boolean(s));
 
@@ -1663,12 +1666,14 @@ export async function buildWorkspaceSnapshot(
     (projectSummary ? 1 : 0) +
     (envSummary ? 1 : 0) +
     (rulesSummary ? 1 : 0) +
+    (cmdHintsSummary ? 1 : 0) +
     (treeSummary ? 1 : 0);
   const availableForBodies = remainingAfterHeader - nonEmptyCount; // reserve \n separators
 
   let projectPart = "";
   let envPart = "";
   let rulesPart = "";
+  let cmdHintsPart = "";
   let gitPart = "";
   let treePart = "";
   let budgetLeft = availableForBodies;
@@ -1717,12 +1722,21 @@ export async function buildWorkspaceSnapshot(
     }
   }
 
+  if (cmdHintsSummary && budgetLeft > 0) {
+    const hintsBytes = Buffer.byteLength(cmdHintsSummary, "utf8");
+    const minTreeReserve = treeSummary ? 64 : 0;
+    if (hintsBytes + minTreeReserve <= budgetLeft) {
+      cmdHintsPart = cmdHintsSummary;
+      budgetLeft -= hintsBytes;
+    }
+  }
+
   if (treeSummary && budgetLeft > 0) {
     treePart = fitSectionToBytes(treeSummary, budgetLeft, suffix);
     budgetLeft -= Buffer.byteLength(treePart, "utf8");
   }
 
-  let assembled = [header, gitPart, projectPart, envPart, rulesPart, treePart]
+  let assembled = [header, gitPart, projectPart, envPart, rulesPart, cmdHintsPart, treePart]
     .filter(Boolean)
     .join("\n");
   if (assembled.length > maxChars) {
