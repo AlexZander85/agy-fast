@@ -5,6 +5,14 @@ import {
   type SymbolEntry,
 } from "../tools/outliners/index.js";
 import {
+  extractFlowEdgesFromContent,
+  MAX_FLOW_EDGE_FILE_BYTES,
+  MAX_FLOW_EDGES,
+  MAX_FLOW_EDGES_PER_FILE,
+  selectTopFlowEdges,
+  type FlowEdge,
+} from "./flow-edges.js";
+import {
   decodeTextBuffer,
   isLikelyBinary,
   type WalkDirEntry,
@@ -25,6 +33,77 @@ const DOCS_PATH_RE =
 const isDocsFilePath = (rel: string): boolean => DOCS_PATH_RE.test(rel);
 const bLen = (s: string): number => Buffer.byteLength(s, "utf8");
 const MAX_READ_BYTES = 2 * 1024 * 1024;
+const MAX_MODULE_EDGES = 8;
+const MAX_MAP_FLOW_EDGES = 6;
+const MAX_EXTRA_FLOW_SCAN_FILES = 48;
+const FLOW_CANDIDATE_PATH_RE =
+  /(?:^|[\/._-])(?:routes?|routers?|urls?|app|server|main|index|api|controllers?|views?|handlers?|pages?|endpoints?)(?:[\/._-]|$)/i;
+
+export interface ModuleRollupEdge {
+  from: string;
+  to: string;
+  count: number;
+}
+
+/**
+ * Computes a compact module key for a workspace-relative path:
+ * - Top 2 directory segments for nested/monorepo layouts (e.g. `packages/app`, `src/tools`)
+ * - Top 1 directory segment for shallow trees (e.g. `api`, `core`)
+ * - `.` for root-level files
+ */
+export function getModuleKey(relPath: string): string {
+  const norm = relPath.replace(/\\/g, "/").replace(/^(?:\.\/|\/)+/, "");
+  const parts = norm.split("/").filter(Boolean);
+  if (parts.length <= 1) return ".";
+  const dirs = parts.slice(0, -1);
+  return dirs.length >= 2 ? `${dirs[0]}/${dirs[1]}` : dirs[0]!;
+}
+
+/**
+ * Aggregates resolved file-to-file import edges into cross-module edges (`xN`),
+ * dropping intra-module self-edges and sorting by count descending with
+ * deterministic lexicographical tie-breaks.
+ */
+export function rollupModuleEdges(
+  eligibleFiles: readonly string[],
+  outEdges: ReadonlyMap<string, readonly string[]>,
+): ModuleRollupEdge[] {
+  const eligibleSet = new Set<string>(eligibleFiles);
+  const distinctModules = new Set<string>();
+  const moduleByFile = new Map<string, string>();
+  for (const file of eligibleFiles) {
+    const mod = getModuleKey(file);
+    moduleByFile.set(file, mod);
+    distinctModules.add(mod);
+  }
+  if (distinctModules.size < 2) return [];
+
+  const counts = new Map<string, ModuleRollupEdge>();
+  for (const from of eligibleFiles) {
+    const targets = outEdges.get(from);
+    if (!targets || targets.length === 0) continue;
+    const modFrom = moduleByFile.get(from)!;
+    for (const to of targets) {
+      if (!eligibleSet.has(to)) continue;
+      const modTo = moduleByFile.get(to)!;
+      if (modFrom === modTo) continue;
+      const key = `${modFrom}\0${modTo}`;
+      const existing = counts.get(key);
+      if (existing) {
+        existing.count += 1;
+      } else {
+        counts.set(key, { from: modFrom, to: modTo, count: 1 });
+      }
+    }
+  }
+
+  return [...counts.values()].sort(
+    (a, b) =>
+      b.count - a.count ||
+      (a.from < b.from ? -1 : a.from > b.from ? 1 : 0) ||
+      (a.to < b.to ? -1 : a.to > b.to ? 1 : 0),
+  );
+}
 
 async function runWithConcurrency<T>(
   items: readonly T[],
@@ -48,17 +127,18 @@ async function runWithConcurrency<T>(
 
 async function readLinesAndSymbols(
   absPath: string,
-): Promise<{ lines: string[]; symbols: SymbolEntry[] } | null> {
+): Promise<{ content: string; lines: string[]; symbols: SymbolEntry[] } | null> {
   try {
     const st = await fs.stat(absPath);
     if (!st.isFile() || st.size > MAX_READ_BYTES) return null;
     const buf = await fs.readFile(absPath);
     if (isLikelyBinary(buf)) return null;
     const decoded = decodeTextBuffer(buf);
-    const lines = decoded.content.replace(/\r\n/g, "\n").split("\n");
+    const content = decoded.content;
+    const lines = content.replace(/\r\n/g, "\n").split("\n");
     const cached = getCachedOutline(absPath, st);
     if (cached) {
-      return { lines, symbols: cached.symbols };
+      return { content, lines, symbols: cached.symbols };
     }
     const symbols = extractSymbolsFromLines(absPath, lines);
     setCachedOutline(absPath, st, {
@@ -66,7 +146,19 @@ async function readLinesAndSymbols(
       encoding: decoded.encoding,
       symbols,
     });
-    return { lines, symbols };
+    return { content, lines, symbols };
+  } catch {
+    return null;
+  }
+}
+
+async function readTextForFlowScan(absPath: string): Promise<string | null> {
+  try {
+    const st = await fs.stat(absPath);
+    if (!st.isFile() || st.size === 0 || st.size > MAX_FLOW_EDGE_FILE_BYTES) return null;
+    const buf = await fs.readFile(absPath);
+    if (isLikelyBinary(buf)) return null;
+    return decodeTextBuffer(buf).content;
   } catch {
     return null;
   }
@@ -212,17 +304,26 @@ export async function runMapQuery(params: {
 
   // Content mode: extract top-level signatures for top-ranked hub files using outline cache
   const sigByFile = new Map<string, string[]>();
+  const flowEdgesByFile = new Map<string, FlowEdge[]>();
   await runWithConcurrency(picked, 8, deadline, async (entry) => {
     const parsed = await readLinesAndSymbols(path.resolve(baseCwd, entry.file));
-    if (parsed && parsed.symbols.length > 0) {
-      const topLevel = parsed.symbols.filter((s) => s.depth === 0);
-      const chosen = (topLevel.length > 0 ? topLevel : parsed.symbols).slice(0, 6);
-      const sigs = chosen.map((s) => formatCompactSignature(s, parsed.lines));
-      if (topLevel.length > 6) {
-        sigs.push(`... (+${topLevel.length - 6} more symbols)`);
+    if (parsed) {
+      if (parsed.content.length <= MAX_FLOW_EDGE_FILE_BYTES) {
+        const edges = extractFlowEdgesFromContent(parsed.content, entry.file, {
+          maxEdges: MAX_FLOW_EDGES_PER_FILE,
+        });
+        if (edges.length > 0) flowEdgesByFile.set(entry.file, edges);
       }
-      sigByFile.set(entry.file, sigs);
-      return;
+      if (parsed.symbols.length > 0) {
+        const topLevel = parsed.symbols.filter((s) => s.depth === 0);
+        const chosen = (topLevel.length > 0 ? topLevel : parsed.symbols).slice(0, 6);
+        const sigs = chosen.map((s) => formatCompactSignature(s, parsed.lines));
+        if (topLevel.length > 6) {
+          sigs.push(`... (+${topLevel.length - 6} more symbols)`);
+        }
+        sigByFile.set(entry.file, sigs);
+        return;
+      }
     }
     if (entry.isBarrel) {
       const outs = graph.outEdges.get(entry.file) ?? [];
@@ -242,6 +343,51 @@ export async function runMapQuery(params: {
     }
   });
 
+  // Scan a bounded set of unpicked route/view-hinted files if flow edge budget isn't full yet
+  let pickedFlowCount = 0;
+  for (const list of flowEdgesByFile.values()) pickedFlowCount += list.length;
+  if (pickedFlowCount < MAX_FLOW_EDGES && ranked.length > picked.length && Date.now() < deadline) {
+    const pickedSet = new Set(picked.map((e) => e.file));
+    const hinted: string[] = [];
+    const rest: string[] = [];
+    for (const r of ranked) {
+      if (pickedSet.has(r.file)) continue;
+      if (FLOW_CANDIDATE_PATH_RE.test(r.file)) hinted.push(r.file);
+      else rest.push(r.file);
+    }
+    const extraCandidates = [...hinted, ...rest].slice(0, MAX_EXTRA_FLOW_SCAN_FILES);
+    await runWithConcurrency(extraCandidates, 8, deadline, async (relFile) => {
+      const text = await readTextForFlowScan(path.resolve(baseCwd, relFile));
+      if (!text) return;
+      const edges = extractFlowEdgesFromContent(text, relFile, {
+        maxEdges: MAX_FLOW_EDGES_PER_FILE,
+      });
+      if (edges.length > 0) flowEdgesByFile.set(relFile, edges);
+    });
+  }
+
+  const moduleEdgeLines = rollupModuleEdges(eligibleFiles, graph.outEdges)
+    .slice(0, MAX_MODULE_EDGES)
+    .map((e) => `  ${e.from} -> ${e.to} (x${e.count})`);
+
+  const collectedFlowEdges: FlowEdge[] = [];
+  const seenFlow = new Set<string>();
+  for (const r of ranked) {
+    const edges = flowEdgesByFile.get(r.file);
+    if (!edges) continue;
+    for (const edge of edges) {
+      const k = `${edge.kind}\0${edge.sourceFile}\0${edge.label}\0${edge.target}`;
+      if (seenFlow.has(k)) continue;
+      seenFlow.add(k);
+      collectedFlowEdges.push(edge);
+      if (collectedFlowEdges.length >= MAX_FLOW_EDGES) break;
+    }
+    if (collectedFlowEdges.length >= MAX_FLOW_EDGES) break;
+  }
+  const flowEdgeLines = selectTopFlowEdges(collectedFlowEdges, MAX_MAP_FLOW_EDGES).map(
+    (e) => `  ${e.label} -> ${e.target} (${e.sourceFile}:${e.line})`,
+  );
+
   const blocks = picked.map((entry) => {
     const barrelTag = entry.isBarrel ? " · barrel" : "";
     const fileHeader = `${entry.file} [in:${entry.inDeg} · out:${entry.outDeg}${barrelTag}]`;
@@ -256,6 +402,33 @@ export async function runMapQuery(params: {
     const hdr = `${header}\n${summaryLine}`;
     if (bounded && (hdr.length + 24 > cb || bLen(hdr) + 24 > bb)) return null;
 
+    // Reserve a modest slice for trailing Module/Flow edge sections when budget allows
+    // so multi-file hub lists do not starve architecture rollups under moderate maxChars.
+    const computeSectionReserve = (title: string, lines: readonly string[]): { c: number; b: number } => {
+      if (!bounded || lines.length === 0 || cb < 600 || bb < 600) return { c: 0, b: 0 };
+      const sample = `\n${title}\n${lines.slice(0, Math.min(3, lines.length)).join("\n")}`;
+      const capC = Math.floor(cb * 0.2);
+      const capB = Math.floor(bb * 0.2);
+      if (sample.length <= capC && bLen(sample) <= capB) {
+        return { c: sample.length, b: bLen(sample) };
+      }
+      const oneLine = `\n${title}\n${lines[0]!}`;
+      if (oneLine.length <= capC && bLen(oneLine) <= capB) {
+        return { c: oneLine.length, b: bLen(oneLine) };
+      }
+      return { c: 0, b: 0 };
+    };
+
+    const modRes = computeSectionReserve("Module edges:", moduleEdgeLines);
+    const flowRes = computeSectionReserve("Flow edges:", flowEdgeLines);
+    const firstHeaderChunk = blocks.length > 0 ? `\n${blocks[0]!.fileHeader}` : "";
+    const canReserve =
+      !bounded ||
+      (hdr.length + firstHeaderChunk.length + modRes.c + flowRes.c <= cb &&
+        bLen(hdr) + bLen(firstHeaderChunk) + modRes.b + flowRes.b <= bb);
+    const extraResC = canReserve ? modRes.c + flowRes.c : 0;
+    const extraResB = canReserve ? modRes.b + flowRes.b : 0;
+
     const parts = [hdr];
     let usedC = hdr.length;
     let usedB = bLen(hdr);
@@ -265,8 +438,8 @@ export async function runMapQuery(params: {
       const blk = blocks[i]!;
       const remAfter = ranked.length - (i + 1);
       const footerReserve = remAfter > 0 ? `\n... (+${remAfter} more ranked files)` : "";
-      const resC = bounded ? footerReserve.length : 0;
-      const resB = bounded ? bLen(footerReserve) : 0;
+      const resC = bounded ? footerReserve.length + extraResC : 0;
+      const resB = bounded ? bLen(footerReserve) + extraResB : 0;
 
       const tryAppend = (chunkText: string): boolean => {
         const chunk = `\n${chunkText}`;
@@ -294,8 +467,56 @@ export async function runMapQuery(params: {
       const ftr = `\n... (+${omitted} more ranked files)`;
       if (!bounded || (usedC + ftr.length <= cb && usedB + bLen(ftr) <= bb)) {
         parts.push(ftr);
+        usedC += ftr.length;
+        usedB += bLen(ftr);
       }
     }
+
+    const appendEdgeSection = (title: string, lines: readonly string[], reserveAfterC: number, reserveAfterB: number) => {
+      if (lines.length === 0) return;
+      const head = `\n${title}`;
+      const firstLine = `\n${lines[0]!}`;
+      const minC = head.length + firstLine.length;
+      const minB = bLen(head) + bLen(firstLine);
+      if (bounded && (usedC + minC + reserveAfterC > cb || usedB + minB + reserveAfterB > bb)) {
+        return;
+      }
+      parts.push(head);
+      usedC += head.length;
+      usedB += bLen(head);
+      for (const line of lines) {
+        const chunk = `\n${line}`;
+        const cLen = chunk.length;
+        const cbLen = bLen(chunk);
+        if (bounded && (usedC + cLen + reserveAfterC > cb || usedB + cbLen + reserveAfterB > bb)) {
+          break;
+        }
+        parts.push(chunk);
+        usedC += cLen;
+        usedB += cbLen;
+      }
+    };
+
+    const flowMinAfter = (() => {
+      if (!bounded || flowEdgeLines.length === 0) return { c: 0, b: 0 };
+      const minFlow = `\nFlow edges:\n${flowEdgeLines[0]!}`;
+      const minFlowC = minFlow.length;
+      const minFlowB = bLen(minFlow);
+      if (usedC + minFlowC > cb || usedB + minFlowB > bb) return { c: 0, b: 0 };
+      const minMod = moduleEdgeLines.length > 0 ? `\nModule edges:\n${moduleEdgeLines[0]!}` : "";
+      const minModC = minMod.length;
+      const minModB = bLen(minMod);
+      const maxResC = Math.max(minFlowC, cb - usedC - minModC);
+      const maxResB = Math.max(minFlowB, bb - usedB - minModB);
+      return {
+        c: Math.min(flowRes.c || minFlowC, maxResC),
+        b: Math.min(flowRes.b || minFlowB, maxResB),
+      };
+    })();
+
+    appendEdgeSection("Module edges:", moduleEdgeLines, flowMinAfter.c, flowMinAfter.b);
+    appendEdgeSection("Flow edges:", flowEdgeLines, 0, 0);
+
     return parts.join("");
   };
 

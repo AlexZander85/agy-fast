@@ -10329,7 +10329,7 @@ ${packedDiff}`,
 // src/tools/batch-search.ts
 import { isUtf8 as isUtf82 } from "node:buffer";
 import { promises as fs12 } from "node:fs";
-import path14 from "node:path";
+import path15 from "node:path";
 
 // src/utils/smart-search.ts
 import { promises as fs9 } from "node:fs";
@@ -18771,11 +18771,477 @@ async function runImpactQuery(params) {
 
 // src/utils/map.ts
 import { promises as fs11 } from "node:fs";
+import path14 from "node:path";
+
+// src/utils/flow-edges.ts
 import path13 from "node:path";
+var MAX_FLOW_EDGES = 12;
+var MAX_FLOW_EDGES_PER_FILE = 6;
+var MAX_FLOW_EDGE_FILE_BYTES = 256 * 1024;
+var MAX_FLOW_EDGE_LINE_CHARS = 512;
+var JS_TS_WEB_EXTS = /* @__PURE__ */ new Set([
+  ".ts",
+  ".tsx",
+  ".mts",
+  ".cts",
+  ".js",
+  ".jsx",
+  ".mjs",
+  ".cjs",
+  ".vue",
+  ".svelte",
+  ".astro"
+]);
+var PY_EXTS = /* @__PURE__ */ new Set([".py", ".pyi"]);
+var GO_EXTS = /* @__PURE__ */ new Set([".go"]);
+var JS_ROUTE_GATES = [".get(", ".post(", ".put(", ".delete(", ".patch(", ".all("];
+var PY_ROUTE_GATES = [
+  ".get(",
+  ".post(",
+  ".put(",
+  ".delete(",
+  ".patch(",
+  ".route(",
+  ".api_route(",
+  "path(",
+  "re_path(",
+  "url(",
+  "add_url_rule("
+];
+var GO_ROUTE_GATES = [
+  "HandleFunc(",
+  ".Get(",
+  ".Post(",
+  ".Put(",
+  ".Delete(",
+  ".Patch(",
+  ".GET(",
+  ".POST(",
+  ".PUT(",
+  ".DELETE(",
+  ".PATCH("
+];
+var JS_RENDER_GATES = ["render(", ".view(", "component:"];
+var PY_RENDER_GATES = ["render_template(", "render_to_response(", "render("];
+var ROUTER_RECEIVER_EXACT = /* @__PURE__ */ new Set([
+  "app",
+  "router",
+  "api",
+  "server",
+  "route",
+  "routes",
+  "r",
+  "e",
+  "g",
+  "mux",
+  "fastify",
+  "koa",
+  "hono",
+  "fiber",
+  "chi",
+  "echo",
+  "gin",
+  "bp",
+  "blueprint",
+  "v1",
+  "v2",
+  "subrouter",
+  "group"
+]);
+var NON_ROUTER_RECEIVER_EXACT = /* @__PURE__ */ new Set([
+  "map",
+  "dict",
+  "cache",
+  "store",
+  "config",
+  "env",
+  "headers",
+  "params",
+  "query",
+  "cookies",
+  "session",
+  "storage",
+  "formdata",
+  "searchparams",
+  "urlsearchparams",
+  "axios",
+  "http",
+  "https",
+  "fetch",
+  "client",
+  "got",
+  "ky",
+  "request",
+  "superagent",
+  "prisma",
+  "redis",
+  "knex",
+  "db",
+  "apiclient",
+  "httpclient"
+]);
+var ROUTER_RECEIVER_SUFFIX_RE = /(?:router|routes|route|app|api|server|mux|group|blueprint|hono|fastify|koa)$/i;
+var HANDLER_SKIP = /* @__PURE__ */ new Set([
+  "function",
+  "async",
+  "await",
+  "require",
+  "express",
+  "lambda",
+  "self",
+  "cls",
+  "this",
+  "new",
+  "render",
+  "redirect",
+  "next",
+  "true",
+  "false",
+  "null",
+  "undefined",
+  "none",
+  "include",
+  "func"
+]);
+var CLEAN_HANDLER_RE = /^[A-Za-z_$][A-Za-z0-9_$.]{0,120}$/;
+var ROUTE_CALL_HEAD_RE = /\b([A-Za-z_$][A-Za-z0-9_$]{0,48})\s*\.\s*(get|post|put|delete|patch|all)\s*\(\s*(['"`])([^'"`\r\n]{1,200})\3\s*,/i;
+var PY_DECORATOR_ROUTE_RE = /^@[A-Za-z_][A-Za-z0-9_.]{0,80}\.(get|post|put|delete|patch|route|api_route)\s*\(\s*r?(['"])([^'"\r\n]{1,200})\2/i;
+var PY_METHODS_RE = /\bmethods\s*=\s*[\[(]\s*['"]([A-Za-z]{3,7})['"]/;
+var PY_DEF_RE = /^\s*(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]{0,120})\s*\(/;
+var DJANGO_ROUTE_RE = /(?:^|[^.\w$])(?:re_path|path|url)\s*\(\s*r?(['"])([^'"\r\n]{0,200})\1\s*,\s*([A-Za-z_][A-Za-z0-9_.]{0,120})(?:\s*\(\s*\))?/;
+var FLASK_ADD_URL_RE = /\.add_url_rule\s*\(\s*(['"])([^'"\r\n]{1,200})\1[^)\r\n]{0,160}?\bview_func\s*=\s*([A-Za-z_][A-Za-z0-9_.]{0,120})/;
+var GO_HANDLE_FUNC_RE = /\bHandleFunc\s*\(\s*(["`])([^"`\r\n]{1,200})\1\s*,\s*([A-Za-z_][A-Za-z0-9_.]{0,120})\s*\)/;
+var GO_VERB_PREFIX_RE = /^(?:GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)\s+/;
+var JS_RES_RENDER_RE = /\b(?:res|response|reply|ctx)\s*\.\s*(?:render|view)\s*\(\s*(['"`])([^'"`\r\n]{1,200})\1/;
+var JS_LAZY_COMPONENT_RE = /\bcomponent\s*:\s*(?:(?:React\.)?lazy\s*\(\s*)?(?:async\s*)?\(\s*\)\s*=>\s*import\s*\(\s*(?:\/\*[^*]{0,120}\*\/\s*)?(['"`])([^'"`\r\n]{1,200})\1\s*\)/;
+var PY_RENDER_TEMPLATE_RE = /\b(?:render_template|render_to_response)\s*\(\s*(['"])([^'"\r\n]{1,200})\1/;
+var PY_DJANGO_RENDER_RE = /\brender\s*\(\s*[A-Za-z_][A-Za-z0-9_.]{0,60}\s*,\s*(['"])([^'"\r\n]{1,200})\1/;
+var SAFE_VIEW_NAME_RE = /^[A-Za-z0-9_./@-]{1,200}$/;
+var TEMPLATE_EXTS = [
+  ".html",
+  ".htm",
+  ".jinja",
+  ".jinja2",
+  ".j2",
+  ".twig",
+  ".ejs",
+  ".erb",
+  ".hbs",
+  ".handlebars",
+  ".mustache",
+  ".pug",
+  ".jade",
+  ".njk",
+  ".liquid",
+  ".vue",
+  ".svelte",
+  ".astro",
+  ".tpl",
+  ".tmpl",
+  ".haml",
+  ".slim"
+];
+function containsAny(haystack, needles) {
+  for (let i = 0; i < needles.length; i++) {
+    if (haystack.includes(needles[i])) return true;
+  }
+  return false;
+}
+function isRouterReceiver(name) {
+  const lower = name.toLowerCase();
+  if (NON_ROUTER_RECEIVER_EXACT.has(lower)) return false;
+  if (ROUTER_RECEIVER_EXACT.has(lower)) return true;
+  return ROUTER_RECEIVER_SUFFIX_RE.test(name);
+}
+function isValidHandlerName(candidate) {
+  if (!CLEAN_HANDLER_RE.test(candidate)) return false;
+  const parts = candidate.split(".");
+  for (const part of parts) {
+    if (!part) return false;
+  }
+  const first = parts[0].toLowerCase();
+  const last = parts[parts.length - 1].toLowerCase();
+  return !HANDLER_SKIP.has(first) && !HANDLER_SKIP.has(last);
+}
+function looksLikeTemplate(val, requireTemplateSignal) {
+  if (!SAFE_VIEW_NAME_RE.test(val)) return false;
+  if (!requireTemplateSignal) return true;
+  const low = val.toLowerCase();
+  for (let i = 0; i < TEMPLATE_EXTS.length; i++) {
+    if (low.endsWith(TEMPLATE_EXTS[i])) return true;
+  }
+  return val.includes("/") && val.includes(".");
+}
+function extractFinalCallArg(line, startIdx) {
+  let parenDepth = 1;
+  let braceDepth = 0;
+  let bracketDepth = 0;
+  let quote = null;
+  let argStart = startIdx;
+  const args = [];
+  for (let i = startIdx; i < line.length; i++) {
+    const ch = line[i];
+    if (quote) {
+      if (ch === "\\" && i + 1 < line.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === "`") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "(") {
+      parenDepth += 1;
+    } else if (ch === ")") {
+      parenDepth -= 1;
+      if (parenDepth === 0) {
+        const seg = line.slice(argStart, i).trim();
+        if (seg) args.push(seg);
+        return args.length > 0 ? args[args.length - 1] : null;
+      }
+    } else if (ch === "{") {
+      braceDepth += 1;
+    } else if (ch === "}") {
+      if (braceDepth > 0) braceDepth -= 1;
+    } else if (ch === "[") {
+      bracketDepth += 1;
+    } else if (ch === "]") {
+      if (bracketDepth > 0) bracketDepth -= 1;
+    } else if (ch === "," && parenDepth === 1 && braceDepth === 0 && bracketDepth === 0) {
+      const seg = line.slice(argStart, i).trim();
+      if (seg) args.push(seg);
+      argStart = i + 1;
+    }
+  }
+  if (parenDepth === 1 && braceDepth === 0 && bracketDepth === 0 && !quote) {
+    const seg = line.slice(argStart).trim();
+    if (seg) args.push(seg);
+    return args.length > 0 ? args[args.length - 1] : null;
+  }
+  return null;
+}
+function hasFlowEdgeCandidate(content, ext = "") {
+  const normExt = ext.toLowerCase();
+  const isJs = !normExt || JS_TS_WEB_EXTS.has(normExt);
+  const isPy = !normExt || PY_EXTS.has(normExt);
+  const isGo = !normExt || GO_EXTS.has(normExt);
+  if (isJs && (containsAny(content, JS_ROUTE_GATES) || containsAny(content, JS_RENDER_GATES))) {
+    return true;
+  }
+  if (isPy && (containsAny(content, PY_ROUTE_GATES) || containsAny(content, PY_RENDER_GATES))) {
+    return true;
+  }
+  if (isGo && containsAny(content, GO_ROUTE_GATES)) {
+    return true;
+  }
+  return false;
+}
+function extractFlowEdgesFromContent(content, sourceFile, options) {
+  const normFile = sourceFile.replace(/\\/g, "/");
+  const ext = path13.posix.extname(normFile).toLowerCase();
+  if (!content || !hasFlowEdgeCandidate(content, ext)) return [];
+  const maxEdges = Math.max(1, options?.maxEdges ?? MAX_FLOW_EDGES_PER_FILE);
+  const isJs = !ext || JS_TS_WEB_EXTS.has(ext);
+  const isPy = !ext || PY_EXTS.has(ext);
+  const isGo = !ext || GO_EXTS.has(ext);
+  const hasJsRoute = isJs && containsAny(content, JS_ROUTE_GATES);
+  const hasJsRender = isJs && containsAny(content, JS_RENDER_GATES);
+  const hasPyRoute = isPy && containsAny(content, PY_ROUTE_GATES);
+  const hasPyRender = isPy && containsAny(content, PY_RENDER_GATES);
+  const hasGoRoute = isGo && containsAny(content, GO_ROUTE_GATES);
+  const lines = content.split(/\r?\n/);
+  const out = [];
+  const seen = /* @__PURE__ */ new Set();
+  const pushEdge = (kind, label, target, line) => {
+    const key = `${kind}\0${normFile}\0${label}\0${target}`;
+    if (seen.has(key)) return out.length >= maxEdges;
+    seen.add(key);
+    out.push({ kind, sourceFile: normFile, label, target, line });
+    return out.length >= maxEdges;
+  };
+  for (let i = 0; i < lines.length; i++) {
+    const rawLine = lines[i];
+    if (rawLine.length === 0 || rawLine.length > MAX_FLOW_EDGE_LINE_CHARS) continue;
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith("//") || trimmed.startsWith("#") || trimmed.startsWith("/*") || trimmed.startsWith("*")) {
+      continue;
+    }
+    if (hasJsRoute && containsAny(trimmed, JS_ROUTE_GATES) || hasGoRoute && containsAny(trimmed, GO_ROUTE_GATES)) {
+      if (hasGoRoute && trimmed.includes("HandleFunc(")) {
+        const gm = GO_HANDLE_FUNC_RE.exec(trimmed);
+        if (gm) {
+          const routePath = gm[2];
+          const handler = gm[3];
+          if (isValidHandlerName(handler)) {
+            const label = GO_VERB_PREFIX_RE.test(routePath) ? routePath : `HANDLE ${routePath}`;
+            if (pushEdge("route", label, handler, i + 1)) break;
+          }
+        }
+      }
+      const rm = ROUTE_CALL_HEAD_RE.exec(trimmed);
+      if (rm) {
+        const receiver = rm[1];
+        const verb = rm[2].toUpperCase();
+        const routePath = rm[4];
+        if (isRouterReceiver(receiver) && (routePath.startsWith("/") || routePath === "*")) {
+          const finalArg = extractFinalCallArg(trimmed, rm.index + rm[0].length);
+          if (finalArg && isValidHandlerName(finalArg)) {
+            if (pushEdge("route", `${verb} ${routePath}`, finalArg, i + 1)) break;
+          }
+        }
+      }
+    }
+    if (hasPyRoute) {
+      if (trimmed.startsWith("@") && containsAny(trimmed, PY_ROUTE_GATES)) {
+        const dm = PY_DECORATOR_ROUTE_RE.exec(trimmed);
+        if (dm) {
+          const rawVerb = dm[1].toLowerCase();
+          const routePath = dm[3];
+          let verb = rawVerb.toUpperCase();
+          if (rawVerb === "route" || rawVerb === "api_route") {
+            const mm = PY_METHODS_RE.exec(trimmed);
+            verb = mm ? mm[1].toUpperCase() : "ROUTE";
+          }
+          let handler = null;
+          const limit = Math.min(lines.length, i + 6);
+          for (let j = i + 1; j < limit; j++) {
+            const nextTrim = lines[j].trim();
+            if (!nextTrim || nextTrim.startsWith("#") || nextTrim.startsWith("@")) continue;
+            const fnm = PY_DEF_RE.exec(lines[j]);
+            if (fnm) handler = fnm[1];
+            break;
+          }
+          if (handler && isValidHandlerName(handler)) {
+            if (pushEdge("route", `${verb} ${routePath}`, handler, i + 1)) break;
+          }
+        }
+      } else if (trimmed.includes("path(") || trimmed.includes("re_path(") || trimmed.includes("url(")) {
+        const dj = DJANGO_ROUTE_RE.exec(trimmed);
+        if (dj) {
+          const routePath = dj[2];
+          let handler = dj[3];
+          if (handler.endsWith(".as_view")) {
+            handler = handler.slice(0, -".as_view".length);
+          }
+          if (isValidHandlerName(handler)) {
+            if (pushEdge("route", `PATH ${routePath || "/"}`, handler, i + 1)) break;
+          }
+        }
+      } else if (trimmed.includes("add_url_rule(")) {
+        const fl = FLASK_ADD_URL_RE.exec(trimmed);
+        if (fl) {
+          const routePath = fl[2];
+          const handler = fl[3];
+          if (isValidHandlerName(handler)) {
+            if (pushEdge("route", `ROUTE ${routePath}`, handler, i + 1)) break;
+          }
+        }
+      }
+    }
+    if (hasJsRender) {
+      if (trimmed.includes("render(") || trimmed.includes(".view(")) {
+        const vm = JS_RES_RENDER_RE.exec(trimmed);
+        if (vm && looksLikeTemplate(vm[2], false)) {
+          if (pushEdge("render", "render", vm[2], i + 1)) break;
+        }
+      }
+      if (trimmed.includes("component:") && trimmed.includes("import(")) {
+        const lm = JS_LAZY_COMPONENT_RE.exec(trimmed);
+        if (lm) {
+          if (pushEdge("render", "component", lm[2], i + 1)) break;
+        }
+      }
+    }
+    if (hasPyRender) {
+      if (trimmed.includes("render_template(") || trimmed.includes("render_to_response(")) {
+        const tm = PY_RENDER_TEMPLATE_RE.exec(trimmed);
+        if (tm && looksLikeTemplate(tm[2], false)) {
+          if (pushEdge("render", "render", tm[2], i + 1)) break;
+        }
+      } else if (trimmed.includes("render(")) {
+        const dr = PY_DJANGO_RENDER_RE.exec(trimmed);
+        if (dr && looksLikeTemplate(dr[2], true)) {
+          if (pushEdge("render", "render", dr[2], i + 1)) break;
+        }
+      }
+    }
+  }
+  return out;
+}
+function selectTopFlowEdges(edges, maxEdges = 6) {
+  if (edges.length <= maxEdges) return [...edges];
+  const routes = [];
+  const renders = [];
+  for (let i = 0; i < edges.length; i++) {
+    if (edges[i].kind === "route") routes.push(i);
+    else renders.push(i);
+  }
+  if (routes.length === 0 || renders.length === 0) {
+    return edges.slice(0, maxEdges);
+  }
+  const renderQuota = Math.min(renders.length, Math.max(1, Math.min(2, Math.floor(maxEdges / 3))));
+  const routeQuota = Math.min(routes.length, maxEdges - renderQuota);
+  const chosenIdx = /* @__PURE__ */ new Set([
+    ...routes.slice(0, routeQuota),
+    ...renders.slice(0, renderQuota)
+  ]);
+  for (let i = 0; i < edges.length && chosenIdx.size < maxEdges; i++) {
+    chosenIdx.add(i);
+  }
+  return [...chosenIdx].sort((a, b) => a - b).map((idx) => edges[idx]);
+}
+
+// src/utils/map.ts
 var DOCS_PATH_RE2 = /(?:^|\/)(?:docs?|documentation)\/|\.(?:md|mdx|markdown|rst|txt)$|(?:^|\/)(?:README|CHANGELOG|CONTRIBUTING|LICENSE)(?:\.[^/]+)?$/i;
 var isDocsFilePath2 = (rel) => DOCS_PATH_RE2.test(rel);
 var bLen3 = (s) => Buffer.byteLength(s, "utf8");
 var MAX_READ_BYTES2 = 2 * 1024 * 1024;
+var MAX_MODULE_EDGES = 8;
+var MAX_MAP_FLOW_EDGES = 6;
+var MAX_EXTRA_FLOW_SCAN_FILES = 48;
+var FLOW_CANDIDATE_PATH_RE = /(?:^|[\/._-])(?:routes?|routers?|urls?|app|server|main|index|api|controllers?|views?|handlers?|pages?|endpoints?)(?:[\/._-]|$)/i;
+function getModuleKey(relPath) {
+  const norm = relPath.replace(/\\/g, "/").replace(/^(?:\.\/|\/)+/, "");
+  const parts = norm.split("/").filter(Boolean);
+  if (parts.length <= 1) return ".";
+  const dirs = parts.slice(0, -1);
+  return dirs.length >= 2 ? `${dirs[0]}/${dirs[1]}` : dirs[0];
+}
+function rollupModuleEdges(eligibleFiles, outEdges) {
+  const eligibleSet = new Set(eligibleFiles);
+  const distinctModules = /* @__PURE__ */ new Set();
+  const moduleByFile = /* @__PURE__ */ new Map();
+  for (const file of eligibleFiles) {
+    const mod = getModuleKey(file);
+    moduleByFile.set(file, mod);
+    distinctModules.add(mod);
+  }
+  if (distinctModules.size < 2) return [];
+  const counts = /* @__PURE__ */ new Map();
+  for (const from of eligibleFiles) {
+    const targets = outEdges.get(from);
+    if (!targets || targets.length === 0) continue;
+    const modFrom = moduleByFile.get(from);
+    for (const to of targets) {
+      if (!eligibleSet.has(to)) continue;
+      const modTo = moduleByFile.get(to);
+      if (modFrom === modTo) continue;
+      const key = `${modFrom}\0${modTo}`;
+      const existing = counts.get(key);
+      if (existing) {
+        existing.count += 1;
+      } else {
+        counts.set(key, { from: modFrom, to: modTo, count: 1 });
+      }
+    }
+  }
+  return [...counts.values()].sort(
+    (a, b) => b.count - a.count || (a.from < b.from ? -1 : a.from > b.from ? 1 : 0) || (a.to < b.to ? -1 : a.to > b.to ? 1 : 0)
+  );
+}
 async function runWithConcurrency3(items, concurrency, deadline, worker) {
   if (items.length === 0) return;
   let nextIdx = 0;
@@ -18797,10 +19263,11 @@ async function readLinesAndSymbols2(absPath) {
     const buf = await fs11.readFile(absPath);
     if (isLikelyBinary(buf)) return null;
     const decoded = decodeTextBuffer(buf);
-    const lines = decoded.content.replace(/\r\n/g, "\n").split("\n");
+    const content = decoded.content;
+    const lines = content.replace(/\r\n/g, "\n").split("\n");
     const cached = getCachedOutline(absPath, st);
     if (cached) {
-      return { lines, symbols: cached.symbols };
+      return { content, lines, symbols: cached.symbols };
     }
     const symbols = extractSymbolsFromLines(absPath, lines);
     setCachedOutline(absPath, st, {
@@ -18808,7 +19275,18 @@ async function readLinesAndSymbols2(absPath) {
       encoding: decoded.encoding,
       symbols
     });
-    return { lines, symbols };
+    return { content, lines, symbols };
+  } catch {
+    return null;
+  }
+}
+async function readTextForFlowScan(absPath) {
+  try {
+    const st = await fs11.stat(absPath);
+    if (!st.isFile() || st.size === 0 || st.size > MAX_FLOW_EDGE_FILE_BYTES) return null;
+    const buf = await fs11.readFile(absPath);
+    if (isLikelyBinary(buf)) return null;
+    return decodeTextBuffer(buf).content;
   } catch {
     return null;
   }
@@ -18909,25 +19387,34 @@ ${summaryLine}
 ${lines.join("\n")}${footer}` };
   }
   const sigByFile = /* @__PURE__ */ new Map();
+  const flowEdgesByFile = /* @__PURE__ */ new Map();
   await runWithConcurrency3(picked, 8, deadline, async (entry) => {
-    const parsed = await readLinesAndSymbols2(path13.resolve(baseCwd, entry.file));
-    if (parsed && parsed.symbols.length > 0) {
-      const topLevel = parsed.symbols.filter((s) => s.depth === 0);
-      const chosen = (topLevel.length > 0 ? topLevel : parsed.symbols).slice(0, 6);
-      const sigs = chosen.map((s) => formatCompactSignature(s, parsed.lines));
-      if (topLevel.length > 6) {
-        sigs.push(`... (+${topLevel.length - 6} more symbols)`);
+    const parsed = await readLinesAndSymbols2(path14.resolve(baseCwd, entry.file));
+    if (parsed) {
+      if (parsed.content.length <= MAX_FLOW_EDGE_FILE_BYTES) {
+        const edges = extractFlowEdgesFromContent(parsed.content, entry.file, {
+          maxEdges: MAX_FLOW_EDGES_PER_FILE
+        });
+        if (edges.length > 0) flowEdgesByFile.set(entry.file, edges);
       }
-      sigByFile.set(entry.file, sigs);
-      return;
+      if (parsed.symbols.length > 0) {
+        const topLevel = parsed.symbols.filter((s) => s.depth === 0);
+        const chosen = (topLevel.length > 0 ? topLevel : parsed.symbols).slice(0, 6);
+        const sigs = chosen.map((s) => formatCompactSignature(s, parsed.lines));
+        if (topLevel.length > 6) {
+          sigs.push(`... (+${topLevel.length - 6} more symbols)`);
+        }
+        sigByFile.set(entry.file, sigs);
+        return;
+      }
     }
     if (entry.isBarrel) {
       const outs = graph.outEdges.get(entry.file) ?? [];
       if (outs.length > 0) {
         const fmtReExport = (p) => {
-          const base = path13.posix.basename(p);
+          const base = path14.posix.basename(p);
           if (base.toLowerCase().startsWith("index.")) {
-            const parent = path13.posix.basename(path13.posix.dirname(p));
+            const parent = path14.posix.basename(path14.posix.dirname(p));
             return parent && parent !== "." ? `${parent}/${base}` : base;
           }
           return base;
@@ -18938,6 +19425,45 @@ ${lines.join("\n")}${footer}` };
       }
     }
   });
+  let pickedFlowCount = 0;
+  for (const list of flowEdgesByFile.values()) pickedFlowCount += list.length;
+  if (pickedFlowCount < MAX_FLOW_EDGES && ranked.length > picked.length && Date.now() < deadline) {
+    const pickedSet = new Set(picked.map((e) => e.file));
+    const hinted = [];
+    const rest = [];
+    for (const r of ranked) {
+      if (pickedSet.has(r.file)) continue;
+      if (FLOW_CANDIDATE_PATH_RE.test(r.file)) hinted.push(r.file);
+      else rest.push(r.file);
+    }
+    const extraCandidates = [...hinted, ...rest].slice(0, MAX_EXTRA_FLOW_SCAN_FILES);
+    await runWithConcurrency3(extraCandidates, 8, deadline, async (relFile) => {
+      const text = await readTextForFlowScan(path14.resolve(baseCwd, relFile));
+      if (!text) return;
+      const edges = extractFlowEdgesFromContent(text, relFile, {
+        maxEdges: MAX_FLOW_EDGES_PER_FILE
+      });
+      if (edges.length > 0) flowEdgesByFile.set(relFile, edges);
+    });
+  }
+  const moduleEdgeLines = rollupModuleEdges(eligibleFiles, graph.outEdges).slice(0, MAX_MODULE_EDGES).map((e) => `  ${e.from} -> ${e.to} (x${e.count})`);
+  const collectedFlowEdges = [];
+  const seenFlow = /* @__PURE__ */ new Set();
+  for (const r of ranked) {
+    const edges = flowEdgesByFile.get(r.file);
+    if (!edges) continue;
+    for (const edge of edges) {
+      const k = `${edge.kind}\0${edge.sourceFile}\0${edge.label}\0${edge.target}`;
+      if (seenFlow.has(k)) continue;
+      seenFlow.add(k);
+      collectedFlowEdges.push(edge);
+      if (collectedFlowEdges.length >= MAX_FLOW_EDGES) break;
+    }
+    if (collectedFlowEdges.length >= MAX_FLOW_EDGES) break;
+  }
+  const flowEdgeLines = selectTopFlowEdges(collectedFlowEdges, MAX_MAP_FLOW_EDGES).map(
+    (e) => `  ${e.label} -> ${e.target} (${e.sourceFile}:${e.line})`
+  );
   const blocks = picked.map((entry) => {
     const barrelTag = entry.isBarrel ? " \xB7 barrel" : "";
     const fileHeader = `${entry.file} [in:${entry.inDeg} \xB7 out:${entry.outDeg}${barrelTag}]`;
@@ -18953,6 +19479,31 @@ ${sigs.map((s) => `  ${s}`).join("\n")}` : fileHeader;
     const hdr = `${header}
 ${summaryLine}`;
     if (bounded && (hdr.length + 24 > cb || bLen3(hdr) + 24 > bb)) return null;
+    const computeSectionReserve = (title, lines) => {
+      if (!bounded || lines.length === 0 || cb < 600 || bb < 600) return { c: 0, b: 0 };
+      const sample = `
+${title}
+${lines.slice(0, Math.min(3, lines.length)).join("\n")}`;
+      const capC = Math.floor(cb * 0.2);
+      const capB = Math.floor(bb * 0.2);
+      if (sample.length <= capC && bLen3(sample) <= capB) {
+        return { c: sample.length, b: bLen3(sample) };
+      }
+      const oneLine = `
+${title}
+${lines[0]}`;
+      if (oneLine.length <= capC && bLen3(oneLine) <= capB) {
+        return { c: oneLine.length, b: bLen3(oneLine) };
+      }
+      return { c: 0, b: 0 };
+    };
+    const modRes = computeSectionReserve("Module edges:", moduleEdgeLines);
+    const flowRes = computeSectionReserve("Flow edges:", flowEdgeLines);
+    const firstHeaderChunk = blocks.length > 0 ? `
+${blocks[0].fileHeader}` : "";
+    const canReserve = !bounded || hdr.length + firstHeaderChunk.length + modRes.c + flowRes.c <= cb && bLen3(hdr) + bLen3(firstHeaderChunk) + modRes.b + flowRes.b <= bb;
+    const extraResC = canReserve ? modRes.c + flowRes.c : 0;
+    const extraResB = canReserve ? modRes.b + flowRes.b : 0;
     const parts = [hdr];
     let usedC = hdr.length;
     let usedB = bLen3(hdr);
@@ -18962,8 +19513,8 @@ ${summaryLine}`;
       const remAfter = ranked.length - (i + 1);
       const footerReserve = remAfter > 0 ? `
 ... (+${remAfter} more ranked files)` : "";
-      const resC = bounded ? footerReserve.length : 0;
-      const resB = bounded ? bLen3(footerReserve) : 0;
+      const resC = bounded ? footerReserve.length + extraResC : 0;
+      const resB = bounded ? bLen3(footerReserve) + extraResB : 0;
       const tryAppend = (chunkText) => {
         const chunk = `
 ${chunkText}`;
@@ -18990,8 +19541,59 @@ ${chunkText}`;
 ... (+${omitted} more ranked files)`;
       if (!bounded || usedC + ftr.length <= cb && usedB + bLen3(ftr) <= bb) {
         parts.push(ftr);
+        usedC += ftr.length;
+        usedB += bLen3(ftr);
       }
     }
+    const appendEdgeSection = (title, lines, reserveAfterC, reserveAfterB) => {
+      if (lines.length === 0) return;
+      const head = `
+${title}`;
+      const firstLine = `
+${lines[0]}`;
+      const minC = head.length + firstLine.length;
+      const minB = bLen3(head) + bLen3(firstLine);
+      if (bounded && (usedC + minC + reserveAfterC > cb || usedB + minB + reserveAfterB > bb)) {
+        return;
+      }
+      parts.push(head);
+      usedC += head.length;
+      usedB += bLen3(head);
+      for (const line of lines) {
+        const chunk = `
+${line}`;
+        const cLen = chunk.length;
+        const cbLen = bLen3(chunk);
+        if (bounded && (usedC + cLen + reserveAfterC > cb || usedB + cbLen + reserveAfterB > bb)) {
+          break;
+        }
+        parts.push(chunk);
+        usedC += cLen;
+        usedB += cbLen;
+      }
+    };
+    const flowMinAfter = (() => {
+      if (!bounded || flowEdgeLines.length === 0) return { c: 0, b: 0 };
+      const minFlow = `
+Flow edges:
+${flowEdgeLines[0]}`;
+      const minFlowC = minFlow.length;
+      const minFlowB = bLen3(minFlow);
+      if (usedC + minFlowC > cb || usedB + minFlowB > bb) return { c: 0, b: 0 };
+      const minMod = moduleEdgeLines.length > 0 ? `
+Module edges:
+${moduleEdgeLines[0]}` : "";
+      const minModC = minMod.length;
+      const minModB = bLen3(minMod);
+      const maxResC = Math.max(minFlowC, cb - usedC - minModC);
+      const maxResB = Math.max(minFlowB, bb - usedB - minModB);
+      return {
+        c: Math.min(flowRes.c || minFlowC, maxResC),
+        b: Math.min(flowRes.b || minFlowB, maxResB)
+      };
+    })();
+    appendEdgeSection("Module edges:", moduleEdgeLines, flowMinAfter.c, flowMinAfter.b);
+    appendEdgeSection("Flow edges:", flowEdgeLines, 0, 0);
     return parts.join("");
   };
   return { text: render(Infinity, Infinity), customFit: render };
@@ -19532,7 +20134,7 @@ function resolveFileTypeGlobs(fileType) {
 }
 function fileTypeMatcher(fileType) {
   const matchers = (resolveFileTypeGlobs(fileType) ?? []).map(globToRegExp);
-  return (file) => matchers.length === 0 || matchers.some((matcher) => matcher.test(path14.basename(file)));
+  return (file) => matchers.length === 0 || matchers.some((matcher) => matcher.test(path15.basename(file)));
 }
 function formatMatchedFileHeader(fm) {
   return fm.encoding === "gb18030" ? `${fm.file} [encoding: gb18030 (read-only)]` : fm.file;
@@ -19741,7 +20343,7 @@ function patternTargetsHiddenPath(raw) {
   return /(?:^|[/{,(\s])\.(?!\.?(?:\/|$|,|\}|\)|\s))/.test(norm);
 }
 function shouldIncludeHidden(searchRoot, baseCwd, ...patterns) {
-  const relSearchRoot = toPosixPath(path14.relative(baseCwd, searchRoot));
+  const relSearchRoot = toPosixPath(path15.relative(baseCwd, searchRoot));
   if (patternTargetsHiddenPath(relSearchRoot)) return true;
   return patterns.some((p) => patternTargetsHiddenPath(p));
 }
@@ -19854,7 +20456,7 @@ async function runTextOrRegexWithRg(query, searchRoot, baseCwd, budget, patternO
       const rawGlob = negated ? query.glob.slice(1) : query.glob;
       const globRe = globToRegExp(rawGlob);
       const relPosix = relativeFile(baseCwd, searchRoot);
-      const matched = globRe.test(relPosix) || globRe.test(path14.basename(searchRoot));
+      const matched = globRe.test(relPosix) || globRe.test(path15.basename(searchRoot));
       if (negated ? matched : !matched) {
         return { files: [], totalMatches: 0, truncated: false };
       }
@@ -19889,10 +20491,10 @@ async function runTextOrRegexWithRg(query, searchRoot, baseCwd, budget, patternO
   if (query.glob) {
     args.push(`--glob=${query.glob}`);
   }
-  const relNative = path14.relative(baseCwd, searchRoot);
+  const relNative = path15.relative(baseCwd, searchRoot);
   const relRoot = toPosixPath(relNative);
-  const isInsideBaseCwd = relRoot === "" || relRoot !== ".." && !relRoot.startsWith("../") && !path14.isAbsolute(relRoot);
-  const rgSearchTarget = isInsideBaseCwd ? !relNative ? "." : relNative === "-" ? `.${path14.sep}-` : relNative : searchRoot;
+  const isInsideBaseCwd = relRoot === "" || relRoot !== ".." && !relRoot.startsWith("../") && !path15.isAbsolute(relRoot);
+  const rgSearchTarget = isInsideBaseCwd ? !relNative ? "." : relNative === "-" ? `.${path15.sep}-` : relNative : searchRoot;
   const rootSegments = isInsideBaseCwd ? relRoot ? relRoot.split("/") : [] : toPosixPath(searchRoot).split("/").filter(Boolean);
   const positiveGlob = query.glob && !query.glob.startsWith("!") ? query.glob : null;
   for (const dir of DEFAULT_IGNORE_DIRS) {
@@ -20055,9 +20657,9 @@ async function runTextOrRegexWithRg(query, searchRoot, baseCwd, budget, patternO
     }
   }
   const toRgArgPath = (rawFile) => {
-    const rel = path14.relative(baseCwd, path14.resolve(baseCwd, rawFile));
-    const chosenPath = rel && rel !== ".." && !rel.startsWith(`..${path14.sep}`) && !path14.isAbsolute(rel) ? rel : rawFile;
-    return chosenPath === "-" ? `.${path14.sep}-` : chosenPath;
+    const rel = path15.relative(baseCwd, path15.resolve(baseCwd, rawFile));
+    const chosenPath = rel && rel !== ".." && !rel.startsWith(`..${path15.sep}`) && !path15.isAbsolute(rel) ? rel : rawFile;
+    return chosenPath === "-" ? `.${path15.sep}-` : chosenPath;
   };
   const rgChunks = [];
   let currentChunk = [];
@@ -20332,7 +20934,7 @@ async function runTextOrRegexWithNode(query, searchRoot, baseCwd, budget) {
   let discoveryBudgetExceeded = false;
   let permissionDeniedCount = 0;
   if (stat.isFile()) {
-    const relPosix = toPosixPath(path14.relative(baseCwd, searchRoot)) || path14.basename(searchRoot);
+    const relPosix = toPosixPath(path15.relative(baseCwd, searchRoot)) || path15.basename(searchRoot);
     targetFiles = globMatchesFile(relPosix, true) ? [{ abs: searchRoot, rel: relativeFile(baseCwd, searchRoot) }] : [];
   } else {
     const includeHidden = shouldIncludeHidden(searchRoot, baseCwd, query.glob);
@@ -20366,12 +20968,12 @@ async function runTextOrRegexWithNode(query, searchRoot, baseCwd, budget) {
     if (walked.permissionDeniedCount) {
       permissionDeniedCount += walked.permissionDeniedCount;
     }
-    const rootRel = toPosixPath(path14.relative(baseCwd, searchRoot));
+    const rootRel = toPosixPath(path15.relative(baseCwd, searchRoot));
     const useFastPrefix = Boolean(
-      rootRel === "" || !rootRel.startsWith("..") && !path14.isAbsolute(rootRel)
+      rootRel === "" || !rootRel.startsWith("..") && !path15.isAbsolute(rootRel)
     );
     targetFiles = walked.files.map((rel) => {
-      const abs = path14.join(searchRoot, rel);
+      const abs = path15.join(searchRoot, rel);
       const displayRel = useFastPrefix ? rootRel ? `${rootRel}/${rel}` : rel : relativeFile(baseCwd, abs);
       return { abs, rel: displayRel };
     });
@@ -20594,13 +21196,13 @@ function buildGlobFallbackPlan(pattern) {
   return null;
 }
 async function formatGlobWalkResult(walked, searchRoot, baseCwd, maxResults, sortBy, notePrefix) {
-  const relPrefix = toPosixPath(path14.relative(baseCwd, searchRoot));
+  const relPrefix = toPosixPath(path15.relative(baseCwd, searchRoot));
   const sortedFiles = [...walked.files].sort((a, b) => a < b ? -1 : a > b ? 1 : 0);
   if (sortBy === "mtime") {
     const mtimes = /* @__PURE__ */ new Map();
     for (let i = 0; i < sortedFiles.length; i += 32) {
       await Promise.all(sortedFiles.slice(i, i + 32).map(async (file) => {
-        const stat = await fs12.lstat(path14.join(searchRoot, file)).catch(() => void 0);
+        const stat = await fs12.lstat(path15.join(searchRoot, file)).catch(() => void 0);
         mtimes.set(file, stat?.mtimeMs ?? -Infinity);
       }));
     }
@@ -20640,8 +21242,8 @@ async function runGlobQuery(query, searchRoot, baseCwd, isFileTarget, budget) {
   const includeHidden = shouldIncludeHidden(searchRoot, baseCwd, pattern);
   if (isFileTarget) {
     if (!matchesType(searchRoot)) return "(no files matched)";
-    const rel = toPosixPath(path14.relative(baseCwd, searchRoot)) || path14.basename(searchRoot);
-    const base = path14.basename(searchRoot);
+    const rel = toPosixPath(path15.relative(baseCwd, searchRoot)) || path15.basename(searchRoot);
+    const base = path15.basename(searchRoot);
     const matched = matcher.test(rel) || matchBasename && matcher.test(base);
     if (matched) return rel;
     const fallback2 = buildGlobFallbackPlan(pattern);
@@ -20714,7 +21316,7 @@ ${rel}` : fallback2.emptyMessage;
   return "(no files matched)";
 }
 function relativeFile(baseCwd, file) {
-  return toPosixPath(path14.relative(baseCwd, path14.resolve(baseCwd, file))) || path14.basename(file);
+  return toPosixPath(path15.relative(baseCwd, path15.resolve(baseCwd, file))) || path15.basename(file);
 }
 async function runFuzzyQuery(query, searchRoot, baseCwd, isFileTarget, budget) {
   const pattern = query.pattern.trim();
@@ -20760,7 +21362,7 @@ async function runFuzzyQuery(query, searchRoot, baseCwd, isFileTarget, budget) {
       indexGen
     );
   }
-  const candidates = walked.files.map((file) => relativeFile(baseCwd, path14.resolve(searchRoot, file))).filter((rel) => !isFileTarget || matchesCandidate(rel));
+  const candidates = walked.files.map((file) => relativeFile(baseCwd, path15.resolve(searchRoot, file))).filter((rel) => !isFileTarget || matchesCandidate(rel));
   const { matches, totalMatched } = rankFuzzyPaths(pattern, candidates, maxResults);
   const budgetHit = Boolean(walked.timedOut || walked.dirsTruncated);
   if (matches.length === 0) {
@@ -21545,7 +22147,7 @@ async function executeSingleQuery(query, index, baseCwd, useRg, budget) {
       throw new Error(`Path does not exist: ${effectivePath || baseCwd}${hint}`);
     }
     if (query.type === "git") {
-      const gitCwd = targetStat.isFile() ? path14.dirname(searchRoot) : searchRoot;
+      const gitCwd = targetStat.isFile() ? path15.dirname(searchRoot) : searchRoot;
       const out = await runGitQuery(query, gitCwd, budget);
       return { header, text: `${header}
 ${out}` };
@@ -21665,7 +22267,7 @@ ${out}` };
         header,
         pattern: query.pattern,
         baseCwd,
-        searchRoot: targetStat.isDirectory() ? searchRoot : path14.dirname(searchRoot),
+        searchRoot: targetStat.isDirectory() ? searchRoot : path15.dirname(searchRoot),
         outputMode: query.outputMode,
         maxResults: query.maxResults !== void 0 ? clampInt(query.maxResults, 1, 200, 15) : void 0,
         allowTests,
@@ -22023,7 +22625,7 @@ function clampInt(val, min, max, fallback = min) {
 
 // src/tools/read-slices.ts
 import { promises as fs13 } from "node:fs";
-import path15 from "node:path";
+import path16 from "node:path";
 var MAX_OUTLINES = 40;
 var MAX_SLICE_FILES = 30;
 var SLICE_TRUNCATION_TIP = "\n[tip: MCP responses are hard-capped <=8.8KB inline; for >150 lines across files, use parallel read_file(StartLine, EndLine) (46KB/call, 0 remote check)]";
@@ -22622,7 +23224,7 @@ async function runReadSlices(input, outlineMode = "outline") {
     const outlineResults = await Promise.all(
       outlines.map(async (rawPath) => {
         const absPath = resolvePath(rawPath, baseCwd);
-        const relPath = toPosixPath(path15.relative(baseCwd, absPath)) || path15.basename(absPath);
+        const relPath = toPosixPath(path16.relative(baseCwd, absPath)) || path16.basename(absPath);
         try {
           let checkedOutlineCache = false;
           if (outlineMode === "outline" && !fileCache.has(absPath)) {
@@ -22680,7 +23282,7 @@ ERROR: ${err instanceof Error ? err.message : String(err)}${hint}`
           };
         }
         const absPath = resolvePath(req.path, baseCwd);
-        const relPath = toPosixPath(path15.relative(baseCwd, absPath)) || path15.basename(absPath);
+        const relPath = toPosixPath(path16.relative(baseCwd, absPath)) || path16.basename(absPath);
         if (!Array.isArray(req.ranges) || req.ranges.length === 0) {
           return {
             kind: "static",
@@ -22786,7 +23388,7 @@ ERROR: ${err instanceof Error ? err.message : String(err)}${hint}`
     const symbolResults = await Promise.all(
       symbolRequests.map(async (req) => {
         const absPath = resolvePath(req.path, baseCwd);
-        const relPath = toPosixPath(path15.relative(baseCwd, absPath)) || path15.basename(absPath);
+        const relPath = toPosixPath(path16.relative(baseCwd, absPath)) || path16.basename(absPath);
         try {
           const { lines, encoding, stat, rawBytes: rawBytes2 } = await loadLines(absPath);
           const totalLines = lines.length;
@@ -25223,7 +25825,7 @@ function shouldCliExitNonZero(tool, result) {
 
 // src/mcp-server-core.ts
 import fs19 from "node:fs";
-import path19 from "node:path";
+import path20 from "node:path";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
 
 // src/protocol/mcp.ts
@@ -25867,11 +26469,11 @@ ${serialized}`);
 // src/utils/mcp-cwd.ts
 import fs17 from "node:fs";
 import os4 from "node:os";
-import path17 from "node:path";
+import path18 from "node:path";
 
 // src/utils/session-workspace.ts
 import fs16 from "node:fs";
-import path16 from "node:path";
+import path17 from "node:path";
 
 // src/utils/snapshot.ts
 var SNAPSHOT_COLLAPSE_DIRS = /* @__PURE__ */ new Set([
@@ -25910,7 +26512,7 @@ var MANIFEST_SKIP_SUBDIRS_LOWER = new Set(
 
 // src/utils/session-workspace.ts
 function canonicalizeDirSync(dirPath) {
-  const resolved = path16.resolve(dirPath);
+  const resolved = path17.resolve(dirPath);
   try {
     return typeof fs16.realpathSync.native === "function" ? fs16.realpathSync.native(resolved) : fs16.realpathSync(resolved);
   } catch {
@@ -25921,8 +26523,8 @@ function isSameOrSubdir(candidate, root) {
   const caseInsensitive = process.platform === "win32" || process.platform === "darwin";
   const normCandidate = caseInsensitive ? candidate.toLowerCase() : candidate;
   const normRoot = caseInsensitive ? root.toLowerCase() : root;
-  const rel = path16.relative(normRoot, normCandidate);
-  return rel === "" || rel !== ".." && !rel.startsWith(`..${path16.sep}`) && !path16.isAbsolute(rel);
+  const rel = path17.relative(normRoot, normCandidate);
+  return rel === "" || rel !== ".." && !rel.startsWith(`..${path17.sep}`) && !path17.isAbsolute(rel);
 }
 function isInstalledPluginPath(dirPath) {
   const posix = dirPath.replace(/\\/g, "/");
@@ -25932,19 +26534,19 @@ function isInstalledPluginPath(dirPath) {
 }
 function detectPluginInstallDir(candidateDir, scriptPluginRoot, env = process.env, options = {}) {
   const allowLinkedDevCheckout = options.allowLinkedDevCheckout === true;
-  const resolvedCandidate = path16.resolve(candidateDir);
+  const resolvedCandidate = path17.resolve(candidateDir);
   const canonCandidate = canonicalizeDirSync(resolvedCandidate);
   for (const envRoot of [env.PLUGIN_ROOT, env.AGY_PLUGIN_ROOT]) {
     if (typeof envRoot === "string" && envRoot.trim()) {
       const trimmedEnvRoot = envRoot.trim();
-      const resolvedEnvRoot = path16.resolve(trimmedEnvRoot);
+      const resolvedEnvRoot = path17.resolve(trimmedEnvRoot);
       const canonEnvRoot = canonicalizeDirSync(resolvedEnvRoot);
       if (isSameOrSubdir(canonCandidate, canonEnvRoot)) {
         if (!allowLinkedDevCheckout) {
           return trimmedEnvRoot;
         }
         const isDevCheckout = fs16.existsSync(
-          path16.join(canonEnvRoot, "src", "mcp-server.ts")
+          path17.join(canonEnvRoot, "src", "mcp-server.ts")
         );
         if (!isDevCheckout || isSameOrSubdir(resolvedCandidate, resolvedEnvRoot) || isInstalledPluginPath(resolvedCandidate)) {
           return trimmedEnvRoot;
@@ -25952,10 +26554,10 @@ function detectPluginInstallDir(candidateDir, scriptPluginRoot, env = process.en
       }
     }
   }
-  const resolvedScriptRoot = path16.resolve(scriptPluginRoot);
+  const resolvedScriptRoot = path17.resolve(scriptPluginRoot);
   const canonScriptRoot = canonicalizeDirSync(resolvedScriptRoot);
   if (isSameOrSubdir(canonCandidate, canonScriptRoot)) {
-    const isRuntimeOnlyInstall = fs16.existsSync(path16.join(canonScriptRoot, "plugin.json")) && !fs16.existsSync(path16.join(canonScriptRoot, "src", "mcp-server.ts"));
+    const isRuntimeOnlyInstall = fs16.existsSync(path17.join(canonScriptRoot, "plugin.json")) && !fs16.existsSync(path17.join(canonScriptRoot, "src", "mcp-server.ts"));
     if (isInstalledPluginPath(resolvedCandidate) || isInstalledPluginPath(canonScriptRoot) || isRuntimeOnlyInstall) {
       return scriptPluginRoot;
     }
@@ -25969,7 +26571,7 @@ function isExplicitAbsolutePath(trimmed, platform = process.platform) {
   if (platform === "win32") {
     return /^[A-Za-z]:[\\/]/.test(trimmed) || /^\\\\[^\\/]+\\[^\\/]+/.test(trimmed);
   }
-  return path17.posix.isAbsolute(trimmed);
+  return path18.posix.isAbsolute(trimmed);
 }
 function isExplicitAbsoluteOrHomePath(raw, platform = process.platform) {
   if (typeof raw !== "string") return false;
@@ -25985,7 +26587,7 @@ function isSameDir(a, b, platform = process.platform) {
   return caseInsensitive ? a.toLowerCase() === b.toLowerCase() : a === b;
 }
 function isSameOrWithinDir(targetPath, containerDir, platform = process.platform) {
-  const pathMod = platform === "win32" ? path17.win32 : path17.posix;
+  const pathMod = platform === "win32" ? path18.win32 : path18.posix;
   const caseInsensitive = platform === "win32" || platform === "darwin";
   const normTarget = caseInsensitive ? targetPath.toLowerCase() : targetPath;
   const normContainer = caseInsensitive ? containerDir.toLowerCase() : containerDir;
@@ -25993,7 +26595,7 @@ function isSameOrWithinDir(targetPath, containerDir, platform = process.platform
   return rel === "" || rel !== ".." && !rel.startsWith(`..${pathMod.sep}`) && !pathMod.isAbsolute(rel);
 }
 function detectNonWorkspaceCwd(env, currentCwd, platform = process.platform) {
-  const pathMod = platform === "win32" ? path17.win32 : path17.posix;
+  const pathMod = platform === "win32" ? path18.win32 : path18.posix;
   const canonCwd = platform === process.platform ? canonicalizeDirSync(currentCwd) : pathMod.resolve(currentCwd);
   if (pathMod.parse(canonCwd).root === canonCwd) {
     return { dir: canonCwd, place: "the filesystem root" };
@@ -26020,7 +26622,7 @@ function detectNonWorkspaceCwd(env, currentCwd, platform = process.platform) {
   return null;
 }
 function expandHomeIfNeeded(rawPath, env = process.env, platform = process.platform) {
-  const pathMod = platform === "win32" ? path17.win32 : path17.posix;
+  const pathMod = platform === "win32" ? path18.win32 : path18.posix;
   const trimmed = rawPath.trim();
   if (trimmed === "~" || trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
     const driveHome = platform === "win32" && typeof env.HOMEDRIVE === "string" && typeof env.HOMEPATH === "string" && env.HOMEDRIVE.trim() && env.HOMEPATH.trim() ? `${env.HOMEDRIVE.trim()}${env.HOMEPATH.trim()}` : "";
@@ -26065,7 +26667,7 @@ function parseArrayOrJsonString(raw, allowBareString = false) {
   return null;
 }
 function nearestExistingDirSync(targetPath, platform = process.platform) {
-  const pathMod = platform === "win32" ? path17.win32 : path17.posix;
+  const pathMod = platform === "win32" ? path18.win32 : path18.posix;
   let cur = pathMod.resolve(targetPath);
   for (let depth = 0; depth < 64; depth++) {
     try {
@@ -26081,7 +26683,7 @@ function nearestExistingDirSync(targetPath, platform = process.platform) {
 }
 function commonAncestorPath(dirs, platform) {
   if (dirs.length === 0) return null;
-  const pathMod = platform === "win32" ? path17.win32 : path17.posix;
+  const pathMod = platform === "win32" ? path18.win32 : path18.posix;
   const caseInsensitive = platform === "win32" || platform === "darwin";
   const splitSegments = (dir) => {
     const resolved = pathMod.resolve(dir);
@@ -26129,7 +26731,7 @@ var PROJECT_ROOT_MANIFESTS = [
   ".svn"
 ];
 function inferProjectRootSync(targetPath, env, platform) {
-  const pathMod = platform === "win32" ? path17.win32 : path17.posix;
+  const pathMod = platform === "win32" ? path18.win32 : path18.posix;
   const startDir = nearestExistingDirSync(targetPath, platform);
   if (!startDir || detectNonWorkspaceCwd(env, startDir, platform) !== null) return null;
   let cur = startDir;
@@ -26300,7 +26902,7 @@ function inferCwdFromAllAbsoluteToolArgs(toolName, args, platform = process.plat
 // src/utils/host-compat.ts
 import fs18 from "node:fs";
 import os5 from "node:os";
-import path18 from "node:path";
+import path19 from "node:path";
 var HOST_COMPAT_RULES = [
   {
     id: "agy-cli-1.5-call-mcp-tool-empty-edits",
@@ -26570,8 +27172,8 @@ function resolveHostCompat(signals = {}, rules = HOST_COMPAT_RULES) {
 function getConfigPath(env = process.env) {
   const custom = env.AGY_FAST_CACHE_DIR?.trim();
   const home = process.platform === "win32" ? env.USERPROFILE || env.HOME || os5.homedir() : env.HOME || env.USERPROFILE || os5.homedir();
-  const cacheDir = custom ? path18.resolve(custom) : path18.join(home, ".gemini", "cache", "agy-fast");
-  return path18.join(cacheDir, "config.json");
+  const cacheDir = custom ? path19.resolve(custom) : path19.join(home, ".gemini", "cache", "agy-fast");
+  return path19.join(cacheDir, "config.json");
 }
 function readSavedEditsFormatSync(env = process.env) {
   try {
@@ -26585,8 +27187,8 @@ function readSavedEditsFormatSync(env = process.env) {
 
 // src/mcp-server-core.ts
 var SERVER_VERSION = "0.3.5";
-var DEFAULT_PLUGIN_ROOT = path19.resolve(
-  path19.dirname(fileURLToPath2(import.meta.url)),
+var DEFAULT_PLUGIN_ROOT = path20.resolve(
+  path20.dirname(fileURLToPath2(import.meta.url)),
   ".."
 );
 var ALL_MCP_TOOLS = [
@@ -26924,7 +27526,7 @@ function createAgyFastServer(options = {}) {
       if (defaultCwd) {
         return {
           ok: true,
-          value: { ...args, cwd: path19.resolve(defaultCwd, rawCwd) }
+          value: { ...args, cwd: path20.resolve(defaultCwd, rawCwd) }
         };
       }
       const pluginFallbackDir = detectPluginInstallCwd(
