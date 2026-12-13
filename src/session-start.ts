@@ -39,6 +39,69 @@ interface SessionStartPayload {
   model_name?: string;
   hookEventName?: string;
   hook_event_name?: string;
+  isSubagent?: unknown;
+  is_subagent?: unknown;
+  parentConversationId?: unknown;
+  parent_conversation_id?: unknown;
+  parentSessionId?: unknown;
+  parent_session_id?: unknown;
+  agentRole?: unknown;
+  agent_role?: unknown;
+  sessionType?: unknown;
+  session_type?: unknown;
+}
+
+function hasNonEmptyString(value: unknown): boolean {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+function isSubagentSessionStart(
+  payload: SessionStartPayload | null | undefined,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  if (env.AGY_SUBAGENT === "1" || env.AGY_FAST_OMIT_GIT === "1") {
+    return true;
+  }
+  if (!payload || typeof payload !== "object") {
+    return false;
+  }
+  if (payload.isSubagent === true || payload.is_subagent === true) {
+    return true;
+  }
+  if (
+    hasNonEmptyString(payload.parentConversationId) ||
+    hasNonEmptyString(payload.parent_conversation_id) ||
+    hasNonEmptyString(payload.parentSessionId) ||
+    hasNonEmptyString(payload.parent_session_id)
+  ) {
+    return true;
+  }
+  const sessionType =
+    typeof payload.sessionType === "string"
+      ? payload.sessionType
+      : typeof payload.session_type === "string"
+        ? payload.session_type
+        : "";
+  if (sessionType.trim().toLowerCase() === "subagent") {
+    return true;
+  }
+  const agentRole =
+    typeof payload.agentRole === "string"
+      ? payload.agentRole
+      : typeof payload.agent_role === "string"
+        ? payload.agent_role
+        : "";
+  if (agentRole.trim()) {
+    if (agentRole.trim().toLowerCase().includes("subagent")) {
+      return true;
+    }
+    for (const [key, val] of Object.entries(payload as Record<string, unknown>)) {
+      if (/^parent(?:[A-Z_]|$)/.test(key) && hasNonEmptyString(val)) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 const MAX_STDIN_BYTES = 256 * 1024;
@@ -255,11 +318,13 @@ async function main(): Promise<void> {
       return;
     }
 
+    const omitGit = isSubagentSessionStart(payload, process.env);
     const [snapshot, oversizedRuleFiles, resumeCtxNotice] = await Promise.all([
       buildWorkspaceSnapshot(workspaceDir, {
         maxChars: MAX_SNAPSHOT_BYTES,
         maxBytes: MAX_SNAPSHOT_BYTES,
         gitTimeoutMs: 800,
+        omitGit,
       }),
       detectOversizedWorkspaceRuleFiles(workspaceDir).catch(() => []),
       detectHeavyResumeTranscriptNotice(source, transcriptPath),

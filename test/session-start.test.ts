@@ -30,6 +30,8 @@ function runHook(
     delete env.AGY_FAST_HOST;
     delete env.AGY_FAST_EDITS_FORMAT;
     delete env.AGY_FAST_CACHE_DIR;
+    delete env.AGY_FAST_OMIT_GIT;
+    delete env.AGY_SUBAGENT;
     delete env.NODE_USE_ENV_PROXY;
     for (const [k, v] of Object.entries(extraEnv)) {
       if (v === undefined) delete env[k];
@@ -2145,6 +2147,242 @@ describe("session-start hook", () => {
       assert.match(tightSnap, /Rules: docs\/AGENTS\.md/);
     } finally {
       await fs.rm(base, { recursive: true, force: true });
+    }
+  });
+
+  it("places static workspace sections before volatile Git and keeps the static prefix byte-identical across git changes", async () => {
+    const repoDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-prefix-stable-"));
+    try {
+      await fs.mkdir(path.join(repoDir, "packages", "web"), { recursive: true });
+      await fs.mkdir(path.join(repoDir, "src"), { recursive: true });
+      await fs.writeFile(
+        path.join(repoDir, "package.json"),
+        JSON.stringify({
+          name: "prefix-stable-app",
+          type: "module",
+          scripts: { build: "tsc", test: "vitest run" },
+          devDependencies: { vitest: "^3.0.0" },
+        }),
+        "utf8",
+      );
+      await fs.writeFile(path.join(repoDir, "pnpm-lock.yaml"), "lockfileVersion: '9.0'\n", "utf8");
+      await fs.writeFile(path.join(repoDir, "packages", "AGENTS.md"), "# nested rule\n", "utf8");
+      await fs.writeFile(path.join(repoDir, "src", "app.ts"), "export const v = 1;\n", "utf8");
+
+      execFileSync("git", ["init", "-q", "-b", "main"], { cwd: repoDir });
+      execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repoDir });
+      execFileSync("git", ["config", "user.name", "Test"], { cwd: repoDir });
+      execFileSync("git", ["add", "."], { cwd: repoDir });
+      execFileSync("git", ["commit", "-q", "-m", "feat: initial baseline"], { cwd: repoDir });
+
+      const beforeSnap = await buildWorkspaceSnapshot(repoDir);
+      assert.ok(beforeSnap);
+
+      // Verify strict static-first -> volatile-last section order
+      const idxWorkspace = beforeSnap.indexOf("[agy-fast startup snapshot] Workspace:");
+      const idxProject = beforeSnap.indexOf("\nProject:\n");
+      const idxEnv = beforeSnap.indexOf("\nEnv: ");
+      const idxRules = beforeSnap.indexOf("\nRules: ");
+      const idxLayout = beforeSnap.indexOf("\nLayout (2 levels):\n");
+      const idxGit = beforeSnap.indexOf("\nGit: branch ");
+      assert.equal(idxWorkspace, 0);
+      assert.ok(idxProject > idxWorkspace, beforeSnap);
+      assert.ok(idxEnv > idxProject, beforeSnap);
+      assert.ok(idxRules > idxEnv, beforeSnap);
+      assert.ok(idxLayout > idxRules, beforeSnap);
+      assert.ok(idxGit > idxLayout, beforeSnap);
+
+      const prefixBefore = beforeSnap.slice(0, idxGit);
+
+      // Mutate tracked files and create a new commit + dirty edit (without changing top-2-level layout)
+      await fs.writeFile(path.join(repoDir, "src", "app.ts"), "export const v = 2;\n", "utf8");
+      execFileSync("git", ["add", "src/app.ts"], { cwd: repoDir });
+      execFileSync("git", ["commit", "-q", "-m", "fix: bump version to 2"], { cwd: repoDir });
+      await fs.writeFile(path.join(repoDir, "src", "app.ts"), "export const v = 3;\n", "utf8");
+
+      const afterSnap = await buildWorkspaceSnapshot(repoDir);
+      assert.ok(afterSnap);
+      const afterGitIdx = afterSnap.indexOf("\nGit: branch ");
+      assert.ok(afterGitIdx > 0, afterSnap);
+      assert.equal(
+        afterSnap.slice(0, afterGitIdx),
+        prefixBefore,
+        "Expected entire static prefix before Git: to stay 100% byte-identical across git edits/commits",
+      );
+      assert.match(afterSnap.slice(afterGitIdx), /Modified \(1\): M src\/app\.ts/);
+      assert.match(afterSnap.slice(afterGitIdx), /fix: bump version to 2/);
+
+      // Also verify capped snapshots keep static prefix identical across git changes
+      for (let i = 0; i < 18; i++) {
+        await fs.writeFile(
+          path.join(repoDir, `module_file_${String(i).padStart(2, "0")}_long_name.ts`),
+          `export const m = ${i};\n`,
+          "utf8",
+        );
+      }
+      execFileSync("git", ["add", "."], { cwd: repoDir });
+      execFileSync("git", ["commit", "-q", "-m", "chore: add modules"], { cwd: repoDir });
+
+      const cappedClean = await buildWorkspaceSnapshot(repoDir, { maxChars: 650, maxBytes: 650 });
+      assert.ok(cappedClean);
+      assert.ok(Buffer.byteLength(cappedClean, "utf8") <= 650);
+      const cappedCleanGitIdx = cappedClean.indexOf("\nGit: branch ");
+      assert.ok(cappedCleanGitIdx > cappedClean.indexOf("\nLayout (2 levels):\n"), cappedClean);
+
+      for (let i = 0; i < 10; i++) {
+        await fs.writeFile(
+          path.join(repoDir, `module_file_${String(i).padStart(2, "0")}_long_name.ts`),
+          `export const m = ${i + 100};\n`,
+          "utf8",
+        );
+      }
+      const cappedDirty = await buildWorkspaceSnapshot(repoDir, { maxChars: 650, maxBytes: 650 });
+      assert.ok(cappedDirty);
+      assert.ok(Buffer.byteLength(cappedDirty, "utf8") <= 650);
+      const cappedDirtyGitIdx = cappedDirty.indexOf("\nGit: branch ");
+      assert.ok(cappedDirtyGitIdx > 0, cappedDirty);
+      assert.equal(
+        cappedDirty.slice(0, cappedDirtyGitIdx),
+        cappedClean.slice(0, cappedCleanGitIdx),
+        "Expected capped static prefix before Git: to stay byte-identical when git status grows",
+      );
+    } finally {
+      await fs.rm(repoDir, { recursive: true, force: true });
+    }
+  });
+
+  it("omits Git and skips git subprocesses when omitGit is true or SessionStart payload/env indicates a subagent", async () => {
+    const repoDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-subagent-omit-git-"));
+    try {
+      await fs.mkdir(path.join(repoDir, "src"), { recursive: true });
+      await fs.writeFile(
+        path.join(repoDir, "package.json"),
+        JSON.stringify({ name: "subagent-demo", scripts: { test: "node --test" } }),
+        "utf8",
+      );
+      await fs.writeFile(path.join(repoDir, "src", "main.ts"), "export const x = 1;\n", "utf8");
+
+      execFileSync("git", ["init", "-q", "-b", "main"], { cwd: repoDir });
+      execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repoDir });
+      execFileSync("git", ["config", "user.name", "Test"], { cwd: repoDir });
+      execFileSync("git", ["add", "."], { cwd: repoDir });
+      execFileSync("git", ["commit", "-q", "-m", "feat: baseline"], { cwd: repoDir });
+
+      // 1. Direct unit check: omitGit: true must skip gitExec completely
+      let gitCalls = 0;
+      const unitBefore = await buildWorkspaceSnapshot(repoDir, {
+        omitGit: true,
+        gitExec: async () => {
+          gitCalls++;
+          throw new Error("gitExec must not be invoked when omitGit is true");
+        },
+      });
+      assert.ok(unitBefore);
+      assert.equal(gitCalls, 0);
+      assert.doesNotMatch(unitBefore, /Git: branch|Working tree:|Recent commits:/);
+      assert.match(unitBefore, /Project:\n  - package\.json \(subagent-demo\)/);
+      assert.match(unitBefore, /Layout \(2 levels\):/);
+
+      // 2. Hook check across subagent payload/env signals BEFORE git modifications
+      const subagentCases: Array<{
+        label: string;
+        payload: Record<string, unknown>;
+        env?: Record<string, string | undefined>;
+      }> = [
+        { label: "isSubagent", payload: { cwd: repoDir, isSubagent: true } },
+        { label: "is_subagent", payload: { cwd: repoDir, is_subagent: true } },
+        {
+          label: "parentConversationId",
+          payload: { cwd: repoDir, parentConversationId: "conv-parent-1" },
+        },
+        {
+          label: "parent_conversation_id",
+          payload: { cwd: repoDir, parent_conversation_id: "conv-parent-2" },
+        },
+        {
+          label: "parentSessionId",
+          payload: { cwd: repoDir, parentSessionId: "sess-parent-1" },
+        },
+        {
+          label: "parent_session_id",
+          payload: { cwd: repoDir, parent_session_id: "sess-parent-2" },
+        },
+        { label: "sessionType", payload: { cwd: repoDir, sessionType: "subagent" } },
+        { label: "session_type", payload: { cwd: repoDir, session_type: "subagent" } },
+        {
+          label: "agentRole+parent",
+          payload: { cwd: repoDir, agentRole: "Codebase Researcher", parentTaskId: "task-9" },
+        },
+        {
+          label: "agent_role=subagent",
+          payload: { cwd: repoDir, agent_role: "research-subagent" },
+        },
+        { label: "AGY_SUBAGENT=1", payload: { cwd: repoDir }, env: { AGY_SUBAGENT: "1" } },
+        {
+          label: "AGY_FAST_OMIT_GIT=1",
+          payload: { cwd: repoDir },
+          env: { AGY_FAST_OMIT_GIT: "1" },
+        },
+      ];
+
+      const beforeByCase = new Map<string, string>();
+      for (const tc of subagentCases) {
+        const res = await runHook(JSON.stringify(tc.payload), tc.env);
+        assert.equal(res.code, 0, `${tc.label}: stderr=${res.stderr}`);
+        const msg: string = JSON.parse(res.stdout)?.injectSteps?.[0]?.systemMessage?.systemMessage;
+        assert.ok(msg, `${tc.label}: expected snapshot`);
+        assert.doesNotMatch(msg, /Git: branch|Working tree:|Recent commits:/, tc.label);
+        assert.match(msg, /Project:\n  - package\.json \(subagent-demo\)/, tc.label);
+        beforeByCase.set(tc.label, msg);
+      }
+
+      // Mutate tracked file + add a new commit + leave working tree dirty
+      await fs.writeFile(path.join(repoDir, "src", "main.ts"), "export const x = 2;\n", "utf8");
+      execFileSync("git", ["add", "src/main.ts"], { cwd: repoDir });
+      execFileSync("git", ["commit", "-q", "-m", "fix: mutate tracked file"], { cwd: repoDir });
+      await fs.writeFile(path.join(repoDir, "src", "main.ts"), "export const x = 3;\n", "utf8");
+
+      // Unit snapshot with omitGit: true stays 100% byte-identical after git changes
+      const unitAfter = await buildWorkspaceSnapshot(repoDir, { omitGit: true });
+      assert.equal(unitAfter, unitBefore);
+
+      // Every subagent hook invocation stays 100% byte-identical before vs after git changes
+      // AND identical across sibling subagent triggers
+      const baselineSubagentMsg = beforeByCase.get("isSubagent")!;
+      for (const tc of subagentCases) {
+        const res = await runHook(JSON.stringify(tc.payload), tc.env);
+        assert.equal(res.code, 0, `${tc.label} after: stderr=${res.stderr}`);
+        const msg: string = JSON.parse(res.stdout)?.injectSteps?.[0]?.systemMessage?.systemMessage;
+        assert.equal(
+          msg,
+          beforeByCase.get(tc.label),
+          `${tc.label}: expected byte-identical snapshot before & after git mutations`,
+        );
+        assert.equal(
+          msg,
+          baselineSubagentMsg,
+          `${tc.label}: expected sibling subagents to share an identical Turn-0 prefix`,
+        );
+      }
+
+      // 3. Negative controls: primary/main sessions still include Git: at the end
+      for (const payload of [
+        { cwd: repoDir, isSubagent: false, parentConversationId: "" },
+        { cwd: repoDir, agentRole: "coordinator", sessionType: "main" },
+      ]) {
+        const mainRes = await runHook(JSON.stringify(payload), { AGY_SUBAGENT: "0" });
+        assert.equal(mainRes.code, 0);
+        const mainMsg: string = JSON.parse(mainRes.stdout)?.injectSteps?.[0]?.systemMessage?.systemMessage;
+        assert.ok(mainMsg);
+        assert.match(mainMsg, /Git: branch `main`/);
+        assert.match(mainMsg, /Modified \(1\): M src\/main\.ts/);
+        assert.ok(
+          mainMsg.indexOf("\nGit: branch ") > mainMsg.indexOf("\nLayout (2 levels):\n"),
+          mainMsg,
+        );
+      }
+    } finally {
+      await fs.rm(repoDir, { recursive: true, force: true });
     }
   });
 });
