@@ -41,6 +41,8 @@ export type SymbolExtractor = (filePath: string, content: string) => SymbolEntry
 export interface RenderedSmartSection {
   text: string;
   customFit?: (charBudget: number, byteBudget: number) => string | null;
+  matchCount?: number;
+  hasTruncationFooter?: boolean;
 }
 
 export const SYMBOL_BUCKETS: readonly SymbolBucket[] = ["definitions", "exports/imports", "usages", "tests/comments"];
@@ -636,7 +638,11 @@ function createBudgetedRenderer(
   shortDiscoveryNote?: string,
 ): RenderedSmartSection {
   if (items.length === 0) {
-    return { text: `${header}\n${budgetExceeded ? "(no matches before scan budget reached — narrow 'path' or 'glob')" : "(no matches)"}` };
+    return {
+      text: `${header}\n${budgetExceeded ? "(no matches before scan budget reached — narrow 'path' or 'glob')" : "(no matches)"}`,
+      matchCount: 0,
+      hasTruncationFooter: false,
+    };
   }
   const makeFooter = (omNonTest: number, omTest: number, shown: number): string => {
     if (!bucketed) {
@@ -758,7 +764,14 @@ function createBudgetedRenderer(
     }
     return out;
   };
-  return { text: render(Infinity, Infinity) ?? `${header}\n(no matches)`, customFit: render };
+  const totalHits = items.reduce((a, b) => a + b.hitCount, 0);
+  const hasTruncationFooter = makeFooter(baseOmNonTest, baseOmTest, items.length).length > 0;
+  return {
+    text: render(Infinity, Infinity) ?? `${header}\n(no matches)`,
+    customFit: render,
+    matchCount: totalHits,
+    hasTruncationFooter,
+  };
 }
 
 export function buildSymbolSection(params: {
