@@ -13,6 +13,7 @@ import {
   formatRuleLimitNotice,
 } from "./utils/snapshot.js";
 import { resolveSessionWorkspaceDir } from "./utils/session-workspace.js";
+import { readFreshLedgerSummary } from "./utils/state-ledger.js";
 import {
   consumeSnapshotUpdateNotice,
   readInstalledVersion,
@@ -37,6 +38,7 @@ interface SessionStartPayload {
   model_name?: string;
   hookEventName?: string;
   hook_event_name?: string;
+  source?: string;
 }
 
 const MAX_STDIN_BYTES = 256 * 1024;
@@ -254,7 +256,20 @@ async function main(): Promise<void> {
       // Never block SessionStart on host-compat inspection
     }
 
-    const trailingNotices = [ruleLimitNotice, compatNotice, updateNotice].filter(
+    let ledgerNotice: string | null = null;
+    try {
+      const source =
+        typeof payload.source === "string"
+          ? payload.source.trim().toLowerCase()
+          : "";
+      if (source === "compact" || source === "resume") {
+        ledgerNotice = readFreshLedgerSummary(workspaceDir, { env: process.env });
+      }
+    } catch {
+      // Never block SessionStart on ledger inspection
+    }
+
+    const trailingNotices = [ledgerNotice, ruleLimitNotice, compatNotice, updateNotice].filter(
       (n): n is string => Boolean(n),
     );
     let messageText = snapshot;

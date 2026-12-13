@@ -1,6 +1,7 @@
 import { promises as fs, type Stats } from "node:fs";
 import path from "node:path";
 import type { SymbolEntry } from "../tools/outliners/types.js";
+import { clearDeltaCache } from "./delta-cache.js";
 import { walkFiles, type TextFileEncoding } from "./fs-utils.js";
 
 export const OUTLINE_CACHE_MAX_ENTRIES = 256;
@@ -315,6 +316,7 @@ export function clearWorkspaceCaches(): void {
   outlineCache.clear();
   fileIndexCache.clear();
   inFlightFileIndex.clear();
+  clearDeltaCache();
 }
 
 export function getWorkspaceCacheStats(): { outlines: number; fileIndexes: number } {

@@ -2,8 +2,8 @@
 
 
 // src/session-start.ts
-import { promises as fs5 } from "node:fs";
-import path7 from "node:path";
+import { promises as fs6 } from "node:fs";
+import path8 from "node:path";
 import { fileURLToPath } from "node:url";
 
 // src/utils/output-filter.ts
@@ -2273,18 +2273,293 @@ async function resolveSessionWorkspaceDir(payload, scriptPluginRoot, env = proce
   return primaryWorkspace || validCwd;
 }
 
-// src/utils/updater-core.ts
+// src/utils/state-ledger.ts
 import crypto from "node:crypto";
-import { spawn as spawn2 } from "node:child_process";
-import { promises as fs4, realpathSync } from "node:fs";
-import os6 from "node:os";
-import path6 from "node:path";
-
-// src/utils/node-path.ts
+import fs4 from "node:fs";
 import os5 from "node:os";
 import path5 from "node:path";
+var LEDGER_VERSION = 1;
+var LEDGER_MAX_CHANGED = 24;
+var LEDGER_MAX_VERIFIED = 16;
+var LEDGER_MAX_UNVERIFIED = 16;
+var LEDGER_MAX_SEALED = 6;
+var LEDGER_DEFAULT_MAX_AGE_MS = 24 * 60 * 60 * 1e3;
+var LEDGER_MAX_SUMMARY_CHARS = 480;
+var LEDGER_MAX_FILE_BYTES = 128 * 1024;
+var DISABLED_VALUES = /* @__PURE__ */ new Set(["0", "off", "false", "no"]);
+function getEnvValue(env, key, platform = process.platform) {
+  const direct = env[key];
+  if (direct !== void 0) return direct;
+  if (platform === "win32") {
+    const lower = key.toLowerCase();
+    for (const [k, v] of Object.entries(env)) {
+      if (k.toLowerCase() === lower) return v;
+    }
+  }
+  return void 0;
+}
+function isLedgerEnabled(env = process.env, platform = process.platform) {
+  const raw = getEnvValue(env, "AGY_FAST_LEDGER", platform)?.trim().toLowerCase();
+  if (!raw) return true;
+  return !DISABLED_VALUES.has(raw);
+}
+function hasUnsafeControlChars(p) {
+  return p.includes("\n") || p.includes("\r") || p.includes("\0");
+}
+function getPrivateHomeDir(env = process.env, platform = process.platform) {
+  if (platform === "win32") {
+    const userProfile = getEnvValue(env, "USERPROFILE", platform)?.trim();
+    if (userProfile) return userProfile;
+    const drive = getEnvValue(env, "HOMEDRIVE", platform);
+    const homePath = getEnvValue(env, "HOMEPATH", platform);
+    const driveHome = drive && homePath ? `${drive}${homePath}`.trim() : "";
+    if (driveHome) return driveHome;
+    const home = getEnvValue(env, "HOME", platform)?.trim();
+    if (home) return home;
+  } else {
+    const home = env.HOME?.trim() || env.USERPROFILE?.trim();
+    if (home) return home;
+  }
+  try {
+    const fallback = os5.homedir()?.trim();
+    return fallback || null;
+  } catch {
+    return null;
+  }
+}
+function resolveLedgerDirs(env = process.env, platform = process.platform) {
+  const customCache = getEnvValue(env, "AGY_FAST_CACHE_DIR", platform)?.trim();
+  if (customCache) {
+    if (hasUnsafeControlChars(customCache)) return null;
+    const cacheDir2 = path5.resolve(customCache);
+    const ledgersDir2 = path5.join(cacheDir2, "ledgers");
+    return { cacheDir: cacheDir2, ledgersDir: ledgersDir2, strictDirs: [cacheDir2, ledgersDir2] };
+  }
+  const geminiHome = getEnvValue(env, "GEMINI_HOME", platform)?.trim();
+  if (geminiHome) {
+    if (hasUnsafeControlChars(geminiHome)) return null;
+    const base2 = path5.resolve(geminiHome);
+    const cacheParent2 = path5.join(base2, "cache");
+    const cacheDir2 = path5.join(cacheParent2, "agy-fast");
+    const ledgersDir2 = path5.join(cacheDir2, "ledgers");
+    return {
+      cacheDir: cacheDir2,
+      ledgersDir: ledgersDir2,
+      strictDirs: [base2, cacheParent2, cacheDir2, ledgersDir2]
+    };
+  }
+  const home = getPrivateHomeDir(env, platform);
+  if (!home || hasUnsafeControlChars(home)) return null;
+  const base = path5.join(path5.resolve(home), ".gemini");
+  const cacheParent = path5.join(base, "cache");
+  const cacheDir = path5.join(cacheParent, "agy-fast");
+  const ledgersDir = path5.join(cacheDir, "ledgers");
+  return {
+    cacheDir,
+    ledgersDir,
+    strictDirs: [cacheParent, cacheDir, ledgersDir]
+  };
+}
+function buildWorkspaceSlugAndHash(cwd, platform = process.platform) {
+  const resolvedCwd = path5.resolve(cwd);
+  const hashInput = platform === "win32" ? resolvedCwd.toLowerCase() : resolvedCwd;
+  const sha1_6 = crypto.createHash("sha1").update(hashInput, "utf8").digest("hex").slice(0, 6);
+  const baseName = path5.basename(resolvedCwd);
+  const sanitized = baseName.replace(/[^a-zA-Z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 32);
+  const slug = sanitized || "workspace";
+  return { resolvedCwd, fileName: `${slug}_${sha1_6}.json` };
+}
+function isOwnedByCurrentUser(st, platform) {
+  if (platform === "win32") return true;
+  if (typeof process.getuid !== "function") return true;
+  return st.uid === process.getuid();
+}
+function verifyRealDir(dirPath, platform, checkOwner) {
+  try {
+    const st = fs4.lstatSync(dirPath);
+    if (st.isSymbolicLink() || !st.isDirectory()) return false;
+    if (checkOwner && !isOwnedByCurrentUser(st, platform)) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+function readLedgerFileSync(filePath, strictDirs, platform) {
+  for (const dir of strictDirs) {
+    if (!verifyRealDir(dir, platform, true)) return null;
+  }
+  let st;
+  try {
+    st = fs4.lstatSync(filePath);
+  } catch {
+    return null;
+  }
+  if (st.isSymbolicLink() || !st.isFile() || !isOwnedByCurrentUser(st, platform) || st.size > LEDGER_MAX_FILE_BYTES) {
+    return null;
+  }
+  let fd;
+  try {
+    const noFollow = platform !== "win32" && typeof fs4.constants.O_NOFOLLOW === "number" ? fs4.constants.O_NOFOLLOW : 0;
+    fd = fs4.openSync(filePath, fs4.constants.O_RDONLY | noFollow);
+    const fdStat = fs4.fstatSync(fd);
+    if (!fdStat.isFile() || !isOwnedByCurrentUser(fdStat, platform) || fdStat.size > LEDGER_MAX_FILE_BYTES) {
+      return null;
+    }
+    const raw = fs4.readFileSync(fd, "utf8").replace(/^\uFEFF/, "");
+    const parsed = JSON.parse(raw);
+    return validateLedgerObject(parsed);
+  } catch {
+    return null;
+  } finally {
+    if (fd !== void 0) {
+      try {
+        fs4.closeSync(fd);
+      } catch {
+      }
+    }
+  }
+}
+function validateLedgerObject(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const obj = raw;
+  if (obj.version !== LEDGER_VERSION) return null;
+  if (typeof obj.cwd !== "string" || !obj.cwd) return null;
+  if (typeof obj.updatedAtMs !== "number" || !Number.isFinite(obj.updatedAtMs)) {
+    return null;
+  }
+  const stringList = (val, max) => {
+    if (!Array.isArray(val)) return [];
+    return val.filter((x) => typeof x === "string" && x.trim().length > 0).slice(-max);
+  };
+  const sealedRaw = Array.isArray(obj.sealed) ? obj.sealed : [];
+  const sealed = [];
+  for (const item of sealedRaw) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const rec = item;
+    if (typeof rec.summary === "string" && rec.summary.trim() && typeof rec.changedCount === "number" && typeof rec.verifiedCount === "number" && typeof rec.sealedAtMs === "number" && Number.isFinite(rec.sealedAtMs)) {
+      sealed.push({
+        summary: rec.summary.trim(),
+        changedCount: Math.max(0, Math.trunc(rec.changedCount)),
+        verifiedCount: Math.max(0, Math.trunc(rec.verifiedCount)),
+        sealedAtMs: Math.trunc(rec.sealedAtMs)
+      });
+    }
+  }
+  return {
+    version: LEDGER_VERSION,
+    cwd: obj.cwd,
+    updatedAtMs: Math.trunc(obj.updatedAtMs),
+    changed: stringList(obj.changed, LEDGER_MAX_CHANGED),
+    verified: stringList(obj.verified, LEDGER_MAX_VERIFIED),
+    unverified: stringList(obj.unverified, LEDGER_MAX_UNVERIFIED),
+    sealed: sealed.slice(-LEDGER_MAX_SEALED)
+  };
+}
+function readWorkspaceLedger(cwd, options = {}) {
+  const env = options.env ?? process.env;
+  const platform = options.platform ?? process.platform;
+  if (!isLedgerEnabled(env, platform)) return null;
+  const dirs = resolveLedgerDirs(env, platform);
+  if (!dirs) return null;
+  const { fileName } = buildWorkspaceSlugAndHash(cwd, platform);
+  const filePath = path5.join(dirs.ledgersDir, fileName);
+  return readLedgerFileSync(filePath, dirs.strictDirs, platform);
+}
+function formatCompactListLine(prefix, items, maxLineChars, fromEnd = false) {
+  const ordered = fromEnd ? [...items].reverse() : [...items];
+  const chosen = [];
+  let used = prefix.length;
+  for (let i = 0; i < ordered.length; i++) {
+    const item = ordered[i];
+    const sep = chosen.length > 0 ? ", " : "";
+    const remaining = ordered.length - (i + 1);
+    const moreSuffix = remaining > 0 ? ` (+${remaining} more)` : "";
+    if (used + sep.length + item.length + moreSuffix.length <= maxLineChars) {
+      chosen.push(item);
+      used += sep.length + item.length;
+    } else if (chosen.length === 0) {
+      const avail = Math.max(12, maxLineChars - prefix.length - moreSuffix.length - 3);
+      chosen.push(`${sliceSafeChars(item, avail)}...`);
+      break;
+    } else {
+      break;
+    }
+  }
+  const omitted = ordered.length - chosen.length;
+  const suffix = omitted > 0 ? ` (+${omitted} more)` : "";
+  return `${prefix}${chosen.join(", ")}${suffix}`;
+}
+function readFreshLedgerSummary(cwd, options = {}) {
+  try {
+    const env = options.env ?? process.env;
+    const platform = options.platform ?? process.platform;
+    if (!isLedgerEnabled(env, platform)) return null;
+    const ledger = readWorkspaceLedger(cwd, { env, platform });
+    if (!ledger) return null;
+    const nowMs = options.nowMs !== void 0 && Number.isFinite(options.nowMs) ? Math.max(0, Math.trunc(options.nowMs)) : Date.now();
+    const maxAgeMs = options.maxAgeMs !== void 0 && Number.isFinite(options.maxAgeMs) ? Math.max(0, Math.trunc(options.maxAgeMs)) : LEDGER_DEFAULT_MAX_AGE_MS;
+    if (nowMs - ledger.updatedAtMs > maxAgeMs) {
+      return null;
+    }
+    if (ledger.changed.length === 0 && ledger.verified.length === 0 && ledger.sealed.length === 0) {
+      return null;
+    }
+    const lines = ["Ledger (recent):"];
+    if (ledger.changed.length > 0) {
+      lines.push(
+        formatCompactListLine(
+          `  Changed (${ledger.changed.length}): `,
+          ledger.changed,
+          170,
+          false
+        )
+      );
+    }
+    if (ledger.verified.length > 0) {
+      lines.push(
+        formatCompactListLine(
+          `  Verified (${ledger.verified.length}): `,
+          ledger.verified,
+          170,
+          true
+        )
+      );
+    }
+    if (ledger.sealed.length > 0) {
+      const latest = ledger.sealed[ledger.sealed.length - 1];
+      const sealedLine = formatCompactListLine(
+        `  Sealed (${ledger.sealed.length}): `,
+        [latest.summary],
+        110,
+        false
+      );
+      const candidate = [...lines, sealedLine].join("\n");
+      if (candidate.length <= LEDGER_MAX_SUMMARY_CHARS) {
+        lines.push(sealedLine);
+      }
+    }
+    const text = lines.join("\n");
+    if (text.length <= LEDGER_MAX_SUMMARY_CHARS) {
+      return text;
+    }
+    return `${sliceSafeChars(text, LEDGER_MAX_SUMMARY_CHARS - 3)}...`;
+  } catch {
+    return null;
+  }
+}
+
+// src/utils/updater-core.ts
+import crypto2 from "node:crypto";
+import { spawn as spawn2 } from "node:child_process";
+import { promises as fs5, realpathSync } from "node:fs";
+import os7 from "node:os";
+import path7 from "node:path";
+
+// src/utils/node-path.ts
+import os6 from "node:os";
+import path6 from "node:path";
 var CONTROL_CHAR_RE = /[\0\r\n]/;
-function getEnvValue(env, key, platform) {
+function getEnvValue2(env, key, platform) {
   if (env[key] !== void 0) return env[key];
   if (platform !== "win32") return void 0;
   const upper = key.toUpperCase();
@@ -2297,17 +2572,17 @@ function getEnvValue(env, key, platform) {
 }
 function getNodeHomeDir(env = process.env, platform = process.platform) {
   if (platform === "win32") {
-    const userProfile = getEnvValue(env, "USERPROFILE", platform)?.trim();
+    const userProfile = getEnvValue2(env, "USERPROFILE", platform)?.trim();
     if (userProfile) return userProfile;
-    const hd = getEnvValue(env, "HOMEDRIVE", platform);
-    const hp = getEnvValue(env, "HOMEPATH", platform);
+    const hd = getEnvValue2(env, "HOMEDRIVE", platform);
+    const hp = getEnvValue2(env, "HOMEPATH", platform);
     const driveHome = hd && hp ? `${hd}${hp}`.trim() : "";
     if (driveHome) return driveHome;
-    const home = getEnvValue(env, "HOME", platform)?.trim();
+    const home = getEnvValue2(env, "HOME", platform)?.trim();
     if (home) return home;
-    return os5.homedir();
+    return os6.homedir();
   }
-  return env.HOME?.trim() || env.USERPROFILE?.trim() || os5.homedir();
+  return env.HOME?.trim() || env.USERPROFILE?.trim() || os6.homedir();
 }
 function expandHomePrefix(rawPath, env = process.env, platform = process.platform) {
   const trimmed = String(rawPath || "").trim();
@@ -2315,7 +2590,7 @@ function expandHomePrefix(rawPath, env = process.env, platform = process.platfor
   const home = getNodeHomeDir(env, platform);
   if (trimmed === "~") return home;
   if (trimmed.startsWith("~/") || platform === "win32" && trimmed.startsWith("~\\")) {
-    return path5.join(home, trimmed.slice(2));
+    return path6.join(home, trimmed.slice(2));
   }
   return trimmed;
 }
@@ -2329,10 +2604,10 @@ function parseNodePathPreference(raw, env = process.env, platform = process.plat
   if (lower === "auto") return "auto";
   if (lower === "node" || lower === "bare") return "node";
   const expanded = expandHomePrefix(trimmed, env, platform);
-  if (!expanded || CONTROL_CHAR_RE.test(expanded) || !path5.isAbsolute(expanded)) {
+  if (!expanded || CONTROL_CHAR_RE.test(expanded) || !path6.isAbsolute(expanded)) {
     return "";
   }
-  return path5.normalize(expanded);
+  return path6.normalize(expanded);
 }
 
 // src/utils/updater-core.ts
@@ -2347,19 +2622,19 @@ function getHomeDir(env = process.env, platform = process.platform) {
     if (driveHome) return driveHome;
     const home = env.HOME?.trim();
     if (home) return home;
-    return os6.homedir();
+    return os7.homedir();
   }
-  return env.HOME?.trim() || env.USERPROFILE?.trim() || os6.homedir();
+  return env.HOME?.trim() || env.USERPROFILE?.trim() || os7.homedir();
 }
 function canonicalizePathForStateKey(targetPath, platform = process.platform) {
-  const resolved = path6.resolve(targetPath);
+  const resolved = path7.resolve(targetPath);
   const tail = [];
   let cur = resolved;
   let canonical = resolved;
   while (true) {
     try {
       const real = typeof realpathSync.native === "function" ? realpathSync.native(cur) : realpathSync(cur);
-      canonical = tail.length > 0 ? path6.join(real, ...tail.reverse()) : real;
+      canonical = tail.length > 0 ? path7.join(real, ...tail.reverse()) : real;
       break;
     } catch (err) {
       const code = err?.code;
@@ -2367,24 +2642,24 @@ function canonicalizePathForStateKey(targetPath, platform = process.platform) {
         canonical = resolved;
         break;
       }
-      const parent = path6.dirname(cur);
+      const parent = path7.dirname(cur);
       if (parent === cur) {
         canonical = resolved;
         break;
       }
-      tail.push(path6.basename(cur));
+      tail.push(path7.basename(cur));
       cur = parent;
     }
   }
-  const normalized = path6.resolve(canonical);
+  const normalized = path7.resolve(canonical);
   return platform === "win32" || platform === "darwin" ? normalized.toLowerCase() : normalized;
 }
 function getUpdaterPaths(env = process.env, pluginDir) {
   const custom = env.AGY_FAST_CACHE_DIR?.trim();
-  const cacheDir = custom ? path6.resolve(custom) : path6.join(getHomeDir(env), ".gemini", "cache", "agy-fast");
+  const cacheDir = custom ? path7.resolve(custom) : path7.join(getHomeDir(env), ".gemini", "cache", "agy-fast");
   let stateDir = cacheDir;
   if (!custom && pluginDir && pluginDir.trim()) {
-    const defaultGlobalPluginDir = path6.join(
+    const defaultGlobalPluginDir = path7.join(
       getHomeDir(env),
       ".gemini",
       "config",
@@ -2394,15 +2669,15 @@ function getUpdaterPaths(env = process.env, pluginDir) {
     const canonPlugin = canonicalizePathForStateKey(pluginDir);
     const canonDefault = canonicalizePathForStateKey(defaultGlobalPluginDir);
     if (canonPlugin !== canonDefault) {
-      const installKey = crypto.createHash("sha256").update(canonPlugin).digest("hex").slice(0, 16);
-      stateDir = path6.join(cacheDir, "installs", installKey);
+      const installKey = crypto2.createHash("sha256").update(canonPlugin).digest("hex").slice(0, 16);
+      stateDir = path7.join(cacheDir, "installs", installKey);
     }
   }
   return {
     cacheDir,
-    stateFile: path6.join(stateDir, "update-state.json"),
-    configFile: path6.join(cacheDir, "config.json"),
-    lockFile: path6.join(stateDir, "update.lock")
+    stateFile: path7.join(stateDir, "update-state.json"),
+    configFile: path7.join(cacheDir, "config.json"),
+    lockFile: path7.join(stateDir, "update.lock")
   };
 }
 function parseSemver(raw) {
@@ -2450,7 +2725,7 @@ function parseUpdateChannel(raw) {
 }
 async function readJsonFile(filePath) {
   try {
-    const raw = await fs4.readFile(filePath, "utf8");
+    const raw = await fs5.readFile(filePath, "utf8");
     const parsed = JSON.parse(raw.replace(/^\uFEFF/, ""));
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
       return parsed;
@@ -2461,17 +2736,17 @@ async function readJsonFile(filePath) {
 }
 var tmpWriteSeq = 0;
 async function writeJsonAtomically(filePath, data) {
-  await fs4.mkdir(path6.dirname(filePath), { recursive: true });
+  await fs5.mkdir(path7.dirname(filePath), { recursive: true });
   const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}.${++tmpWriteSeq}`;
-  await fs4.writeFile(tmpPath, `${JSON.stringify(data, null, 2)}
+  await fs5.writeFile(tmpPath, `${JSON.stringify(data, null, 2)}
 `, "utf8");
   try {
-    await fs4.rename(tmpPath, filePath);
+    await fs5.rename(tmpPath, filePath);
   } catch {
     try {
-      await fs4.copyFile(tmpPath, filePath);
+      await fs5.copyFile(tmpPath, filePath);
     } finally {
-      await fs4.rm(tmpPath, { force: true }).catch(() => {
+      await fs5.rm(tmpPath, { force: true }).catch(() => {
       });
     }
   }
@@ -2538,7 +2813,7 @@ async function resolveUpdaterSettings(env = process.env) {
 }
 async function readInstalledVersion(pluginDir) {
   const manifest = await readJsonFile(
-    path6.join(pluginDir, "plugin.json")
+    path7.join(pluginDir, "plugin.json")
   );
   if (manifest && typeof manifest.version === "string" && manifest.version.trim()) {
     return manifest.version.trim();
@@ -2565,7 +2840,7 @@ async function consumeSnapshotUpdateNotice(pluginDir, currentVersion, env = proc
     );
     return `[agy-fast] Auto-updated v${state.lastAppliedFrom} -> v${currentVersion} (rules/hooks active now; reload Desktop/IDE window if MCP was already running).`;
   }
-  const installerPath = path6.join(pluginDir, "scripts", "install.mjs");
+  const installerPath = path7.join(pluginDir, "scripts", "install.mjs");
   const isManualInstall = state.availableInstallKind === "symlink" || state.availableInstallKind === "dev-source" || state.availableInstallKind === "git-dirty";
   if (state.availableVersion && compareSemver(state.availableVersion, currentVersion) > 0) {
     if (state.skippedVersion === state.availableVersion || state.notifiedAvailableVersion === state.availableVersion) {
@@ -2604,7 +2879,7 @@ async function consumeSnapshotUpdateNotice(pluginDir, currentVersion, env = proc
   return null;
 }
 function spawnBackgroundUpdateCheck(pluginDir, env = process.env) {
-  const updaterPath = path6.join(pluginDir, "dist", "updater.mjs");
+  const updaterPath = path7.join(pluginDir, "dist", "updater.mjs");
   try {
     const child = spawn2(
       process.execPath,
@@ -2726,8 +3001,8 @@ async function main() {
       writeAndExit("{}\n");
       return;
     }
-    const pluginDir = path7.resolve(
-      path7.dirname(fileURLToPath(import.meta.url)),
+    const pluginDir = path8.resolve(
+      path8.dirname(fileURLToPath(import.meta.url)),
       ".."
     );
     const workspaceDir = await resolveSessionWorkspaceDir(
@@ -2766,8 +3041,8 @@ async function main() {
           process.env
         );
         if (shouldTriggerBackgroundCheck(state, Date.now(), settings.checkIntervalMs)) {
-          const updaterPath = path7.join(pluginDir, "dist", "updater.mjs");
-          const hasUpdater = await fs5.access(updaterPath).then(() => true).catch(() => false);
+          const updaterPath = path8.join(pluginDir, "dist", "updater.mjs");
+          const hasUpdater = await fs6.access(updaterPath).then(() => true).catch(() => false);
           if (hasUpdater) {
             await writeUpdateState(
               {
@@ -2796,7 +3071,15 @@ async function main() {
       compatNotice = formatSessionStartCompatNotice(hostCompat);
     } catch {
     }
-    const trailingNotices = [ruleLimitNotice, compatNotice, updateNotice].filter(
+    let ledgerNotice = null;
+    try {
+      const source = typeof payload.source === "string" ? payload.source.trim().toLowerCase() : "";
+      if (source === "compact" || source === "resume") {
+        ledgerNotice = readFreshLedgerSummary(workspaceDir, { env: process.env });
+      }
+    } catch {
+    }
+    const trailingNotices = [ledgerNotice, ruleLimitNotice, compatNotice, updateNotice].filter(
       (n) => Boolean(n)
     );
     let messageText = snapshot;

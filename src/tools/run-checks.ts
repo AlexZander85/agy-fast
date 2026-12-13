@@ -35,6 +35,10 @@ import {
   type PreparedCompactCommandOutput,
 } from "../utils/output-filter.js";
 import { reserveSpill } from "../utils/spill.js";
+import {
+  autoRecordLedgerEvent,
+  formatLedgerCheckOutcome,
+} from "../utils/state-ledger.js";
 
 export interface CheckCommandSpec {
   name?: string;
@@ -582,6 +586,21 @@ export async function runChecks(
     outcomes.every(
       (o) => o.passed && !o.skippedByFailFast && !o.cancelledByFailFast,
     );
+
+  const ledgerVerified: string[] = [];
+  for (const outcome of outcomes) {
+    if (!outcome.result || outcome.skippedByFailFast || outcome.cancelledByFailFast) {
+      continue;
+    }
+    ledgerVerified.push(formatLedgerCheckOutcome(outcome.spec.command, outcome.result));
+  }
+  if (ledgerVerified.length > 0) {
+    autoRecordLedgerEvent({
+      cwd: baseCwd,
+      verified: ledgerVerified,
+      clearUnverifiedOnPass: allPassedCleanly,
+    });
+  }
 
   // Precompute normalized/prepared entries once so optional spill re-budgeting avoids redundant ANSI/folding passes.
   const fullPreparedEntries =
