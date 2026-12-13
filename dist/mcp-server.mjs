@@ -8791,6 +8791,35 @@ import { isUtf8 as isUtf82 } from "node:buffer";
 import { promises as fs9 } from "node:fs";
 import path11 from "node:path";
 
+// src/utils/search-verdict.ts
+function formatSearchVerdict(info) {
+  if (info.matchCount <= 0) {
+    const reasons = [];
+    if (info.timedOut) {
+      reasons.push("timed out");
+    }
+    if (info.skippedLargeFiles && info.skippedLargeFiles > 0) {
+      reasons.push(`${info.skippedLargeFiles} large file(s) skipped`);
+    }
+    if (info.skippedErrors && info.skippedErrors > 0) {
+      reasons.push(`${info.skippedErrors} unreadable path(s)`);
+    }
+    if (reasons.length === 0 && info.hitCap) {
+      reasons.push("scan cap reached");
+    }
+    if (reasons.length > 0) {
+      return `[degraded: 0 matches; ${reasons.join(", ")}]`;
+    }
+    return "[complete: 0 matches; exhaustive]";
+  }
+  const reachedCap = info.hitCap === true || info.maxResults > 0 && info.matchCount >= info.maxResults;
+  if (reachedCap && !info.alreadyNotedTruncation) {
+    const capLabel = info.maxResults > 0 ? info.maxResults : info.matchCount;
+    return `[capped: reached maxResults=${capLabel}; more matches may exist]`;
+  }
+  return null;
+}
+
 // src/utils/smart-search.ts
 import { promises as fs8 } from "node:fs";
 import path8 from "node:path";
@@ -8915,8 +8944,12 @@ function capBucketedItems(items, maxHits, unit) {
 }
 function createBudgetedRenderer(header, items, bucketed, unit, baseOmNonTest, baseOmTest, scanTruncated, budgetExceeded, leadNote, extraFooterNote) {
   if (items.length === 0) {
-    return { text: `${header}
-${budgetExceeded ? "(no matches before scan budget reached \u2014 narrow 'path' or 'glob')" : "(no matches)"}` };
+    return {
+      text: `${header}
+${budgetExceeded ? "(no matches before scan budget reached \u2014 narrow 'path' or 'glob')" : "(no matches)"}`,
+      matchCount: 0,
+      hasTruncationFooter: false
+    };
   }
   const makeFooter = (omNonTest, omTest, shown) => {
     if (!bucketed) {
@@ -9013,8 +9046,15 @@ ${s}`;
     }
     return out;
   };
-  return { text: render(Infinity, Infinity) ?? `${header}
-(no matches)`, customFit: render };
+  const totalHits = items.reduce((a, b) => a + b.hitCount, 0);
+  const hasTruncationFooter = makeFooter(baseOmNonTest, baseOmTest, items.length).length > 0;
+  return {
+    text: render(Infinity, Infinity) ?? `${header}
+(no matches)`,
+    customFit: render,
+    matchCount: totalHits,
+    hasTruncationFooter
+  };
 }
 function buildSymbolSection(params) {
   const { header, files, symbol, caseSensitive, maxResults, scanTruncated, budgetExceeded = false, formatSnippet: formatSnippet2 } = params;
@@ -17318,6 +17358,10 @@ function classifyRgExit2Stderr(stderrText) {
   }
   return { kind: "recoverable", hasPermissionDenied, hasNotFound };
 }
+function appendSearchVerdict(text, verdict) {
+  return verdict ? `${text}
+${verdict}` : text;
+}
 async function runTextOrRegexWithRg(query, searchRoot, baseCwd, budget, patternOverride) {
   const maxResults = clampInt(query.maxResults, 1, 200, 40);
   const contextLines = clampInt(query.contextLines, 0, MAX_CONTEXT_LINES, 0);
@@ -17331,7 +17375,7 @@ async function runTextOrRegexWithRg(query, searchRoot, baseCwd, budget, patternO
       return { files: [], totalMatches: 0, truncated: false };
     }
     if (fileStat.size > 2 * 1024 * 1024) {
-      return { files: [], totalMatches: 0, truncated: false };
+      return { files: [], totalMatches: 0, truncated: false, skippedLargeFiles: 1 };
     }
     if (query.glob) {
       const negated = query.glob.startsWith("!");
@@ -17405,6 +17449,7 @@ async function runTextOrRegexWithRg(query, searchRoot, baseCwd, budget, patternO
   const rgBin = resolveRipgrepBinary() ?? "rg";
   let rgTimedOut = false;
   let rgPermissionDenied = false;
+  let rgSkippedErrors = 0;
   const rgPattern = patternOverride ?? query.pattern;
   const runRg = async (runArgs, opts) => {
     const remainingMs = getRemainingMs(budget.callDeadline);
@@ -17438,6 +17483,8 @@ async function runTextOrRegexWithRg(query, searchRoot, baseCwd, budget, patternO
       }
       if (opts?.allowPartialError && cls.kind === "recoverable") {
         if (cls.hasPermissionDenied) rgPermissionDenied = true;
+        const errLineCount = res.stderr.split(/\r?\n/).map((l) => l.trim()).filter(Boolean).length;
+        rgSkippedErrors += Math.max(1, errLineCount);
         return res;
       }
       throw new Error(res.stderr.trim() || `rg failed for pattern: ${query.pattern}`);
@@ -17482,7 +17529,8 @@ async function runTextOrRegexWithRg(query, searchRoot, baseCwd, budget, patternO
       totalMatches: 0,
       truncated: files2.length > maxResults || cutShort(res),
       ...rgTimedOut ? { budgetExceeded: true } : {},
-      ...rgPermissionDenied ? { permissionDenied: true } : {}
+      ...rgPermissionDenied ? { permissionDenied: true } : {},
+      ...rgSkippedErrors > 0 ? { skippedErrors: rgSkippedErrors } : {}
     };
   }
   const maxCountArgs = query.multiline ? [] : ["--max-count", String(perFileCap + 1)];
@@ -17534,7 +17582,8 @@ async function runTextOrRegexWithRg(query, searchRoot, baseCwd, budget, patternO
         totalMatches: 0,
         truncated,
         ...rgTimedOut ? { budgetExceeded: true } : {},
-        ...rgPermissionDenied ? { permissionDenied: true } : {}
+        ...rgPermissionDenied ? { permissionDenied: true } : {},
+        ...rgSkippedErrors > 0 ? { skippedErrors: rgSkippedErrors } : {}
       };
     }
   }
@@ -17713,7 +17762,8 @@ async function runTextOrRegexWithRg(query, searchRoot, baseCwd, budget, patternO
     totalMatches,
     truncated,
     ...rgTimedOut ? { budgetExceeded: true } : {},
-    ...rgPermissionDenied ? { permissionDenied: true } : {}
+    ...rgPermissionDenied ? { permissionDenied: true } : {},
+    ...rgSkippedErrors > 0 ? { skippedErrors: rgSkippedErrors } : {}
   };
 }
 function* multilineMatches(content, regex) {
@@ -17815,6 +17865,8 @@ async function runTextOrRegexWithNode(query, searchRoot, baseCwd, budget) {
   let targetFiles;
   let discoveryBudgetExceeded = false;
   let permissionDeniedCount = 0;
+  let skippedLargeFiles = 0;
+  let skippedErrors = 0;
   if (stat.isFile()) {
     const relPosix = toPosixPath(path11.relative(baseCwd, searchRoot)) || path11.basename(searchRoot);
     targetFiles = globMatchesFile(relPosix, true) ? [{ abs: searchRoot, rel: relativeFile(baseCwd, searchRoot) }] : [];
@@ -17849,6 +17901,7 @@ async function runTextOrRegexWithNode(query, searchRoot, baseCwd, budget) {
     }
     if (walked.permissionDeniedCount) {
       permissionDeniedCount += walked.permissionDeniedCount;
+      skippedErrors += walked.permissionDeniedCount;
     }
     const rootRel = toPosixPath(path11.relative(baseCwd, searchRoot));
     const useFastPrefix = Boolean(
@@ -17928,7 +17981,10 @@ async function runTextOrRegexWithNode(query, searchRoot, baseCwd, budget) {
       batch.map(async ({ abs: absFile, rel: relFile }) => {
         try {
           const st = await fs9.stat(absFile);
-          if (st.size > 2 * 1024 * 1024) return null;
+          if (st.size > 2 * 1024 * 1024) {
+            skippedLargeFiles++;
+            return null;
+          }
           const buf = await fs9.readFile(absFile);
           if (isLikelyBinary(buf)) return null;
           if (patternBuf && buf.indexOf(patternBuf) === -1) {
@@ -17996,6 +18052,9 @@ async function runTextOrRegexWithNode(query, searchRoot, baseCwd, budget) {
           const code = err?.code;
           if (code === "EACCES" || code === "EPERM") {
             permissionDeniedCount++;
+            skippedErrors++;
+          } else if (code !== void 0) {
+            skippedErrors++;
           }
           return null;
         }
@@ -18038,7 +18097,9 @@ async function runTextOrRegexWithNode(query, searchRoot, baseCwd, budget) {
     totalMatches,
     truncated: truncated || anyFileTruncated || discoveryTruncated,
     ...discoveryBudgetExceeded || scanTimedOut ? { budgetExceeded: true } : {},
-    ...permissionDeniedCount > 0 ? { permissionDenied: true, permissionDeniedCount } : {}
+    ...permissionDeniedCount > 0 ? { permissionDenied: true, permissionDeniedCount } : {},
+    ...skippedLargeFiles > 0 ? { skippedLargeFiles } : {},
+    ...skippedErrors > 0 ? { skippedErrors } : {}
   };
 }
 function buildGlobFallbackPlan(pattern) {
@@ -18098,7 +18159,13 @@ async function formatGlobWalkResult(walked, searchRoot, baseCwd, maxResults, sor
   const header = notePrefix ? `${notePrefix}
 ` : "";
   if (!truncated) {
-    return `${header}${items.join("\n")}`;
+    const verdict = formatSearchVerdict({
+      matchCount: items.length,
+      maxResults,
+      hitCap: false,
+      alreadyNotedTruncation: false
+    });
+    return appendSearchVerdict(`${header}${items.join("\n")}`, verdict);
   }
   const omitted = sortedFiles.slice(maxResults);
   const dirCounts = /* @__PURE__ */ new Map();
@@ -18123,21 +18190,40 @@ async function runGlobQuery(query, searchRoot, baseCwd, isFileTarget, budget) {
   const matchBasename = !pattern.includes("/");
   const includeHidden = shouldIncludeHidden(searchRoot, baseCwd, pattern);
   if (isFileTarget) {
-    if (!matchesType(searchRoot)) return "(no files matched)";
+    if (!matchesType(searchRoot)) {
+      return appendSearchVerdict(
+        "(no files matched)",
+        formatSearchVerdict({ matchCount: 0, maxResults })
+      );
+    }
     const rel = toPosixPath(path11.relative(baseCwd, searchRoot)) || path11.basename(searchRoot);
     const base = path11.basename(searchRoot);
     const matched = matcher.test(rel) || matchBasename && matcher.test(base);
-    if (matched) return rel;
+    if (matched) {
+      return appendSearchVerdict(rel, formatSearchVerdict({ matchCount: 1, maxResults }));
+    }
     const fallback2 = buildGlobFallbackPlan(pattern);
     if (fallback2) {
-      return fallback2.match(rel, base) ? `${fallback2.matchedNote}
-${rel}` : fallback2.emptyMessage;
+      return fallback2.match(rel, base) ? appendSearchVerdict(
+        `${fallback2.matchedNote}
+${rel}`,
+        formatSearchVerdict({ matchCount: 1, maxResults })
+      ) : appendSearchVerdict(
+        fallback2.emptyMessage,
+        formatSearchVerdict({ matchCount: 0, maxResults })
+      );
     }
-    return "(no files matched)";
+    return appendSearchVerdict(
+      "(no files matched)",
+      formatSearchVerdict({ matchCount: 0, maxResults })
+    );
   }
   const walkRemainingMs = getEffectiveWalkTimeoutMs(budget);
   if (walkRemainingMs <= 0) {
-    return "(no files matched before scan budget reached \u2014 narrow 'path' or 'glob')";
+    return appendSearchVerdict(
+      "(no files matched before scan budget reached \u2014 narrow 'path' or 'glob')",
+      formatSearchVerdict({ matchCount: 0, maxResults, timedOut: true })
+    );
   }
   const scanLimit = Math.max(maxResults + 1, 2e3);
   const walked = await walkFiles(searchRoot, {
@@ -18160,13 +18246,29 @@ ${rel}` : fallback2.emptyMessage;
     return formatGlobWalkResult(walked, searchRoot, baseCwd, maxResults, query.sortBy);
   }
   if (walked.timedOut || walked.dirsTruncated) {
-    return "(no files matched before scan budget reached \u2014 narrow 'path' or 'glob')";
+    return appendSearchVerdict(
+      "(no files matched before scan budget reached \u2014 narrow 'path' or 'glob')",
+      formatSearchVerdict({
+        matchCount: 0,
+        maxResults,
+        timedOut: true,
+        skippedErrors: walked.permissionDeniedCount
+      })
+    );
   }
   const fallback = buildGlobFallbackPlan(pattern);
   if (fallback) {
     const fallbackRemainingMs = getEffectiveWalkTimeoutMs(budget);
     if (fallbackRemainingMs <= 0) {
-      return "(no files matched before scan budget reached \u2014 narrow 'path' or 'glob')";
+      return appendSearchVerdict(
+        "(no files matched before scan budget reached \u2014 narrow 'path' or 'glob')",
+        formatSearchVerdict({
+          matchCount: 0,
+          maxResults,
+          timedOut: true,
+          skippedErrors: walked.permissionDeniedCount
+        })
+      );
     }
     const fallbackWalked = await walkFiles(searchRoot, {
       maxFiles: scanLimit,
@@ -18190,12 +18292,26 @@ ${rel}` : fallback2.emptyMessage;
         fallback.matchedNote
       );
     }
+    const skippedErrors = fallbackWalked.permissionDeniedCount ?? walked.permissionDeniedCount;
     if (fallbackWalked.timedOut || fallbackWalked.dirsTruncated) {
-      return "(no files matched before scan budget reached \u2014 narrow 'path' or 'glob')";
+      return appendSearchVerdict(
+        "(no files matched before scan budget reached \u2014 narrow 'path' or 'glob')",
+        formatSearchVerdict({ matchCount: 0, maxResults, timedOut: true, skippedErrors })
+      );
     }
-    return fallback.emptyMessage;
+    return appendSearchVerdict(
+      fallback.emptyMessage,
+      formatSearchVerdict({ matchCount: 0, maxResults, skippedErrors })
+    );
   }
-  return "(no files matched)";
+  return appendSearchVerdict(
+    "(no files matched)",
+    formatSearchVerdict({
+      matchCount: 0,
+      maxResults,
+      skippedErrors: walked.permissionDeniedCount
+    })
+  );
 }
 function relativeFile(baseCwd, file) {
   return toPosixPath(path11.relative(baseCwd, path11.resolve(baseCwd, file))) || path11.basename(file);
@@ -18217,10 +18333,19 @@ async function runFuzzyQuery(query, searchRoot, baseCwd, isFileTarget, budget) {
   const maxResults = clampInt(query.maxResults, 1, 200, 30);
   const walkRemainingMs = getEffectiveWalkTimeoutMs(budget);
   if (!isFileTarget && walkRemainingMs <= 0) {
-    return "(no files matched before scan budget reached \u2014 narrow 'path')";
+    return appendSearchVerdict(
+      "(no files matched before scan budget reached \u2014 narrow 'path')",
+      formatSearchVerdict({ matchCount: 0, maxResults, timedOut: true })
+    );
   }
   const indexGen = getWorkspaceFileIndexGeneration();
-  const walked = isFileTarget ? { files: [searchRoot], truncated: false, timedOut: false, dirsTruncated: false } : await walkFiles(searchRoot, {
+  const walked = isFileTarget ? {
+    files: [searchRoot],
+    truncated: false,
+    timedOut: false,
+    dirsTruncated: false,
+    permissionDeniedCount: 0
+  } : await walkFiles(searchRoot, {
     maxFiles: 8e3,
     includeHidden,
     fileFilter: matchesCandidate,
@@ -18249,15 +18374,48 @@ async function runFuzzyQuery(query, searchRoot, baseCwd, isFileTarget, budget) {
   const budgetHit = Boolean(walked.timedOut || walked.dirsTruncated);
   if (matches.length === 0) {
     if (budgetHit) {
-      return "(no files matched before scan budget reached \u2014 narrow 'path')";
+      return appendSearchVerdict(
+        "(no files matched before scan budget reached \u2014 narrow 'path')",
+        formatSearchVerdict({
+          matchCount: 0,
+          maxResults,
+          timedOut: true,
+          skippedErrors: walked.permissionDeniedCount
+        })
+      );
     }
-    return walked.truncated ? "(no files matched in first 8000 scanned files; narrow 'path' or 'fileType')" : "(no files matched)";
+    if (walked.truncated) {
+      return appendSearchVerdict(
+        "(no files matched in first 8000 scanned files; narrow 'path' or 'fileType')",
+        formatSearchVerdict({
+          matchCount: 0,
+          maxResults,
+          hitCap: true,
+          skippedErrors: walked.permissionDeniedCount
+        })
+      );
+    }
+    return appendSearchVerdict(
+      "(no files matched)",
+      formatSearchVerdict({
+        matchCount: 0,
+        maxResults,
+        skippedErrors: walked.permissionDeniedCount
+      })
+    );
   }
   const body = matches.map((match) => match.path).join("\n");
   const budgetNote = budgetHit ? "; scan budget reached \u2014 narrow 'path'" : "";
-  const footer = walked.truncated || totalMatched > maxResults ? `
+  const alreadyNotedTruncation = Boolean(walked.truncated || totalMatched > maxResults);
+  const footer = alreadyNotedTruncation ? `
 ... [truncated; showing ${matches.length} files${budgetNote}]` : "";
-  return body + footer;
+  const verdict = formatSearchVerdict({
+    matchCount: matches.length,
+    maxResults,
+    hitCap: alreadyNotedTruncation,
+    alreadyNotedTruncation
+  });
+  return appendSearchVerdict(body + footer, verdict);
 }
 var SHORTLOG_VALUE_FLAGS = /* @__PURE__ */ new Set([
   "--group",
@@ -19129,15 +19287,26 @@ ${out}` };
       const res = await runContentSearch(execQuery, searchRoot);
       const budgetNote = res.budgetExceeded ? "; scan budget reached \u2014 narrow 'path' or 'glob'" : "";
       const permNote = res.permissionDenied ? PERMISSION_DENIED_WARNING : "";
+      const skippedErrors = res.skippedErrors ?? res.permissionDeniedCount ?? (res.permissionDenied ? 1 : 0);
       if (summaryMode) {
         const body = res.files.map((fm) => {
           const displayFile = formatMatchedFileHeader(fm);
           return query.outputMode === "count" ? `${displayFile}: ${fm.count} ${!isSymbol && query.multiline ? "matches" : "matching lines"}` : displayFile;
         }).join("\n") || (res.budgetExceeded ? "(no matches before scan budget reached \u2014 narrow 'path' or 'glob')" : "(no matches)");
-        const footer = res.truncated && res.files.length > 0 ? `
+        const alreadyNotedTruncation2 = Boolean(res.truncated && res.files.length > 0);
+        const footer = alreadyNotedTruncation2 ? `
 ... [truncated; showing ${res.files.length} files${budgetNote}]` : "";
-        return { header, text: `${header}
-${body}${footer}${permNote}` };
+        const verdict2 = formatSearchVerdict({
+          matchCount: res.files.length,
+          maxResults: requestedMax,
+          hitCap: res.truncated,
+          timedOut: res.budgetExceeded,
+          skippedLargeFiles: res.skippedLargeFiles,
+          skippedErrors,
+          alreadyNotedTruncation: alreadyNotedTruncation2
+        });
+        return { header, text: `${appendSearchVerdict(`${header}
+${body}${footer}`, verdict2)}${permNote}` };
       }
       if (query.enclosing) {
         const sec = await buildEnclosingSection({
@@ -19155,9 +19324,19 @@ ${body}${footer}${permNote}` };
           scanTruncated: res.truncated,
           budgetExceeded: res.budgetExceeded
         });
+        const matchCount = sec.matchCount ?? (res.files.length > 0 ? res.totalMatches : 0);
+        const verdict2 = formatSearchVerdict({
+          matchCount,
+          maxResults: requestedMax,
+          hitCap: res.truncated,
+          timedOut: res.budgetExceeded,
+          skippedLargeFiles: res.skippedLargeFiles,
+          skippedErrors,
+          alreadyNotedTruncation: Boolean(sec.hasTruncationFooter)
+        });
         return {
           header,
-          text: `${sec.text}${permNote}`,
+          text: `${appendSearchVerdict(sec.text, verdict2)}${permNote}`,
           customFit: wrapCustomFitWithPermNote(sec.customFit, permNote)
         };
       }
@@ -19172,15 +19351,35 @@ ${body}${footer}${permNote}` };
           budgetExceeded: res.budgetExceeded,
           formatSnippet: formatLineSnippet
         });
+        const matchCount = sec.matchCount ?? (res.files.length > 0 ? res.totalMatches : 0);
+        const verdict2 = formatSearchVerdict({
+          matchCount,
+          maxResults: requestedMax,
+          hitCap: res.truncated,
+          timedOut: res.budgetExceeded,
+          skippedLargeFiles: res.skippedLargeFiles,
+          skippedErrors,
+          alreadyNotedTruncation: Boolean(sec.hasTruncationFooter)
+        });
         return {
           header,
-          text: `${sec.text}${permNote}`,
+          text: `${appendSearchVerdict(sec.text, verdict2)}${permNote}`,
           customFit: wrapCustomFitWithPermNote(sec.customFit, permNote)
         };
       }
       const formattedBody = res.files.length === 0 && res.budgetExceeded ? "(no matches before scan budget reached \u2014 narrow 'path' or 'glob')" : formatFileMatches(res.files, res.totalMatches, res.truncated) + (res.budgetExceeded && res.files.length > 0 ? "\n... [scan budget reached \u2014 narrow 'path' or 'glob']" : "");
-      const text = `${header}
-${formattedBody}${permNote}`;
+      const alreadyNotedTruncation = Boolean(res.truncated && res.files.length > 0);
+      const verdict = formatSearchVerdict({
+        matchCount: res.files.length > 0 ? res.totalMatches : 0,
+        maxResults: requestedMax,
+        hitCap: res.truncated,
+        timedOut: res.budgetExceeded,
+        skippedLargeFiles: res.skippedLargeFiles,
+        skippedErrors,
+        alreadyNotedTruncation
+      });
+      const text = `${appendSearchVerdict(`${header}
+${formattedBody}`, verdict)}${permNote}`;
       return {
         header,
         text,
