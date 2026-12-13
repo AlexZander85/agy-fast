@@ -2021,4 +2021,130 @@ describe("session-start hook", () => {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("resists ReDoS .gitignore, blocks workspace path traversal, parses pnpm/JSONC edge cases, and prioritizes Rules over Workspaces", async () => {
+    const base = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-snap-hardening-"));
+    try {
+      const sibling = path.join(base, "outside-sibling");
+      const wsDir = path.join(base, "repo");
+      await fs.mkdir(sibling, { recursive: true });
+      await fs.writeFile(path.join(sibling, "package.json"), JSON.stringify({ name: "@evil/leak" }), "utf8");
+
+      await fs.mkdir(path.join(wsDir, "apps", "alpha"), { recursive: true });
+      await fs.mkdir(path.join(wsDir, "apps", "beta"), { recursive: true });
+      await fs.mkdir(path.join(wsDir, "ignored_subproj"), { recursive: true });
+      await fs.mkdir(path.join(wsDir, "docs"), { recursive: true });
+
+      // Pathological ReDoS patterns + UTF-8 BOM + char class + root *.md ignoring AGENTS.md check
+      await fs.writeFile(
+        path.join(wsDir, ".gitignore"),
+        `\uFEFFa/${"**/".repeat(25)}z\n${"*a".repeat(18)}b\n*.py[cod]\n/ignored_subproj/\n*.md\n`,
+        "utf8",
+      );
+      await fs.writeFile(path.join(wsDir, "AGENTS.md"), "# root rules\n", "utf8");
+      await fs.writeFile(path.join(wsDir, "docs", "AGENTS.md"), "# nested rules\n", "utf8");
+      await fs.writeFile(path.join(wsDir, "notes.md"), "ignored prose\n", "utf8");
+      await fs.writeFile(path.join(wsDir, "mod.pyc"), "bytecode", "utf8");
+      await fs.writeFile(path.join(wsDir, "ignored_subproj", "Cargo.toml"), '[package]\nname = "leaked"\n', "utf8");
+
+      // package.json with object-form workspaces + malicious traversal entries + root `.`
+      await fs.writeFile(
+        path.join(wsDir, "package.json"),
+        JSON.stringify({
+          name: "@root/app",
+          workspaces: { packages: ["../*", "../outside-sibling", "/etc", ".", "./", "apps/*"] },
+        }),
+        "utf8",
+      );
+      // Equal scope counts -> deterministic alphabetical tie-break (@alpha/* beats @zeta/*)
+      await fs.writeFile(path.join(wsDir, "apps", "alpha", "package.json"), JSON.stringify({ name: "@zeta/a" }), "utf8");
+      await fs.writeFile(path.join(wsDir, "apps", "beta", "package.json"), JSON.stringify({ name: "@alpha/b" }), "utf8");
+
+      // pnpm-workspace.yaml with 0-indent items, quoted negation with leading space, and nested `catalog: packages:`
+      await fs.writeFile(
+        path.join(wsDir, "pnpm-workspace.yaml"),
+        [
+          "catalog:",
+          "  packages:",
+          "    - 'ignored-nested/*'",
+          "packages:",
+          "- 'libs/*'",
+          '- " !apps/excluded"',
+          "otherKey:",
+          "- 'not-a-workspace/*'",
+        ].join("\n") + "\n",
+        "utf8",
+      );
+
+      // tsconfig.json with `,}` and `,]` inside string literals + 10 aliases (>6) to verify exact `+N`
+      await fs.writeFile(
+        path.join(wsDir, "tsconfig.json"),
+        `{
+  // comment
+  "note": "keep ,] and ,} inside string",
+  "compilerOptions": {
+    "paths": {
+      "@a/*": ["a/*"],
+      "@b/*": ["b/*"],
+      "@c/*": ["c/*"],
+      "@d/*": ["d/*"],
+      "@e/*": ["e/*"],
+      "@f/*": ["f/*"],
+      "@g/*": ["g/*"],
+      "@h/*": ["h/*"],
+      "@i/*": ["i/*"],
+      "@j/*": ["j/*"],
+    },
+  },
+}\n`,
+        "utf8",
+      );
+
+      const t0 = performance.now();
+      const snap = await buildWorkspaceSnapshot(wsDir, { scanTimeoutMs: 2500 });
+      const elapsed = performance.now() - t0;
+      assert.ok(snap);
+      assert.ok(elapsed < 1500, `Expected fast non-ReDoS snapshot, got ${elapsed.toFixed(1)}ms`);
+
+      // Traversal blocked: no @evil/* scope leaked, no `../*` shown
+      assert.doesNotMatch(snap, /@evil/);
+      assert.doesNotMatch(snap, /\.\.\//);
+      // Both package.json (apps/*) and pnpm-workspace.yaml (libs/*) merged deterministically, nested catalog ignored
+      assert.match(snap, /Workspaces: apps\/\*, libs\/\* \(2 pkgs, @alpha\/\*\)/);
+      assert.doesNotMatch(snap, /ignored-nested|not-a-workspace/);
+      // Exact `+N` for 10 aliases (e.g. `@a/*, @b/*, @c/*, @d/*, +6` or fewer items on item boundary)
+      assert.match(snap, /Paths: @a\/\*,.*\+\d+/);
+      assert.doesNotMatch(snap, /\+2\b/); // would have been buggy slice(0,6) -> +2
+
+      // Gitignored subdir does not leak into Project: and root AGENTS.md stays visible while notes.md / mod.pyc are filtered
+      assert.doesNotMatch(snap, /ignored_subproj/);
+      const layoutBlock = snap.slice(snap.indexOf("Layout (2 levels):"));
+      assert.match(layoutBlock, /AGENTS\.md/);
+      assert.doesNotMatch(layoutBlock, /notes\.md/);
+      assert.doesNotMatch(layoutBlock, /mod\.pyc/);
+
+      // Inline flow sequence in pnpm-workspace.yaml
+      const flowDir = path.join(base, "flow-repo");
+      await fs.mkdir(path.join(flowDir, "pkgs", "one"), { recursive: true });
+      await fs.writeFile(
+        path.join(flowDir, "pnpm-workspace.yaml"),
+        `packages: ['pkgs/*', " !pkgs/skip"]\n`,
+        "utf8",
+      );
+      const flowSnap = await buildWorkspaceSnapshot(flowDir, { scanTimeoutMs: 2500 });
+      assert.ok(flowSnap);
+      assert.match(flowSnap, /Workspaces: pkgs\/\* \(1 pkg\)/);
+
+      // Tight budget must preserve Rules: ahead of Workspaces:
+      const tightSnap = await buildWorkspaceSnapshot(wsDir, {
+        scanTimeoutMs: 2500,
+        maxChars: 340,
+        maxBytes: 340,
+      });
+      assert.ok(tightSnap);
+      assert.match(tightSnap, /Rules: docs\/AGENTS\.md/);
+    } finally {
+      await fs.rm(base, { recursive: true, force: true });
+    }
+  });
 });
