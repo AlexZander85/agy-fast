@@ -114,6 +114,68 @@ function formatCorruptedArrayError(options) {
     `Hint: untyped call_mcp_tool Arguments can occasionally collapse nested objects/arrays into booleans, null, or an empty array. Do NOT retry the same ${options.toolName} payload \u2014 ${options.fallbackAdvice}`
   ].join("\n");
 }
+var BATCH_SEARCH_OUTPUT_MODE_TYPES = /* @__PURE__ */ new Set([
+  "count",
+  "files_with_matches",
+  "content"
+]);
+var BATCH_SEARCH_REGEX_META_RE = /[\\^$*+?.()|[\]{}]/;
+function coerceBatchSearchArgs(rawArgs) {
+  if (!isPlainObject(rawArgs)) {
+    return rawArgs;
+  }
+  const parsedQueries = parseMaybeJsonArray(rawArgs.queries);
+  if (!parsedQueries.ok) {
+    return rawArgs;
+  }
+  const rawQueries = parsedQueries.value;
+  let queriesChanged = false;
+  let hoistedMaxChars;
+  const hasTopLevelMaxChars = rawArgs.maxChars !== void 0;
+  const nextQueries = rawQueries.map((item) => {
+    if (!isPlainObject(item)) {
+      return item;
+    }
+    const rawType = item.type;
+    const hasSwappedType = typeof rawType === "string" && BATCH_SEARCH_OUTPUT_MODE_TYPES.has(rawType);
+    const hasGlobOutputMode = item.outputMode === "glob";
+    const hasStrayMaxChars = Object.hasOwn(item, "maxChars") && typeof item.maxChars === "number" && Number.isFinite(item.maxChars);
+    if (!hasSwappedType && !hasGlobOutputMode && !hasStrayMaxChars) {
+      return item;
+    }
+    queriesChanged = true;
+    const cloned = { ...item };
+    if (hasSwappedType) {
+      if (cloned.outputMode === void 0) {
+        cloned.outputMode = rawType;
+      }
+      const pattern = typeof cloned.pattern === "string" ? cloned.pattern : "";
+      cloned.type = BATCH_SEARCH_REGEX_META_RE.test(pattern) ? "regex" : "text";
+    }
+    if (cloned.outputMode === "glob") {
+      cloned.type = "glob";
+      delete cloned.outputMode;
+    }
+    if (hasStrayMaxChars) {
+      if (!hasTopLevelMaxChars && hoistedMaxChars === void 0) {
+        hoistedMaxChars = item.maxChars;
+      }
+      delete cloned.maxChars;
+    }
+    return cloned;
+  });
+  if (!queriesChanged) {
+    return rawArgs;
+  }
+  const coerced = {
+    ...rawArgs,
+    queries: nextQueries
+  };
+  if (!hasTopLevelMaxChars && hoistedMaxChars !== void 0) {
+    coerced.maxChars = hoistedMaxChars;
+  }
+  return coerced;
+}
 
 // src/utils/error-hydrate.ts
 import fs2 from "node:fs";
@@ -19212,9 +19274,10 @@ function parseSearchEngineMode(raw) {
   return "auto";
 }
 async function runBatchSearch(input, options = {}) {
-  const parsedQueries = parseMaybeJsonArray(input?.queries);
+  const normalizedInput = coerceBatchSearchArgs(input);
+  const parsedQueries = parseMaybeJsonArray(normalizedInput?.queries);
   if (!parsedQueries.ok) {
-    if (parsedQueries.kind === "corrupted_literal" || parsedQueries.kind === "wrong_type" && (typeof input?.queries === "boolean" || input?.queries === null)) {
+    if (parsedQueries.kind === "corrupted_literal" || parsedQueries.kind === "wrong_type" && (typeof normalizedInput?.queries === "boolean" || normalizedInput?.queries === null)) {
       return {
         text: formatCorruptedArrayError({
           header: "Validation failed",
@@ -19222,7 +19285,7 @@ async function runBatchSearch(input, options = {}) {
           items: [
             {
               label: "queries",
-              value: parsedQueries.kind === "corrupted_literal" ? parsedQueries.value : input.queries,
+              value: parsedQueries.kind === "corrupted_literal" ? parsedQueries.value : normalizedInput.queries,
               expected: "an array of query objects"
             }
           ],
@@ -19277,7 +19340,7 @@ async function runBatchSearch(input, options = {}) {
     };
   }
   const queries = rawQueries;
-  const baseCwd = resolvePath(input.cwd || process.cwd());
+  const baseCwd = resolvePath(normalizedInput.cwd || process.cwd());
   try {
     const st = await fs9.stat(baseCwd);
     if (!st.isDirectory()) {
@@ -19286,7 +19349,7 @@ async function runBatchSearch(input, options = {}) {
   } catch {
     return { text: `Error: cwd does not exist: ${baseCwd}`, isError: true };
   }
-  const maxChars = clampInt(input.maxChars, 500, DEFAULT_INLINE_MAX_BYTES, 8500);
+  const maxChars = clampInt(normalizedInput.maxChars, 500, DEFAULT_INLINE_MAX_BYTES, 8500);
   const maxBytes = DEFAULT_INLINE_MAX_BYTES;
   const needsTextSearch = queries.some(
     (q) => q.type === "text" || q.type === "regex" || q.type === "symbol" || q.type === "related"

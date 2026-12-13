@@ -37,10 +37,38 @@ interface SessionStartPayload {
   model_name?: string;
   hookEventName?: string;
   hook_event_name?: string;
+  source?: string;
 }
 
 const MAX_STDIN_BYTES = 256 * 1024;
 const MAX_SNAPSHOT_BYTES = 1500;
+const LOW_CACHE_MEDIUM_MODEL_RE = /gemini-4-(?:carbon|neon|argon)-medium/i;
+const HEAVY_RESUME_TRANSCRIPT_BYTES = 600 * 1024;
+
+function formatLowCacheModelNotice(modelName: string | undefined): string | null {
+  if (typeof modelName !== "string") return null;
+  const trimmed = modelName.trim().replace(/[\r\n]+/g, " ");
+  if (!trimmed || !LOW_CACHE_MEDIUM_MODEL_RE.test(trimmed)) return null;
+  return `[cache-warn: ${trimmed} has observed ~22-31% cache hit rate; prefer -high or hydrogen-medium for long sessions]`;
+}
+
+async function detectHeavyResumeTranscriptNotice(
+  source: string | undefined,
+  transcriptPath: string | undefined,
+): Promise<string | null> {
+  if (source !== "resume" || typeof transcriptPath !== "string") return null;
+  const trimmedPath = transcriptPath.trim();
+  if (!trimmedPath) return null;
+  try {
+    const st = await fs.stat(trimmedPath);
+    if (st.isFile() && st.size >= HEAVY_RESUME_TRANSCRIPT_BYTES) {
+      return `[resume-ctx: large session transcript (${Math.round(st.size / 1024)} KB) — consider /compact before heavy edits]`;
+    }
+  } catch {
+    // Silently ignore missing or inaccessible transcript paths
+  }
+  return null;
+}
 
 async function readStdin(timeoutMs = 1500): Promise<string> {
   return new Promise<string>((resolve) => {
@@ -173,13 +201,34 @@ async function main(): Promise<void> {
       return;
     }
 
-    const [snapshot, oversizedRuleFiles] = await Promise.all([
+    const transcriptPath =
+      typeof payload.transcriptPath === "string"
+        ? payload.transcriptPath
+        : typeof payload.transcript_path === "string"
+          ? payload.transcript_path
+          : undefined;
+    const artifactDirectoryPath =
+      typeof payload.artifactDirectoryPath === "string"
+        ? payload.artifactDirectoryPath
+        : typeof payload.artifact_directory_path === "string"
+          ? payload.artifact_directory_path
+          : undefined;
+    const modelName =
+      typeof payload.modelName === "string"
+        ? payload.modelName
+        : typeof payload.model_name === "string"
+          ? payload.model_name
+          : undefined;
+    const source = typeof payload.source === "string" ? payload.source : undefined;
+
+    const [snapshot, oversizedRuleFiles, resumeCtxNotice] = await Promise.all([
       buildWorkspaceSnapshot(workspaceDir, {
         maxChars: MAX_SNAPSHOT_BYTES,
         maxBytes: MAX_SNAPSHOT_BYTES,
         gitTimeoutMs: 800,
       }),
       detectOversizedWorkspaceRuleFiles(workspaceDir).catch(() => []),
+      detectHeavyResumeTranscriptNotice(source, transcriptPath),
     ]);
 
     if (!snapshot) {
@@ -188,6 +237,7 @@ async function main(): Promise<void> {
     }
 
     const ruleLimitNotice = formatRuleLimitNotice(oversizedRuleFiles);
+    const cacheWarnNotice = formatLowCacheModelNotice(modelName);
 
     let updateNotice: string | null = null;
     try {
@@ -228,24 +278,9 @@ async function main(): Promise<void> {
     try {
       const configEditsFormat = await readSavedEditsFormat(process.env);
       const hostCompat = resolveHostCompat({
-        transcriptPath:
-          typeof payload.transcriptPath === "string"
-            ? payload.transcriptPath
-            : typeof payload.transcript_path === "string"
-              ? payload.transcript_path
-              : undefined,
-        artifactDirectoryPath:
-          typeof payload.artifactDirectoryPath === "string"
-            ? payload.artifactDirectoryPath
-            : typeof payload.artifact_directory_path === "string"
-              ? payload.artifact_directory_path
-              : undefined,
-        modelName:
-          typeof payload.modelName === "string"
-            ? payload.modelName
-            : typeof payload.model_name === "string"
-              ? payload.model_name
-              : undefined,
+        transcriptPath,
+        artifactDirectoryPath,
+        modelName,
         env: process.env,
         configEditsFormat,
       });
@@ -254,9 +289,13 @@ async function main(): Promise<void> {
       // Never block SessionStart on host-compat inspection
     }
 
-    const trailingNotices = [ruleLimitNotice, compatNotice, updateNotice].filter(
-      (n): n is string => Boolean(n),
-    );
+    const trailingNotices = [
+      ruleLimitNotice,
+      compatNotice,
+      cacheWarnNotice,
+      resumeCtxNotice,
+      updateNotice,
+    ].filter((n): n is string => Boolean(n));
     let messageText = snapshot;
     if (trailingNotices.length > 0) {
       const suffix = trailingNotices.join("\n");

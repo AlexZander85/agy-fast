@@ -146,3 +146,94 @@ export function formatCorruptedArrayError(options: {
     `Hint: untyped call_mcp_tool Arguments can occasionally collapse nested objects/arrays into booleans, null, or an empty array. Do NOT retry the same ${options.toolName} payload — ${options.fallbackAdvice}`,
   ].join("\n");
 }
+
+const BATCH_SEARCH_OUTPUT_MODE_TYPES = new Set([
+  "count",
+  "files_with_matches",
+  "content",
+]);
+const BATCH_SEARCH_REGEX_META_RE = /[\\^$*+?.()|[\]{}]/;
+
+/**
+ * Narrow pure coercion for common `batch_search` schema mix-ups sent by CLI / lazy /
+ * non-validating hosts:
+ * - `type` in `["count", "files_with_matches", "content"]` -> moved to `outputMode` (if unset)
+ *   and `type` inferred as `"regex"` (if pattern contains regex metacharacters) or `"text"`.
+ * - `outputMode === "glob"` -> `type = "glob"` and `outputMode` removed.
+ * - stray numeric `queries[i].maxChars` -> hoisted to top-level `maxChars` (if unset)
+ *   and removed from the query object.
+ *
+ * Never mutates the caller's object or arrays in place.
+ */
+export function coerceBatchSearchArgs<T>(rawArgs: T): T {
+  if (!isPlainObject(rawArgs)) {
+    return rawArgs;
+  }
+
+  const parsedQueries = parseMaybeJsonArray(rawArgs.queries);
+  if (!parsedQueries.ok) {
+    return rawArgs;
+  }
+
+  const rawQueries = parsedQueries.value;
+  let queriesChanged = false;
+  let hoistedMaxChars: number | undefined;
+  const hasTopLevelMaxChars = rawArgs.maxChars !== undefined;
+
+  const nextQueries = rawQueries.map((item) => {
+    if (!isPlainObject(item)) {
+      return item;
+    }
+
+    const rawType = item.type;
+    const hasSwappedType =
+      typeof rawType === "string" && BATCH_SEARCH_OUTPUT_MODE_TYPES.has(rawType);
+    const hasGlobOutputMode = item.outputMode === "glob";
+    const hasStrayMaxChars =
+      Object.hasOwn(item, "maxChars") &&
+      typeof item.maxChars === "number" &&
+      Number.isFinite(item.maxChars);
+
+    if (!hasSwappedType && !hasGlobOutputMode && !hasStrayMaxChars) {
+      return item;
+    }
+
+    queriesChanged = true;
+    const cloned: Record<string, unknown> = { ...item };
+
+    if (hasSwappedType) {
+      if (cloned.outputMode === undefined) {
+        cloned.outputMode = rawType;
+      }
+      const pattern = typeof cloned.pattern === "string" ? cloned.pattern : "";
+      cloned.type = BATCH_SEARCH_REGEX_META_RE.test(pattern) ? "regex" : "text";
+    }
+
+    if (cloned.outputMode === "glob") {
+      cloned.type = "glob";
+      delete cloned.outputMode;
+    }
+
+    if (hasStrayMaxChars) {
+      if (!hasTopLevelMaxChars && hoistedMaxChars === undefined) {
+        hoistedMaxChars = item.maxChars as number;
+      }
+      delete cloned.maxChars;
+    }
+
+    return cloned;
+  });
+
+  if (!queriesChanged) {
+    return rawArgs;
+  }
+
+  const coerced: Record<string, unknown> = {
+    ...rawArgs,
+    queries: nextQueries,
+  };
+  if (!hasTopLevelMaxChars && hoistedMaxChars !== undefined) {
+    coerced.maxChars = hoistedMaxChars;
+  }
+  return coerced as T;
+}

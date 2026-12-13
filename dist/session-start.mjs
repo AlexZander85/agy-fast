@@ -2626,6 +2626,27 @@ function spawnBackgroundUpdateCheck(pluginDir, env = process.env) {
 // src/session-start.ts
 var MAX_STDIN_BYTES = 256 * 1024;
 var MAX_SNAPSHOT_BYTES = 1500;
+var LOW_CACHE_MEDIUM_MODEL_RE = /gemini-4-(?:carbon|neon|argon)-medium/i;
+var HEAVY_RESUME_TRANSCRIPT_BYTES = 600 * 1024;
+function formatLowCacheModelNotice(modelName) {
+  if (typeof modelName !== "string") return null;
+  const trimmed = modelName.trim().replace(/[\r\n]+/g, " ");
+  if (!trimmed || !LOW_CACHE_MEDIUM_MODEL_RE.test(trimmed)) return null;
+  return `[cache-warn: ${trimmed} has observed ~22-31% cache hit rate; prefer -high or hydrogen-medium for long sessions]`;
+}
+async function detectHeavyResumeTranscriptNotice(source, transcriptPath) {
+  if (source !== "resume" || typeof transcriptPath !== "string") return null;
+  const trimmedPath = transcriptPath.trim();
+  if (!trimmedPath) return null;
+  try {
+    const st = await fs5.stat(trimmedPath);
+    if (st.isFile() && st.size >= HEAVY_RESUME_TRANSCRIPT_BYTES) {
+      return `[resume-ctx: large session transcript (${Math.round(st.size / 1024)} KB) \u2014 consider /compact before heavy edits]`;
+    }
+  } catch {
+  }
+  return null;
+}
 async function readStdin(timeoutMs = 1500) {
   return new Promise((resolve) => {
     const chunks = [];
@@ -2739,19 +2760,25 @@ async function main() {
       writeAndExit("{}\n");
       return;
     }
-    const [snapshot, oversizedRuleFiles] = await Promise.all([
+    const transcriptPath = typeof payload.transcriptPath === "string" ? payload.transcriptPath : typeof payload.transcript_path === "string" ? payload.transcript_path : void 0;
+    const artifactDirectoryPath = typeof payload.artifactDirectoryPath === "string" ? payload.artifactDirectoryPath : typeof payload.artifact_directory_path === "string" ? payload.artifact_directory_path : void 0;
+    const modelName = typeof payload.modelName === "string" ? payload.modelName : typeof payload.model_name === "string" ? payload.model_name : void 0;
+    const source = typeof payload.source === "string" ? payload.source : void 0;
+    const [snapshot, oversizedRuleFiles, resumeCtxNotice] = await Promise.all([
       buildWorkspaceSnapshot(workspaceDir, {
         maxChars: MAX_SNAPSHOT_BYTES,
         maxBytes: MAX_SNAPSHOT_BYTES,
         gitTimeoutMs: 800
       }),
-      detectOversizedWorkspaceRuleFiles(workspaceDir).catch(() => [])
+      detectOversizedWorkspaceRuleFiles(workspaceDir).catch(() => []),
+      detectHeavyResumeTranscriptNotice(source, transcriptPath)
     ]);
     if (!snapshot) {
       writeAndExit("{}\n");
       return;
     }
     const ruleLimitNotice = formatRuleLimitNotice(oversizedRuleFiles);
+    const cacheWarnNotice = formatLowCacheModelNotice(modelName);
     let updateNotice = null;
     try {
       const settings = await resolveUpdaterSettings();
@@ -2787,18 +2814,22 @@ async function main() {
     try {
       const configEditsFormat = await readSavedEditsFormat(process.env);
       const hostCompat = resolveHostCompat({
-        transcriptPath: typeof payload.transcriptPath === "string" ? payload.transcriptPath : typeof payload.transcript_path === "string" ? payload.transcript_path : void 0,
-        artifactDirectoryPath: typeof payload.artifactDirectoryPath === "string" ? payload.artifactDirectoryPath : typeof payload.artifact_directory_path === "string" ? payload.artifact_directory_path : void 0,
-        modelName: typeof payload.modelName === "string" ? payload.modelName : typeof payload.model_name === "string" ? payload.model_name : void 0,
+        transcriptPath,
+        artifactDirectoryPath,
+        modelName,
         env: process.env,
         configEditsFormat
       });
       compatNotice = formatSessionStartCompatNotice(hostCompat);
     } catch {
     }
-    const trailingNotices = [ruleLimitNotice, compatNotice, updateNotice].filter(
-      (n) => Boolean(n)
-    );
+    const trailingNotices = [
+      ruleLimitNotice,
+      compatNotice,
+      cacheWarnNotice,
+      resumeCtxNotice,
+      updateNotice
+    ].filter((n) => Boolean(n));
     let messageText = snapshot;
     if (trailingNotices.length > 0) {
       const suffix = trailingNotices.join("\n");
