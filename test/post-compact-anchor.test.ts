@@ -436,6 +436,30 @@ describe("pre-invocation-compact-anchor hook", () => {
       );
       assert.deepEqual(compactSelf, {});
 
+      // CA-1: Real Antigravity payload field `lastUserInput` / `last_user_input` with `/compact`
+      assert.deepEqual(
+        evaluateCompactAnchorHook(
+          {
+            conversationId: "conv-1",
+            transcriptPath,
+            lastUserInput: "/compact",
+          },
+          { stateDir, configPath, env: {}, skipGit: true },
+        ),
+        {},
+      );
+      assert.deepEqual(
+        evaluateCompactAnchorHook(
+          {
+            conversationId: "conv-1",
+            transcriptPath,
+            last_user_input: " /compact keep redlines",
+          },
+          { stateDir, configPath, env: {}, skipGit: true },
+        ),
+        {},
+      );
+
       // 2. Kill-switch via env AGY_FAST_COMPACT_ANCHOR=0
       const envKilled = evaluateCompactAnchorHook(
         {

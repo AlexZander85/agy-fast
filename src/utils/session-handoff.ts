@@ -23,7 +23,13 @@ const DISABLED_VALUES = new Set(["0", "off", "false", "no"]);
 const ENABLED_VALUES = new Set(["1", "on", "true", "yes"]);
 
 const SESSION_UUID_RE =
-  /(?:conversation:\/\/)?(?<![0-9a-fA-F-])([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})(?![0-9a-fA-F-])/gi;
+  /(conversation:\/\/)?(?<![0-9a-fA-F-])([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})(?![0-9a-fA-F-])/gi;
+
+const CODE_FENCE_STRIP_RE = /```[\s\S]*?```/g;
+const QUOTED_OR_LOG_LINE_RE = /^(?:>|@\[Quote\]|\[Message\]|\s*\{[\s\S]*"(?:conversationId|conversation_id|sender|recipient|transcriptPath)"\s*:)/i;
+const SESSION_HANDOFF_CUE_RE =
+  /(?:\b(?:session|conversation|handoff|resume|continue|pick\s+up|previous\s+(?:chat|session|thread)|prior\s+(?:chat|session|thread)|from\s+(?:chat|session|thread)|conv(?:Id)?)\b|(?:^|[^\p{L}\p{N}_])(?:сесси\p{L}*|диалог\p{L}*|чат\p{L}*|продолж\p{L}*|перенес\p{L}*|подхват\p{L}*|контекст\p{L}*|хэндофф\p{L}*))/iu;
+const PATH_EXT_AFTER_UUID_RE = /^\.[A-Za-z0-9]{1,8}(?=$|[\s)"'`,:;\]>])/;
 
 const SAFE_CONV_ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
 
@@ -341,13 +347,48 @@ export function extractCandidateSessionUuids(
       .replace(/^conversation:\/\//i, "")
       .trim()
       .toLowerCase() ?? "";
+
+  // Strip fenced code blocks and quoted/JSON-log lines so pasted logs or stack traces
+  // never trigger unintended session-handoff injections.
+  const sanitized = text
+    .replace(CODE_FENCE_STRIP_RE, "\n")
+    .split(/\r?\n/)
+    .filter((line) => !QUOTED_OR_LOG_LINE_RE.test(line.trim()))
+    .join("\n");
+
+  if (sanitized.length < 36) return [];
+
+  const hasExplicitSessionCue = SESSION_HANDOFF_CUE_RE.test(sanitized);
   const seen = new Set<string>();
   const out: string[] = [];
   SESSION_UUID_RE.lastIndex = 0;
   let m: RegExpExecArray | null;
-  while ((m = SESSION_UUID_RE.exec(text)) !== null) {
-    const uuid = m[1]!.toLowerCase();
+  while ((m = SESSION_UUID_RE.exec(sanitized)) !== null) {
+    const hasProtocol = Boolean(m[1]);
+    const uuid = m[2]!.toLowerCase();
     if (uuid === excluded || seen.has(uuid)) continue;
+
+    if (!hasProtocol) {
+      // Reject bare UUIDs embedded inside filesystem paths, URLs, filenames, or JSON strings
+      const prevChar = m.index > 0 ? sanitized[m.index - 1]! : "";
+      const afterIdx = m.index + m[0].length;
+      const nextChar = afterIdx < sanitized.length ? sanitized[afterIdx]! : "";
+      const afterSlice = sanitized.slice(afterIdx, afterIdx + 12);
+      if (
+        prevChar === "/" ||
+        prevChar === "\\" ||
+        nextChar === "/" ||
+        nextChar === "\\" ||
+        PATH_EXT_AFTER_UUID_RE.test(afterSlice)
+      ) {
+        continue;
+      }
+      // Without `conversation://`, require an explicit session/handoff intent cue
+      if (!hasExplicitSessionCue) {
+        continue;
+      }
+    }
+
     seen.add(uuid);
     out.push(uuid);
     if (out.length >= MAX_CANDIDATE_SESSION_UUIDS) break;

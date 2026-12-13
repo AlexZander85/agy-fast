@@ -68,6 +68,13 @@ export interface PreInvocationPayload {
   hook_event_name?: unknown;
   lastUserInput?: unknown;
   last_user_input?: unknown;
+  prompt?: unknown;
+  userPrompt?: unknown;
+  user_prompt?: unknown;
+  invocationNum?: unknown;
+  invocation_num?: unknown;
+  initialNumSteps?: unknown;
+  initial_num_steps?: unknown;
   systemNotice?: unknown;
   system_notice?: unknown;
   triggerMessage?: unknown;
@@ -440,17 +447,16 @@ interface UndeliveredScanResult {
   hasRealMessage: boolean;
 }
 
+const UNDELIVERED_UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 function scanUndeliveredMessages(convBrainDir: string): UndeliveredScanResult {
   if (!convBrainDir || hasUnsafeControlChars(convBrainDir)) {
     return { hasIdleNotice: false, hasRealMessage: false };
   }
 
-  const undeliveredDir = path.join(
-    convBrainDir,
-    ".system_generated",
-    "messages",
-    "undelivered",
-  );
+  const messagesDir = path.join(convBrainDir, ".system_generated", "messages");
+  const undeliveredDir = path.join(messagesDir, "undelivered");
 
   let entries: fs.Dirent[];
   try {
@@ -459,25 +465,44 @@ function scanUndeliveredMessages(convBrainDir: string): UndeliveredScanResult {
     return { hasIdleNotice: false, hasRealMessage: false };
   }
 
-  const jsonFiles = entries
-    .filter((e) => e.name.toLowerCase().endsWith(".json"))
-    .map((e) => e.name);
-
-  if (jsonFiles.length === 0) {
+  const pendingEntries = entries.filter((e) => !e.name.startsWith("."));
+  if (pendingEntries.length === 0) {
     return { hasIdleNotice: false, hasRealMessage: false };
   }
 
   // Fail-open when queue exceeds inspection cap: uninspected files could hold real messages
-  if (jsonFiles.length > MAX_UNDELIVERED_FILES) {
+  if (pendingEntries.length > MAX_UNDELIVERED_FILES) {
     return { hasIdleNotice: false, hasRealMessage: true };
   }
 
   let hasIdleNotice = false;
-  for (const name of jsonFiles) {
-    const fullPath = path.join(undeliveredDir, name);
-    const raw = readBoundedFileSync(fullPath, MAX_UNDELIVERED_FILE_BYTES);
+  for (const entry of pendingEntries) {
+    const markerPath = path.join(undeliveredDir, entry.name);
+    let payloadPath: string;
+
+    if (entry.name.toLowerCase().endsWith(".json")) {
+      // Legacy / synthetic layout: JSON stored directly inside undelivered/
+      payloadPath = markerPath;
+    } else if (UNDELIVERED_UUID_RE.test(entry.name)) {
+      // Real Antigravity layout: 0-byte marker file `undelivered/<uuid>` pointing to `messages/<uuid>.json`
+      let markerStat: fs.Stats;
+      try {
+        markerStat = fs.lstatSync(markerPath);
+      } catch {
+        return { hasIdleNotice: false, hasRealMessage: true };
+      }
+      if (markerStat.isSymbolicLink() || !markerStat.isFile()) {
+        return { hasIdleNotice: false, hasRealMessage: true };
+      }
+      payloadPath = path.join(messagesDir, `${entry.name}.json`);
+    } else {
+      // Unknown file in undelivered/: treat as potentially real payload (fail-open)
+      return { hasIdleNotice: false, hasRealMessage: true };
+    }
+
+    const raw = readBoundedFileSync(payloadPath, MAX_UNDELIVERED_FILE_BYTES);
     if (raw === null) {
-      // Unreadable, symlink, or > 32 KB file: treat as potentially real payload (fail-open)
+      // Unreadable, missing companion JSON, symlink, or > 32 KB file: fail-open
       return { hasIdleNotice: false, hasRealMessage: true };
     }
     let parsed: unknown;
@@ -536,12 +561,39 @@ function isSystemIdleNoticeStep(step: unknown): boolean {
   return texts.length > 0 && texts.some((t) => IDLE_WAKEUP_NOTICE_RE.test(t));
 }
 
+function extractStepIndex(step: unknown): number | null {
+  if (!step || typeof step !== "object" || Array.isArray(step)) return null;
+  const obj = step as Record<string, unknown>;
+  for (const cand of [obj.step_index, obj.stepIndex]) {
+    if (typeof cand === "number" && Number.isInteger(cand) && cand >= 0) {
+      return cand;
+    }
+  }
+  return null;
+}
+
+function getFiniteIntField(
+  obj: Record<string, unknown>,
+  ...keys: string[]
+): number | null {
+  for (const key of keys) {
+    const val = obj[key];
+    if (typeof val === "number" && Number.isFinite(val)) {
+      return Math.trunc(val);
+    }
+  }
+  return null;
+}
+
 /**
  * Reads only the last `<= 16 KB` tail of `transcript.jsonl` synchronously and
  * returns `true` iff the last non-empty JSONL step is a system idle-wakeup notice
- * matching `IDLE_WAKEUP_NOTICE_RE` with no subsequent `USER_INPUT` or other step.
+ * matching `IDLE_WAKEUP_NOTICE_RE` with no subsequent `USER_INPUT` or flush gap.
  */
-export function inspectTranscriptTailForIdleWakeup(transcriptPath: string): boolean {
+export function inspectTranscriptTailForIdleWakeup(
+  transcriptPath: string,
+  initialNumSteps?: number | null,
+): boolean {
   if (!transcriptPath || hasUnsafeControlChars(transcriptPath)) return false;
 
   let fd: number | undefined;
@@ -575,6 +627,18 @@ export function inspectTranscriptTailForIdleWakeup(transcriptPath: string): bool
         parsed = JSON.parse(line);
       } catch {
         return false;
+      }
+      // Flush-gap safety guard: if Antigravity already has newer steps in memory that
+      // haven't flushed to transcript.jsonl yet, fail open so real traffic is never killed.
+      if (
+        typeof initialNumSteps === "number" &&
+        Number.isFinite(initialNumSteps) &&
+        initialNumSteps >= 0
+      ) {
+        const lastStepIndex = extractStepIndex(parsed);
+        if (lastStepIndex === null || initialNumSteps > lastStepIndex + 1) {
+          return false;
+        }
       }
       return isSystemIdleNoticeStep(parsed);
     }
@@ -671,7 +735,20 @@ export function evaluateIdleWakeupGuard(
       return {};
     }
 
-    const lastUserInput = getStringField(rec, "lastUserInput", "last_user_input");
+    // Never terminate mid-turn tool-loop continuations
+    const invocationNum = getFiniteIntField(rec, "invocationNum", "invocation_num");
+    if (invocationNum !== null && invocationNum > 0) {
+      return {};
+    }
+
+    const lastUserInput = getStringField(
+      rec,
+      "lastUserInput",
+      "last_user_input",
+      "prompt",
+      "userPrompt",
+      "user_prompt",
+    );
     if (lastUserInput) {
       // Never block /compact or any slash command
       if (lastUserInput.startsWith("/")) {
@@ -707,12 +784,13 @@ export function evaluateIdleWakeupGuard(
       return { terminationBehavior: "terminate" };
     }
 
-    // Empty/absent lastUserInput: confirm via undelivered/ or transcript tail
+    // Empty/absent lastUserInput: confirm via undelivered/ or flush-consistent transcript tail
+    const initialNumSteps = getFiniteIntField(rec, "initialNumSteps", "initial_num_steps");
     if (!lastUserInput) {
       if (undelivered.hasIdleNotice) {
         return { terminationBehavior: "terminate" };
       }
-      if (transcriptPath && inspectTranscriptTailForIdleWakeup(transcriptPath)) {
+      if (transcriptPath && inspectTranscriptTailForIdleWakeup(transcriptPath, initialNumSteps)) {
         return { terminationBehavior: "terminate" };
       }
     }

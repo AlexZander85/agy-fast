@@ -1,3 +1,6 @@
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   evaluateIdleWakeupGuard,
   type PreInvocationPayload,
@@ -127,4 +130,30 @@ async function main(): Promise<void> {
   }
 }
 
-void main();
+function shouldAutoRunMain(): boolean {
+  let selfPath: string;
+  try {
+    selfPath = path.resolve(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+  const base = path.basename(selfPath).toLowerCase();
+  if (
+    base !== "pre-invocation-idle-guard.mjs" &&
+    base !== "pre-invocation-idle-guard.ts"
+  ) {
+    return false;
+  }
+  const entry = process.argv[1];
+  if (!entry) return true; // Loaded via hooks.json `node -e "... import(pathToFileURL(s).href) ..."`
+  try {
+    if (path.resolve(entry) === selfPath) return true;
+    return fs.realpathSync(entry) === fs.realpathSync(selfPath);
+  } catch {
+    return false;
+  }
+}
+
+if (shouldAutoRunMain()) {
+  void main();
+}

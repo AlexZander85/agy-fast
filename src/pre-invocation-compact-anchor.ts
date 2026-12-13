@@ -34,6 +34,8 @@ export interface PreInvocationPayload {
   workspace_paths?: string[];
   workspaceRoots?: string[];
   workspace_roots?: string[];
+  lastUserInput?: string;
+  last_user_input?: string;
   prompt?: string;
   userPrompt?: string;
   user_prompt?: string;
@@ -120,6 +122,8 @@ function isCompactAnchorEnabled(
 
 function isCompactInvocation(payload: PreInvocationPayload): boolean {
   const candidates = [
+    payload.lastUserInput,
+    payload.last_user_input,
     payload.prompt,
     payload.userPrompt,
     payload.user_prompt,
@@ -571,7 +575,12 @@ function shouldAutoRunMain(): boolean {
   }
   const entry = process.argv[1];
   if (!entry) return true; // Loaded via hooks.json `node -e "... import(pathToFileURL(s).href) ..."`
-  return path.resolve(entry) === selfPath;
+  try {
+    if (path.resolve(entry) === selfPath) return true;
+    return fs.realpathSync(entry) === fs.realpathSync(selfPath);
+  } catch {
+    return false;
+  }
 }
 
 if (shouldAutoRunMain()) {

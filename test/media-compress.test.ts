@@ -377,18 +377,40 @@ describe("media-compress utilities & PreInvocation hook", () => {
     const cacheDir = path.join(tmpRoot, "hook-fastpath-cache");
     const env: NodeJS.ProcessEnv = { AGY_FAST_CACHE_DIR: cacheDir };
 
-    // 1. /compact command detection & skip
+    // 1. /compact command detection & skip (including real Antigravity lastUserInput field - MC-1)
     assert.equal(isCompactInvocation({ prompt: "/compact" }), true);
     assert.equal(isCompactInvocation({ prompt: "  /compact keep decisions" }), true);
+    assert.equal(isCompactInvocation({ lastUserInput: "/compact" }), true);
+    assert.equal(isCompactInvocation({ last_user_input: "  /compact focus" }), true);
     assert.equal(isCompactInvocation({ slashCommand: "compact" }), true);
     assert.equal(isCompactInvocation({ prompt: "please check compact mode" }), false);
 
     const compactRes = await evaluateMediaCompressHook(
-      { prompt: "/compact", conversationId: "conv-compact" },
+      { lastUserInput: "/compact", conversationId: "conv-compact" },
       { env },
     );
     assert.deepEqual(compactRes.response, {});
     assert.equal(compactRes.skippedReason, "compact-command");
+
+    // 1b. MC-2: Follow-up tool-loop invocations (invocationNum > 0) skip immediately with 0 disk I/O
+    const followUpRes = await evaluateMediaCompressHook(
+      { invocationNum: 2, conversationId: "conv-followup" },
+      { env },
+    );
+    assert.deepEqual(followUpRes.response, {});
+    assert.equal(followUpRes.skippedReason, "followup-invocation");
+
+    // 1c. MC-3: Empty fresh .user_uploaded/ dir skips without writing an empty state JSON
+    const emptyConvId = "conv-empty-upload";
+    const emptyConvDir = path.join(tmpRoot, "brain", emptyConvId);
+    await fs.mkdir(path.join(emptyConvDir, ".user_uploaded"), { recursive: true });
+    const emptyDirRes = await evaluateMediaCompressHook(
+      { artifactDirectoryPath: emptyConvDir, conversationId: emptyConvId, invocationNum: 0 },
+      { env },
+    );
+    assert.deepEqual(emptyDirRes.response, {});
+    assert.equal(emptyDirRes.skippedReason, "upload-dir-empty");
+    await assert.rejects(fs.stat(path.join(cacheDir, "media-state", `${emptyConvId}.json`)));
 
     // 2. Kill-switch AGY_FAST_MEDIA_COMPRESS=0
     const disabledRes = await evaluateMediaCompressHook(

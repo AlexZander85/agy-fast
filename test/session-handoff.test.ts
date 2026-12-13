@@ -125,6 +125,40 @@ describe("session-handoff digest, PreInvocation hook, and CLI", () => {
     const extracted = extractCandidateSessionUuids(text, CURRENT_CONV_ID);
     assert.deepEqual(extracted, [u1, u2, u3, u4, u5, u6]);
     assert.deepEqual(extractCandidateSessionUuids("normal prompt with no ids"), []);
+
+    // SH-1: Never trigger on bare UUIDs inside file paths, URLs, logs, quotes, code fences, or non-session text
+    assert.deepEqual(
+      extractCandidateSessionUuids(
+        `Inspect C:\\Users\\Alex\\.gemini\\antigravity\\brain\\${u1}\\.system_generated\\logs\\transcript.jsonl`,
+      ),
+      [],
+    );
+    assert.deepEqual(
+      extractCandidateSessionUuids(
+        `Check file:///C:/Users/Alex/brain/${u1}/state.json and ${u2}.json`,
+      ),
+      [],
+    );
+    assert.deepEqual(
+      extractCandidateSessionUuids(
+        [
+          `> Resume session ${u1}`,
+          `@[Quote] Continue ${u2}`,
+          `{"conversationId": "${u3}", "sender": "system"}`,
+          "```json",
+          `Continue session ${u4}`,
+          "```",
+        ].join("\n"),
+      ),
+      [],
+    );
+    assert.deepEqual(
+      extractCandidateSessionUuids(`Fix row id ${u1} in postgres users table`),
+      [],
+    );
+    // Explicit RU session reference and explicit conversation:// protocol still match
+    assert.deepEqual(extractCandidateSessionUuids(`Продолжи сессию ${u1}`), [u1]);
+    assert.deepEqual(extractCandidateSessionUuids(`See conversation://${u2}`), [u2]);
   });
 
   it("honors AGY_FAST_SESSION_HANDOFF env kill-switch and config.json sessionHandoff flag", async () => {

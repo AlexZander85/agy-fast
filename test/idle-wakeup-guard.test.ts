@@ -290,6 +290,110 @@ describe("idle-wakeup-guard (PreInvocation)", () => {
     }
   });
 
+  it("handles real Antigravity 0-byte undelivered/<uuid> markers (IG-1), invocationNum > 0, and initialNumSteps flush-gap (IG-2)", async () => {
+    const convDir = await fsp.mkdtemp(path.join(os.tmpdir(), "agy-fast-idle-real-layout-"));
+    try {
+      const msgsDir = path.join(convDir, ".system_generated", "messages");
+      const undelivDir = path.join(msgsDir, "undelivered");
+      const logsDir = path.join(convDir, ".system_generated", "logs");
+      await fsp.mkdir(undelivDir, { recursive: true });
+      await fsp.mkdir(logsDir, { recursive: true });
+
+      const idleUuid = "11111111-2222-3333-4444-555555555555";
+      const realUuid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+
+      // Real Antigravity layout: 0-byte marker in undelivered/<uuid> + JSON payload in messages/<uuid>.json
+      await fsp.writeFile(path.join(undelivDir, idleUuid), "", "utf8");
+      await fsp.writeFile(
+        path.join(msgsDir, `${idleUuid}.json`),
+        JSON.stringify({
+          id: idleUuid,
+          sender: "system",
+          content: SAMPLE_IDLE_NOTICE,
+        }),
+        "utf8",
+      );
+      assert.equal(inspectUndeliveredIdleNotice(convDir), true);
+      assert.deepEqual(
+        evaluateIdleWakeupGuard(
+          { hookEventName: "PreInvocation", lastUserInput: "", artifactDirectoryPath: convDir, invocationNum: 0 },
+          { env: {} },
+        ),
+        { terminationBehavior: "terminate" },
+      );
+
+      // IG-2: invocationNum > 0 must NEVER terminate even with idle notice
+      assert.deepEqual(
+        evaluateIdleWakeupGuard(
+          { hookEventName: "PreInvocation", lastUserInput: SAMPLE_IDLE_NOTICE, invocationNum: 1 },
+          { env: {} },
+        ),
+        {},
+      );
+
+      // IG-1 critical safety: co-existing real subagent message marker in undelivered/<realUuid> MUST block termination
+      const transcriptPath = path.join(logsDir, "transcript.jsonl");
+      await fsp.writeFile(
+        transcriptPath,
+        `${JSON.stringify({ step_index: 50, type: "SYSTEM_MESSAGE", content: SAMPLE_IDLE_NOTICE })}\n`,
+        "utf8",
+      );
+      await fsp.writeFile(path.join(undelivDir, realUuid), "", "utf8");
+      await fsp.writeFile(
+        path.join(msgsDir, `${realUuid}.json`),
+        JSON.stringify({
+          id: realUuid,
+          sender: "conv/task-5",
+          content: "[Message] Task finished successfully.",
+        }),
+        "utf8",
+      );
+      assert.equal(inspectUndeliveredIdleNotice(convDir), false);
+      assert.deepEqual(
+        evaluateIdleWakeupGuard(
+          { hookEventName: "PreInvocation", lastUserInput: "", artifactDirectoryPath: convDir, transcriptPath },
+          { env: {} },
+        ),
+        {},
+      );
+
+      // Remove undelivered markers to test IG-2 flush-gap guard
+      await fsp.unlink(path.join(undelivDir, idleUuid));
+      await fsp.unlink(path.join(undelivDir, realUuid));
+
+      // Flush-consistent (initialNumSteps === lastStepIndex + 1 = 51) -> terminates
+      assert.equal(inspectTranscriptTailForIdleWakeup(transcriptPath, 51), true);
+      assert.deepEqual(
+        evaluateIdleWakeupGuard(
+          { hookEventName: "PreInvocation", lastUserInput: "", transcriptPath, initialNumSteps: 51 },
+          { env: {} },
+        ),
+        { terminationBehavior: "terminate" },
+      );
+
+      // Flush-gap (initialNumSteps = 52 > 51 -> newer step in memory not yet flushed) -> MUST fail open ({})
+      assert.equal(inspectTranscriptTailForIdleWakeup(transcriptPath, 52), false);
+      assert.deepEqual(
+        evaluateIdleWakeupGuard(
+          { hookEventName: "PreInvocation", lastUserInput: "", transcriptPath, initialNumSteps: 52 },
+          { env: {} },
+        ),
+        {},
+      );
+
+      // Genuine prompt field (even when lastUserInput omitted) -> MUST fail open ({})
+      assert.deepEqual(
+        evaluateIdleWakeupGuard(
+          { hookEventName: "PreInvocation", prompt: "Inspect build failure", transcriptPath, initialNumSteps: 51 },
+          { env: {} },
+        ),
+        {},
+      );
+    } finally {
+      await fsp.rm(convDir, { recursive: true, force: true });
+    }
+  });
+
   it("inspects only <= 16 KB tail of large transcripts and NEVER blocks genuine user input or /compact", async () => {
     const convDir = await fsp.mkdtemp(path.join(os.tmpdir(), "agy-fast-idle-transcript-"));
     try {

@@ -23,6 +23,10 @@ export interface PreInvocationPayload {
   artifact_directory_path?: string;
   transcriptPath?: string;
   transcript_path?: string;
+  invocationNum?: number;
+  invocation_num?: number;
+  lastUserInput?: string;
+  last_user_input?: string;
   prompt?: string;
   userPrompt?: string;
   user_prompt?: string;
@@ -126,6 +130,8 @@ export function isCompactInvocation(payload: PreInvocationPayload): boolean {
     }
   }
   const textFields = [
+    payload.lastUserInput,
+    payload.last_user_input,
     payload.prompt,
     payload.userPrompt,
     payload.user_prompt,
@@ -419,9 +425,18 @@ export async function evaluateMediaCompressHook(
   const totalBudgetMs = Math.max(1000, Math.trunc(options.totalBudgetMs ?? DEFAULT_TOTAL_BUDGET_MS));
   const stateTtlMs = options.stateTtlMs ?? DEFAULT_STATE_TTL_MS;
 
-  // 1. Skip /compact commands immediately
+  // 1. Skip /compact commands and mid-turn tool-loop continuations immediately (0 disk I/O)
   if (isCompactInvocation(payload)) {
     return { response: {}, skippedReason: "compact-command", checked: 0, compressed: 0, results: [] };
+  }
+  const invocationNum =
+    typeof payload.invocationNum === "number" && Number.isFinite(payload.invocationNum)
+      ? payload.invocationNum
+      : typeof payload.invocation_num === "number" && Number.isFinite(payload.invocation_num)
+        ? payload.invocation_num
+        : 0;
+  if (invocationNum > 0) {
+    return { response: {}, skippedReason: "followup-invocation", checked: 0, compressed: 0, results: [] };
   }
 
   // 2. Kill-switch / config check
@@ -499,6 +514,17 @@ export async function evaluateMediaCompressHook(
     return {
       response: {},
       skippedReason: "readdir-failed",
+      uploadDir,
+      checked: 0,
+      compressed: 0,
+      results: [],
+    };
+  }
+
+  if (names.length === 0 && !prevState) {
+    return {
+      response: {},
+      skippedReason: "upload-dir-empty",
       uploadDir,
       checked: 0,
       compressed: 0,
@@ -751,7 +777,8 @@ function shouldRunAsHookEntrypoint(): boolean {
     return true;
   }
   try {
-    return path.resolve(process.argv[1]) === path.resolve(selfPath);
+    if (path.resolve(process.argv[1]) === path.resolve(selfPath)) return true;
+    return fsSync.realpathSync(process.argv[1]) === fsSync.realpathSync(selfPath);
   } catch {
     return false;
   }
