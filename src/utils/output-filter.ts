@@ -1127,6 +1127,7 @@ export interface PreparedCompactCommandOutput {
   bodyText: string;
   passBaseText?: string;
   passSignals?: string;
+  isQaVerdict?: boolean;
   foldedLines?: string[];
   collapsedLines: number;
   rawLines: number;
@@ -1234,8 +1235,70 @@ const EXIT0_WARNING_LINE_PATTERN =
 const ZERO_WARNINGS_LINE_PATTERN = /\b0\s+warnings?\b|\bno\s+warnings?\b/i;
 const EXIT0_TEST_HEADER_LINE_PATTERN =
   /^(?:#\s+Subtest:\s|▶\s|===\s+(?:RUN|PAUSE|CONT)\s)/i;
+const EXIT0_ANY_WARNING_PATTERN =
+  /(?:\b(?:warn|warns|warning|warnings|deprecationwarning)\b|⚠)/i;
 
-function extractExitZeroSignals(lines: string[], summaryText: string): string | null {
+const QA_VERDICT_MAX_LINES = 4;
+const QA_VERDICT_MAX_CHARS = 360;
+
+// Recognized standard test-runner / compiler / bundler / linter pass summaries
+// that must remain on their crisp 1-line compact summary format.
+// Tested against cleanPassSummaryLine(inner) so leading/trailing `===` are already stripped in O(N).
+const STANDARD_RUNNER_SUMMARY_PATTERN =
+  /^(?:\[INFO\]\s*)?(?:(?:Test Files|Test Suites|Tests)(?::|\s)\s*\d+\s+(?:passed|failed|skipped|total)\b|\d+\s+(?:passed|failed|skipped|warnings?|errors?)\b[^\r\n]{0,120}\bin\s+\d+(?:\.\d+)?s\b|(?:collected\s+0\s+items|no\s+tests?\s+ran)\b|test\s+result:\s*ok\.|Finished\s+\S{1,80}\s+[^\r\n]{0,120}\bin\s+\d|ok(?:\t|\s+\S{1,120}\s+(?:\d+(?:\.\d+)?s|\(cached\)))|\d+\s+passing(?:\s+\([^)\r\n]{1,32}\))?$|(?:#|ℹ)\s+tests\s+\d+$|(?:[✓✔⚡]\s*)?(?:built\b|build\s+(?:success(?:ful)?|succeeded|completed|finished|done\s+in)\b|compiled\b|done\s+in\b|finished\b|all\s+(?:\d+\s+)?tests?\s+passed\b|\d+\s+tests?\s+passed\b)|found\s+0\s+errors?\b|(?:[✖✕✓✔]\s*)?0\s+problems?\b|0\s+(?:errors?|warnings?)(?:,\s*0\s+(?:errors?|warnings?))?\.?$|total\s+tests?:\s*\d+$|checked\s+\d+\s+files?\s+in\s+\d+(?:\.\d+)?(?:ms|s)\b)/i;
+
+const COMPILER_DIAGNOSTIC_LINE_PATTERN =
+  /^[^\s:()]{1,240}\.[A-Za-z0-9]{1,6}(?::\d+(?::\d+)?|\(\d+,\d+\)):?\s+(?:warning|error|note)\b/i;
+
+const QA_VERDICT_KEYWORD_PATTERN =
+  /\b(?:PASS|FAIL|WARN|RED|GREEN|OK|ERRORS?|WARNINGS?|SCORE|VERDICT|SUMMARY|CHECKED|PASSED|FAILED)\b/i;
+
+const QA_VERDICT_KV_COUNT_PATTERN =
+  /^[A-Za-z][A-Za-z0-9 _./-]{1,30}:\s*(?:\d+(?:\/\d+)?(?:\s*%|\s*[A-Za-z]+)?|(?:PASS|FAIL|WARN|RED|GREEN|OK|YES|NO|TRUE|FALSE)\b)/i;
+
+const QA_HIGH_PRIORITY_VERDICT_PATTERN =
+  /\b(?:FAIL|FAILED|RED|WARN|WARNINGS?|ERRORS?|SCORE|VERDICT|SUMMARY|CHECKED)\b/i;
+
+/**
+ * Returns true if normalized exit-0 command output contains any non-zero
+ * warning diagnostics (ignoring benign zero-warning counts and individual
+ * passing test names). Used by run_checks full-mode auto-folding so passing
+ * commands with warnings are NEVER folded.
+ */
+export function hasExitZeroWarnings(combined: string): boolean {
+  if (!combined) return false;
+  const lines = combined
+    .split("\n")
+    .map((l) => l.trim())
+    .filter(Boolean);
+  let zeroTestsDetected = false;
+  let positiveTestsPassed = false;
+  for (const line of lines) {
+    const { inner } = stripMonorepoPrefix(line);
+    if (isInvocationBannerLine(inner)) continue;
+    if (EXIT0_TEST_HEADER_LINE_PATTERN.test(inner)) continue;
+    if (isUnambiguousTestPassLine(inner) && !CHECKMARK_SUMMARY_ALLOW_PATTERN.test(inner)) {
+      continue;
+    }
+    if (POSITIVE_TESTS_PASSED_PATTERN.test(inner)) {
+      positiveTestsPassed = true;
+    }
+    if (ZERO_TESTS_RAN_PATTERN.test(inner)) {
+      zeroTestsDetected = true;
+    }
+    const cleaned = stripBenignZeroCounts(inner);
+    if (EXIT0_ANY_WARNING_PATTERN.test(cleaned)) {
+      return true;
+    }
+  }
+  return zeroTestsDetected && !positiveTestsPassed;
+}
+
+function extractExitZeroSignals(
+  lines: string[],
+  summaryText: string,
+  visiblePrefixLen = 240,
+): string | null {
   let zeroTestsDetected = false;
   let positiveTestsPassed = false;
   let hiddenSkippedCount = 0;
@@ -1271,7 +1334,9 @@ function extractExitZeroSignals(lines: string[], summaryText: string): string | 
   }
 
   const visibleSummaryPrefix =
-    summaryText.length > 240 ? sliceSafeChars(summaryText, 240) : summaryText;
+    summaryText.length > visiblePrefixLen
+      ? sliceSafeChars(summaryText, visiblePrefixLen)
+      : summaryText;
   const notes: string[] = [];
   if (zeroTestsDetected && !positiveTestsPassed) {
     notes.push("WARNING: 0 tests ran!");
@@ -1297,11 +1362,87 @@ function extractExitZeroSignals(lines: string[], summaryText: string): string | 
   return notes.length > 0 ? notes.join("; ") : null;
 }
 
+function extractQaVerdictLines(candidates: PassSummaryCandidate[]): string[] | null {
+  const uniqueLines: string[] = [];
+  const seen = new Set<string>();
+
+  for (const c of candidates) {
+    if (c.isNodeTestSummary) continue;
+    const { prefix, inner } = stripMonorepoPrefix(c.text);
+    if (
+      TIMING_BREAKDOWN_LINE_PATTERN.test(inner) ||
+      isIndividualTestCaseLine(inner) ||
+      COMPILER_DIAGNOSTIC_LINE_PATTERN.test(inner) ||
+      EXIT0_TEST_HEADER_LINE_PATTERN.test(inner)
+    ) {
+      continue;
+    }
+    if (
+      !QA_VERDICT_KEYWORD_PATTERN.test(inner) &&
+      !QA_VERDICT_KV_COUNT_PATTERN.test(inner)
+    ) {
+      continue;
+    }
+    const cleaned = cleanPassSummaryLine(inner);
+    const formatted = prefix ? `${prefix}${cleaned}` : cleaned;
+    if (!seen.has(formatted)) {
+      seen.add(formatted);
+      uniqueLines.push(formatted);
+    }
+  }
+
+  if (uniqueLines.length === 0) return null;
+
+  let chosen: string[];
+  if (uniqueLines.length <= QA_VERDICT_MAX_LINES) {
+    chosen = uniqueLines;
+  } else {
+    const chosenIndices: number[] = [];
+    const chosenSet = new Set<number>();
+    // Prioritize high-signal verdict/metric lines from the tail (WARN/RED/FAIL/SCORE/VERDICT/SUMMARY)
+    for (let i = uniqueLines.length - 1; i >= 0 && chosenIndices.length < QA_VERDICT_MAX_LINES; i--) {
+      if (QA_HIGH_PRIORITY_VERDICT_PATTERN.test(uniqueLines[i]!)) {
+        chosenIndices.push(i);
+        chosenSet.add(i);
+      }
+    }
+    // Fill any remaining slots with the most recent verdict lines
+    for (let i = uniqueLines.length - 1; i >= 0 && chosenIndices.length < QA_VERDICT_MAX_LINES; i--) {
+      if (!chosenSet.has(i)) {
+        chosenIndices.push(i);
+        chosenSet.add(i);
+      }
+    }
+    chosenIndices.sort((a, b) => a - b);
+    chosen = chosenIndices.map((idx) => uniqueLines[idx]!);
+  }
+
+  if (chosen.length >= 2) {
+    const joined = chosen.join("\n");
+    if (joined.length > QA_VERDICT_MAX_CHARS) {
+      const sepLen = chosen.length - 1;
+      const budgets = computeWaterFillBudgets(
+        chosen.map((line) => line.length),
+        QA_VERDICT_MAX_CHARS - sepLen,
+      );
+      chosen = chosen.map((line, idx) => {
+        const limit = budgets[idx] ?? 0;
+        if (line.length <= limit) return line;
+        if (limit <= 3) return sliceSafeChars(line, limit);
+        return `${sliceSafeChars(line, limit - 3)}...`;
+      });
+    }
+  }
+
+  return chosen;
+}
+
 function summarizePassingOutput(combined: string): {
   kind: "pass-empty" | "pass-summary";
   bodyText: string;
   passBaseText?: string;
   passSignals?: string;
+  isQaVerdict?: boolean;
 } {
   const lines = combined
     .split("\n")
@@ -1311,21 +1452,34 @@ function summarizePassingOutput(combined: string): {
     return { kind: "pass-empty", bodyText: "OK" };
   }
 
-  const finalize = (baseSummary: string): {
+  const finalize = (
+    baseSummary: string,
+    isQaVerdict = false,
+  ): {
     kind: "pass-summary";
     bodyText: string;
     passBaseText?: string;
     passSignals?: string;
+    isQaVerdict?: boolean;
   } => {
-    const signals = extractExitZeroSignals(lines, baseSummary);
+    const signals = extractExitZeroSignals(
+      lines,
+      baseSummary,
+      isQaVerdict ? QA_VERDICT_MAX_CHARS : 240,
+    );
     if (!signals) {
-      return { kind: "pass-summary", bodyText: baseSummary };
+      return {
+        kind: "pass-summary",
+        bodyText: baseSummary,
+        ...(isQaVerdict ? { isQaVerdict: true } : {}),
+      };
     }
     return {
       kind: "pass-summary",
       bodyText: `${baseSummary} [${signals}]`,
       passBaseText: baseSummary,
       passSignals: signals,
+      ...(isQaVerdict ? { isQaVerdict: true } : {}),
     };
   };
 
@@ -1338,6 +1492,15 @@ function summarizePassingOutput(combined: string): {
   }
 
   const candidates = collapseNodeTestSummaryBlocks(nonBannerLines);
+  const hasStandardRunnerSummary = candidates.some((c) => {
+    if (c.isNodeTestSummary) return true;
+    const { inner } = stripMonorepoPrefix(c.text);
+    if (TIMING_BREAKDOWN_LINE_PATTERN.test(inner) || isIndividualTestCaseLine(inner)) {
+      return false;
+    }
+    return STANDARD_RUNNER_SUMMARY_PATTERN.test(cleanPassSummaryLine(inner));
+  });
+
   const summaryEntries = candidates.filter((c) => {
     if (c.isNodeTestSummary) return true;
     const { inner } = stripMonorepoPrefix(c.text);
@@ -1347,6 +1510,16 @@ function summarizePassingOutput(combined: string): {
       SUMMARY_LINE_PATTERN.test(inner)
     );
   });
+
+  // For custom/non-standard scripts emitting structured QA verdicts/metrics,
+  // preserve up to 4 unique compact verdict lines (<= 360 chars) instead of
+  // collapsing everything to a single tail line.
+  if (!hasStandardRunnerSummary) {
+    const qaLines = extractQaVerdictLines(candidates);
+    if (qaLines && (qaLines.length >= 2 || summaryEntries.length === 0)) {
+      return finalize(qaLines.join("\n"), qaLines.length >= 2);
+    }
+  }
 
   if (summaryEntries.length > 0) {
     const last = summaryEntries[summaryEntries.length - 1]!;
@@ -1425,6 +1598,7 @@ export function prepareCompactCommandOutput(
       ...(summarized.passSignals !== undefined
         ? { passSignals: summarized.passSignals }
         : {}),
+      ...(summarized.isQaVerdict ? { isQaVerdict: true } : {}),
       collapsedLines: 0,
       rawLines,
       rawChars,
@@ -1500,7 +1674,7 @@ export function renderPreparedCompactCommandOutput(
   }
 
   if (prepared.kind === "pass-summary") {
-    const cap = Math.min(maxChars, 320);
+    const cap = Math.min(maxChars, prepared.isQaVerdict ? QA_VERDICT_MAX_CHARS : 320);
     if (prepared.bodyText.length <= cap) {
       return {
         text: prepared.bodyText,

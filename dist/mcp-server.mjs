@@ -1663,7 +1663,40 @@ var NONZERO_SKIPPED_PATTERN = /\b([1-9]\d*)\s+(?:skipped|xfailed|todo)\b|^(?:ℹ
 var EXIT0_WARNING_LINE_PATTERN = /(?:^|\s)(?:warning(?:\s+TS\d+|\s*\[[^\]]+\]|\s*:)|WARN(?:\s*:|\s*\[)|DeprecationWarning\s*:|Circular\s+dependency\b)/i;
 var ZERO_WARNINGS_LINE_PATTERN = /\b0\s+warnings?\b|\bno\s+warnings?\b/i;
 var EXIT0_TEST_HEADER_LINE_PATTERN = /^(?:#\s+Subtest:\s|▶\s|===\s+(?:RUN|PAUSE|CONT)\s)/i;
-function extractExitZeroSignals(lines, summaryText) {
+var EXIT0_ANY_WARNING_PATTERN = /(?:\b(?:warn|warns|warning|warnings|deprecationwarning)\b|⚠)/i;
+var QA_VERDICT_MAX_LINES = 4;
+var QA_VERDICT_MAX_CHARS = 360;
+var STANDARD_RUNNER_SUMMARY_PATTERN = /^(?:\[INFO\]\s*)?(?:(?:Test Files|Test Suites|Tests)(?::|\s)\s*\d+\s+(?:passed|failed|skipped|total)\b|\d+\s+(?:passed|failed|skipped|warnings?|errors?)\b[^\r\n]{0,120}\bin\s+\d+(?:\.\d+)?s\b|(?:collected\s+0\s+items|no\s+tests?\s+ran)\b|test\s+result:\s*ok\.|Finished\s+\S{1,80}\s+[^\r\n]{0,120}\bin\s+\d|ok(?:\t|\s+\S{1,120}\s+(?:\d+(?:\.\d+)?s|\(cached\)))|\d+\s+passing(?:\s+\([^)\r\n]{1,32}\))?$|(?:#|ℹ)\s+tests\s+\d+$|(?:[✓✔⚡]\s*)?(?:built\b|build\s+(?:success(?:ful)?|succeeded|completed|finished|done\s+in)\b|compiled\b|done\s+in\b|finished\b|all\s+(?:\d+\s+)?tests?\s+passed\b|\d+\s+tests?\s+passed\b)|found\s+0\s+errors?\b|(?:[✖✕✓✔]\s*)?0\s+problems?\b|0\s+(?:errors?|warnings?)(?:,\s*0\s+(?:errors?|warnings?))?\.?$|total\s+tests?:\s*\d+$|checked\s+\d+\s+files?\s+in\s+\d+(?:\.\d+)?(?:ms|s)\b)/i;
+var COMPILER_DIAGNOSTIC_LINE_PATTERN = /^[^\s:()]{1,240}\.[A-Za-z0-9]{1,6}(?::\d+(?::\d+)?|\(\d+,\d+\)):?\s+(?:warning|error|note)\b/i;
+var QA_VERDICT_KEYWORD_PATTERN = /\b(?:PASS|FAIL|WARN|RED|GREEN|OK|ERRORS?|WARNINGS?|SCORE|VERDICT|SUMMARY|CHECKED|PASSED|FAILED)\b/i;
+var QA_VERDICT_KV_COUNT_PATTERN = /^[A-Za-z][A-Za-z0-9 _./-]{1,30}:\s*(?:\d+(?:\/\d+)?(?:\s*%|\s*[A-Za-z]+)?|(?:PASS|FAIL|WARN|RED|GREEN|OK|YES|NO|TRUE|FALSE)\b)/i;
+var QA_HIGH_PRIORITY_VERDICT_PATTERN = /\b(?:FAIL|FAILED|RED|WARN|WARNINGS?|ERRORS?|SCORE|VERDICT|SUMMARY|CHECKED)\b/i;
+function hasExitZeroWarnings(combined) {
+  if (!combined) return false;
+  const lines = combined.split("\n").map((l) => l.trim()).filter(Boolean);
+  let zeroTestsDetected = false;
+  let positiveTestsPassed = false;
+  for (const line of lines) {
+    const { inner } = stripMonorepoPrefix(line);
+    if (isInvocationBannerLine(inner)) continue;
+    if (EXIT0_TEST_HEADER_LINE_PATTERN.test(inner)) continue;
+    if (isUnambiguousTestPassLine(inner) && !CHECKMARK_SUMMARY_ALLOW_PATTERN.test(inner)) {
+      continue;
+    }
+    if (POSITIVE_TESTS_PASSED_PATTERN.test(inner)) {
+      positiveTestsPassed = true;
+    }
+    if (ZERO_TESTS_RAN_PATTERN.test(inner)) {
+      zeroTestsDetected = true;
+    }
+    const cleaned = stripBenignZeroCounts(inner);
+    if (EXIT0_ANY_WARNING_PATTERN.test(cleaned)) {
+      return true;
+    }
+  }
+  return zeroTestsDetected && !positiveTestsPassed;
+}
+function extractExitZeroSignals(lines, summaryText, visiblePrefixLen = 240) {
   let zeroTestsDetected = false;
   let positiveTestsPassed = false;
   let hiddenSkippedCount = 0;
@@ -1692,7 +1725,7 @@ function extractExitZeroSignals(lines, summaryText) {
       warningLines.push(line);
     }
   }
-  const visibleSummaryPrefix = summaryText.length > 240 ? sliceSafeChars(summaryText, 240) : summaryText;
+  const visibleSummaryPrefix = summaryText.length > visiblePrefixLen ? sliceSafeChars(summaryText, visiblePrefixLen) : summaryText;
   const notes = [];
   if (zeroTestsDetected && !positiveTestsPassed) {
     notes.push("WARNING: 0 tests ran!");
@@ -1708,21 +1741,89 @@ function extractExitZeroSignals(lines, summaryText) {
   }
   return notes.length > 0 ? notes.join("; ") : null;
 }
+function extractQaVerdictLines(candidates) {
+  const uniqueLines = [];
+  const seen = /* @__PURE__ */ new Set();
+  for (const c of candidates) {
+    if (c.isNodeTestSummary) continue;
+    const { prefix, inner } = stripMonorepoPrefix(c.text);
+    if (TIMING_BREAKDOWN_LINE_PATTERN.test(inner) || isIndividualTestCaseLine(inner) || COMPILER_DIAGNOSTIC_LINE_PATTERN.test(inner) || EXIT0_TEST_HEADER_LINE_PATTERN.test(inner)) {
+      continue;
+    }
+    if (!QA_VERDICT_KEYWORD_PATTERN.test(inner) && !QA_VERDICT_KV_COUNT_PATTERN.test(inner)) {
+      continue;
+    }
+    const cleaned = cleanPassSummaryLine(inner);
+    const formatted = prefix ? `${prefix}${cleaned}` : cleaned;
+    if (!seen.has(formatted)) {
+      seen.add(formatted);
+      uniqueLines.push(formatted);
+    }
+  }
+  if (uniqueLines.length === 0) return null;
+  let chosen;
+  if (uniqueLines.length <= QA_VERDICT_MAX_LINES) {
+    chosen = uniqueLines;
+  } else {
+    const chosenIndices = [];
+    const chosenSet = /* @__PURE__ */ new Set();
+    for (let i = uniqueLines.length - 1; i >= 0 && chosenIndices.length < QA_VERDICT_MAX_LINES; i--) {
+      if (QA_HIGH_PRIORITY_VERDICT_PATTERN.test(uniqueLines[i])) {
+        chosenIndices.push(i);
+        chosenSet.add(i);
+      }
+    }
+    for (let i = uniqueLines.length - 1; i >= 0 && chosenIndices.length < QA_VERDICT_MAX_LINES; i--) {
+      if (!chosenSet.has(i)) {
+        chosenIndices.push(i);
+        chosenSet.add(i);
+      }
+    }
+    chosenIndices.sort((a, b) => a - b);
+    chosen = chosenIndices.map((idx) => uniqueLines[idx]);
+  }
+  if (chosen.length >= 2) {
+    const joined = chosen.join("\n");
+    if (joined.length > QA_VERDICT_MAX_CHARS) {
+      const sepLen = chosen.length - 1;
+      const budgets = computeWaterFillBudgets(
+        chosen.map((line) => line.length),
+        QA_VERDICT_MAX_CHARS - sepLen
+      );
+      chosen = chosen.map((line, idx) => {
+        const limit = budgets[idx] ?? 0;
+        if (line.length <= limit) return line;
+        if (limit <= 3) return sliceSafeChars(line, limit);
+        return `${sliceSafeChars(line, limit - 3)}...`;
+      });
+    }
+  }
+  return chosen;
+}
 function summarizePassingOutput(combined) {
   const lines = combined.split("\n").map((l) => l.trim()).filter(Boolean);
   if (lines.length === 0) {
     return { kind: "pass-empty", bodyText: "OK" };
   }
-  const finalize = (baseSummary) => {
-    const signals = extractExitZeroSignals(lines, baseSummary);
+  const finalize = (baseSummary, isQaVerdict = false) => {
+    const signals = extractExitZeroSignals(
+      lines,
+      baseSummary,
+      isQaVerdict ? QA_VERDICT_MAX_CHARS : 240
+    );
     if (!signals) {
-      return { kind: "pass-summary", bodyText: baseSummary };
+      return {
+        kind: "pass-summary",
+        bodyText: baseSummary,
+        ...isQaVerdict ? { isQaVerdict: true } : {}
+      };
     }
     return {
       kind: "pass-summary",
       bodyText: `${baseSummary} [${signals}]`,
       passBaseText: baseSummary,
-      passSignals: signals
+      passSignals: signals,
+      ...isQaVerdict ? { isQaVerdict: true } : {}
     };
   };
   const nonBannerLines = lines.filter(
@@ -1733,11 +1834,25 @@ function summarizePassingOutput(combined) {
     return finalize(picked2.join(" | "));
   }
   const candidates = collapseNodeTestSummaryBlocks(nonBannerLines);
+  const hasStandardRunnerSummary = candidates.some((c) => {
+    if (c.isNodeTestSummary) return true;
+    const { inner } = stripMonorepoPrefix(c.text);
+    if (TIMING_BREAKDOWN_LINE_PATTERN.test(inner) || isIndividualTestCaseLine(inner)) {
+      return false;
+    }
+    return STANDARD_RUNNER_SUMMARY_PATTERN.test(cleanPassSummaryLine(inner));
+  });
   const summaryEntries = candidates.filter((c) => {
     if (c.isNodeTestSummary) return true;
     const { inner } = stripMonorepoPrefix(c.text);
     return !TIMING_BREAKDOWN_LINE_PATTERN.test(inner) && !isIndividualTestCaseLine(inner) && SUMMARY_LINE_PATTERN.test(inner);
   });
+  if (!hasStandardRunnerSummary) {
+    const qaLines = extractQaVerdictLines(candidates);
+    if (qaLines && (qaLines.length >= 2 || summaryEntries.length === 0)) {
+      return finalize(qaLines.join("\n"), qaLines.length >= 2);
+    }
+  }
   if (summaryEntries.length > 0) {
     const last = summaryEntries[summaryEntries.length - 1];
     if (last.isNodeTestSummary) {
@@ -1798,6 +1913,7 @@ ${tail}` : "TIMED OUT (no output)",
       bodyText: summarized.bodyText,
       ...summarized.passBaseText !== void 0 ? { passBaseText: summarized.passBaseText } : {},
       ...summarized.passSignals !== void 0 ? { passSignals: summarized.passSignals } : {},
+      ...summarized.isQaVerdict ? { isQaVerdict: true } : {},
       collapsedLines: 0,
       rawLines,
       rawChars
@@ -1859,7 +1975,7 @@ function renderPreparedCompactCommandOutput(prepared, maxChars) {
     };
   }
   if (prepared.kind === "pass-summary") {
-    const cap = Math.min(maxChars, 320);
+    const cap = Math.min(maxChars, prepared.isQaVerdict ? QA_VERDICT_MAX_CHARS : 320);
     if (prepared.bodyText.length <= cap) {
       return {
         text: prepared.bodyText,
@@ -20575,8 +20691,244 @@ async function mapWithConcurrency(items, concurrency, worker) {
   await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
   return results;
 }
+var DIRECT_TEST_LINT_BINARIES = /* @__PURE__ */ new Set([
+  "vitest",
+  "jest",
+  "pytest",
+  "tsc",
+  "vue-tsc",
+  "eslint",
+  "biome",
+  "mocha",
+  "oxlint",
+  "ruff",
+  "mypy",
+  "golangci-lint",
+  "stylelint"
+]);
+var STANDARD_NPM_SCRIPT_RE = /^(?:test|check|lint|typecheck|type-check|tsc|build)(?::[\w.-]+)?$/i;
+var ENV_ASSIGN_TOKEN_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
+function splitTopLevelShellSegments(command) {
+  const segments = [];
+  let cur = "";
+  let quote = null;
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i];
+    if (quote) {
+      cur += ch;
+      if (ch === "\\" && quote === '"' && i + 1 < command.length) {
+        const next = command[i + 1];
+        if (next === '"' || next === "\\") {
+          cur += command[++i];
+        }
+      } else if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      cur += ch;
+      continue;
+    }
+    if (ch === ";" || ch === "\n") {
+      if (cur.trim()) segments.push(cur.trim());
+      cur = "";
+      continue;
+    }
+    if (ch === "&" && command[i + 1] === "&") {
+      if (cur.trim()) segments.push(cur.trim());
+      cur = "";
+      i++;
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur.trim()) segments.push(cur.trim());
+  return segments;
+}
+function tokenizeShellSegment(segment) {
+  const tokens = [];
+  let cur = "";
+  let inToken = false;
+  let quote = null;
+  for (let i = 0; i < segment.length; i++) {
+    const ch = segment[i];
+    if (quote) {
+      if (ch === "\\" && quote === '"' && i + 1 < segment.length) {
+        const next = segment[i + 1];
+        if (next === '"' || next === "\\") {
+          cur += segment[++i];
+        } else {
+          cur += ch;
+        }
+      } else if (ch === quote) {
+        quote = null;
+      } else {
+        cur += ch;
+      }
+      inToken = true;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      inToken = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (inToken) {
+        tokens.push(cur);
+        cur = "";
+        inToken = false;
+      }
+      continue;
+    }
+    cur += ch;
+    inToken = true;
+  }
+  if (inToken) tokens.push(cur);
+  return tokens;
+}
+function normalizeBinaryBase(token) {
+  const slashIdx = Math.max(token.lastIndexOf("/"), token.lastIndexOf("\\"));
+  const base = (slashIdx === -1 ? token : token.slice(slashIdx + 1)).toLowerCase();
+  return base.replace(/\.(?:exe|cmd|bat|ps1)$/, "");
+}
+function isPureSetupSegment(tokens) {
+  if (tokens.length === 0) return true;
+  const first = normalizeBinaryBase(tokens[0]);
+  if (first === "cd" || first === "pushd" || first === "set" || first === "export") {
+    return true;
+  }
+  return tokens.every((t) => ENV_ASSIGN_TOKEN_RE.test(t));
+}
+function isStandardTestLintSegment(tokens) {
+  let i = 0;
+  while (i < tokens.length) {
+    const t = tokens[i];
+    if (t === "&" || ENV_ASSIGN_TOKEN_RE.test(t)) {
+      i++;
+      continue;
+    }
+    const base = normalizeBinaryBase(t);
+    if (base === "env" || base === "cross-env") {
+      i++;
+      continue;
+    }
+    break;
+  }
+  if (i >= tokens.length) return false;
+  const bin = normalizeBinaryBase(tokens[i]);
+  if (bin === "npx" || bin === "pnpx" || bin === "bunx") {
+    i++;
+    while (i < tokens.length && tokens[i].startsWith("-")) {
+      const flag = tokens[i];
+      i++;
+      if ((flag === "-p" || flag === "--package" || flag === "-c" || flag === "--call") && i < tokens.length) {
+        i++;
+      }
+    }
+    if (i >= tokens.length) return false;
+    return isStandardTestLintSegment(tokens.slice(i));
+  }
+  if ((bin === "uv" || bin === "poetry" || bin === "pipenv") && tokens[i + 1]?.toLowerCase() === "run") {
+    i += 2;
+    while (i < tokens.length && tokens[i].startsWith("-")) i++;
+    if (i >= tokens.length) return false;
+    return isStandardTestLintSegment(tokens.slice(i));
+  }
+  if (DIRECT_TEST_LINT_BINARIES.has(bin)) {
+    return true;
+  }
+  if (bin === "node") {
+    for (let j = i + 1; j < tokens.length; j++) {
+      const tok = tokens[j];
+      if (tok === "--test" || tok.startsWith("--test=")) return true;
+      if (tok === "-e" || tok === "--eval" || tok === "-p" || tok === "--print") {
+        return false;
+      }
+      if (!tok.startsWith("-")) {
+        return false;
+      }
+      if (tok === "-r" || tok === "--require" || tok === "--import" || tok === "--loader" || tok === "--conditions" || tok === "-C" || tok === "--test-reporter" || tok === "--test-name-pattern") {
+        j++;
+      }
+    }
+    return false;
+  }
+  if (bin === "cargo") {
+    let j = i + 1;
+    while (j < tokens.length && (tokens[j].startsWith("+") || tokens[j].startsWith("-"))) {
+      j++;
+    }
+    const sub = tokens[j]?.toLowerCase();
+    return sub === "test" || sub === "check" || sub === "clippy" || sub === "build";
+  }
+  if (bin === "go") {
+    const sub = tokens[i + 1]?.toLowerCase();
+    return sub === "test" || sub === "vet";
+  }
+  if (bin === "python" || bin === "python3" || bin === "py") {
+    for (let j = i + 1; j < tokens.length; j++) {
+      const tok = tokens[j];
+      if (tok === "-m" && j + 1 < tokens.length) {
+        const mod = tokens[j + 1].toLowerCase();
+        return mod === "pytest" || mod === "mypy" || mod === "ruff" || mod === "unittest";
+      }
+      if (!tok.startsWith("-")) return false;
+    }
+    return false;
+  }
+  if (bin === "npm" || bin === "pnpm" || bin === "yarn" || bin === "bun") {
+    let j = i + 1;
+    while (j < tokens.length && tokens[j].startsWith("-")) {
+      const flag = tokens[j];
+      j++;
+      if ((flag === "--prefix" || flag === "-C" || flag === "--dir" || flag === "--filter" || flag === "-F" || flag === "--workspace" || flag === "-w") && j < tokens.length) {
+        j++;
+      }
+    }
+    if (j >= tokens.length) return false;
+    const sub = tokens[j].toLowerCase();
+    if (sub === "exec") {
+      j++;
+      if (tokens[j] === "--") j++;
+      if (j >= tokens.length) return false;
+      return isStandardTestLintSegment(tokens.slice(j));
+    }
+    if (sub === "run" || sub === "run-script") {
+      const scriptName = tokens[j + 1];
+      return scriptName !== void 0 && STANDARD_NPM_SCRIPT_RE.test(scriptName);
+    }
+    if (sub === "t") return true;
+    return STANDARD_NPM_SCRIPT_RE.test(sub);
+  }
+  return false;
+}
+function isStandardTestLintCommand(command) {
+  const segments = splitTopLevelShellSegments(command);
+  let executableSegments = 0;
+  for (const seg of segments) {
+    const tokens = tokenizeShellSegment(seg);
+    if (isPureSetupSegment(tokens)) continue;
+    executableSegments++;
+    if (!isStandardTestLintSegment(tokens)) {
+      return false;
+    }
+  }
+  return executableSegments > 0;
+}
+function formatPassEntryBlock(header, cmdTag, body) {
+  const prefix = cmdTag ? `${header} (\`${cmdTag}\`)` : header;
+  if (!body.includes("\n")) {
+    return `${prefix}: ${body}`;
+  }
+  const indented = body.split("\n").map((line) => `  ${line}`).join("\n");
+  return `${prefix}:
+${indented}`;
+}
 function shrinkPassBlocks(passEntries, passPoolChars, passPoolBytes, blocks) {
-  const noCmds = passEntries.map((p) => `${p.compactHeader}: ${p.body}`);
+  const noCmds = passEntries.map((p) => formatPassEntryBlock(p.compactHeader, null, p.body));
   const totalNoCmdChars = noCmds.reduce((sum, s) => sum + s.length, 0);
   const totalNoCmdBytes = noCmds.reduce(
     (sum, s) => sum + Buffer.byteLength(s, "utf8"),
@@ -20630,11 +20982,12 @@ function shrinkPassBlocks(passEntries, passPoolChars, passPoolBytes, blocks) {
       const bodyCharsAvail = shareChars - p.compactHeader.length - 2;
       const bodyBytesAvail = shareBytes - hdrBytes - 2;
       if (bodyCharsAvail >= 8 && bodyBytesAvail >= 8) {
+        const flatBody = p.body.includes("\n") ? p.body.replace(/\n+/g, " | ") : p.body;
         const tag = p.signalTag;
         const tagBytes = tag ? Buffer.byteLength(tag, "utf8") : 0;
         const suffixWithSpace = tag ? ` ${tag}` : "";
-        if (tag && p.body.endsWith(suffixWithSpace) && bodyCharsAvail >= tag.length + 12 && bodyBytesAvail >= tagBytes + 12) {
-          const baseBody = p.body.slice(0, p.body.length - suffixWithSpace.length);
+        if (tag && flatBody.endsWith(suffixWithSpace) && bodyCharsAvail >= tag.length + 12 && bodyBytesAvail >= tagBytes + 12) {
+          const baseBody = flatBody.slice(0, flatBody.length - suffixWithSpace.length);
           const baseCharsAvail = bodyCharsAvail - suffixWithSpace.length;
           const baseBytesAvail = bodyBytesAvail - tagBytes - 1;
           const trimmedBase = sliceUtf8Bytes(
@@ -20644,7 +20997,7 @@ function shrinkPassBlocks(passEntries, passPoolChars, passPoolBytes, blocks) {
           shrunk = trimmedBase.length > 0 ? `${p.compactHeader}: ${trimmedBase}... ${tag}` : `${p.compactHeader}: ${tag}`;
         } else {
           const trimmedBody = sliceUtf8Bytes(
-            sliceSafeChars(p.body, bodyCharsAvail - 3),
+            sliceSafeChars(flatBody, bodyCharsAvail - 3),
             bodyBytesAvail - 3
           );
           shrunk = trimmedBody.length > 0 ? `${p.compactHeader}: ${trimmedBody}...` : p.compactHeader;
@@ -21021,15 +21374,36 @@ $ ${echoCmd}
     const rawBody = hints.length > 0 ? `${baseBody}
 ${hints.join("\n")}` : baseBody;
     const fullBlock = `${fullPrefix}${rawBody}`;
+    let foldedPassBlock;
+    if (passed && isStandardTestLintCommand(spec.command) && !hasExitZeroWarnings(combined)) {
+      const preparedPass = prepareCompactCommandOutput({
+        stdout: result.stdout,
+        stderr: result.stderr,
+        exitCode: result.exitCode,
+        timedOut: result.timedOut,
+        error: result.error
+      });
+      const meta = renderPreparedCompactCommandOutput(preparedPass, 300);
+      const oneLineSummary = meta.text.replace(/\n+/g, " | ");
+      const compactHeader = `- [PASS ${result.durationMs}ms] ${spec.name}`;
+      const safePassCmd = capCmdDisplay(sanitizeOneLineCmd(spec.command), 120, 120);
+      const candidate = `${compactHeader} (\`${safePassCmd}\`): ${oneLineSummary}`;
+      if (candidate.length < fullBlock.length || Buffer.byteLength(candidate, "utf8") < Buffer.byteLength(fullBlock, "utf8")) {
+        foldedPassBlock = candidate;
+      }
+    }
     return {
       notRun: false,
       isFailFastStop: false,
+      isAutoFoldedPass: false,
+      passed,
       spec,
       echoCmd,
       headerLine,
       fullPrefix,
       rawBody,
       fullBlock,
+      ...foldedPassBlock !== void 0 ? { foldedPassBlock } : {},
       charSize: fullBlock.length,
       byteSize: Buffer.byteLength(fullBlock, "utf8")
     };
@@ -21081,10 +21455,11 @@ ${hints.join("\n")}` : baseBody;
           timedOut: result.timedOut,
           error: result.error
         });
-        const meta = renderPreparedCompactCommandOutput(preparedPass, 300);
+        const passCharCap = preparedPass.isQaVerdict ? 360 : 300;
+        const meta = renderPreparedCompactCommandOutput(preparedPass, passCharCap);
         const compactHeader = `- [PASS ${result.durationMs}ms] ${spec.name}`;
         const safePassCmd = capCmdDisplay(sanitizeOneLineCmd(spec.command), 120, 120);
-        const fullBlock = `${compactHeader} (\`${safePassCmd}\`): ${meta.text}`;
+        const fullBlock = formatPassEntryBlock(compactHeader, safePassCmd, meta.text);
         const signalTag = preparedPass.passSignals && meta.text.endsWith(`[${preparedPass.passSignals}]`) ? `[${preparedPass.passSignals}]` : void 0;
         compactPassPrepared.push({
           index: i,
@@ -21149,6 +21524,10 @@ ${hints.join("\n")}` } : rawPrepared;
     const availBytes = Math.max(0, bodyByteBudget - totalSepBytes);
     let truncated = false;
     let fullModeTruncated = false;
+    let effectiveSummaryHeader = summaryHeader;
+    let effectiveBodyBudget = bodyBudget;
+    let effectiveBodyByteBudget = bodyByteBudget;
+    let hasUnfoldedPassingOutputInFullMode = hasPassingOutputInFullMode;
     let blocks;
     const failRendered = [];
     if (outputMode === "full" && fullPreparedEntries) {
@@ -21167,7 +21546,7 @@ ${hints.join("\n")}` } : rawPrepared;
       const initialRawChars = initialRawEntries.reduce((sum, e) => sum + e.charSize, 0);
       const initialRawBytes = initialRawEntries.reduce((sum, e) => sum + e.byteSize, 0);
       const needsFailFastCollapse = initialRawChars > availChars || initialRawBytes > availBytes;
-      const rawEntries = needsFailFastCollapse ? initialRawEntries.map((entry) => {
+      const afterFailFastEntries = needsFailFastCollapse ? initialRawEntries.map((entry) => {
         if (!entry.notRun && entry.isFailFastStop) {
           const compactLine = `${entry.headerLine}: ${entry.rawBody}`;
           if (compactLine !== entry.fullBlock) {
@@ -21182,19 +21561,53 @@ ${hints.join("\n")}` } : rawPrepared;
         }
         return entry;
       }) : initialRawEntries;
+      const afterFailFastChars = afterFailFastEntries.reduce((sum, e) => sum + e.charSize, 0);
+      const afterFailFastBytes = afterFailFastEntries.reduce((sum, e) => sum + e.byteSize, 0);
+      const overflowsFullBudget = afterFailFastChars > availChars || afterFailFastBytes > availBytes;
+      let autoFoldedCount = 0;
+      const rawEntries = overflowsFullBudget && outcomes.length >= 2 ? afterFailFastEntries.map((entry) => {
+        if (!entry.notRun && !entry.isFailFastStop && entry.foldedPassBlock !== void 0) {
+          autoFoldedCount++;
+          return {
+            ...entry,
+            isAutoFoldedPass: true,
+            fullBlock: entry.foldedPassBlock,
+            charSize: entry.foldedPassBlock.length,
+            byteSize: Buffer.byteLength(entry.foldedPassBlock, "utf8")
+          };
+        }
+        return entry;
+      }) : afterFailFastEntries;
+      let effectiveAvailChars = availChars;
+      let effectiveAvailBytes = availBytes;
+      if (autoFoldedCount > 0) {
+        truncated = true;
+        const autoFoldNote = `[full-mode auto-folded ${autoFoldedCount} passing warning-free test/lint command(s) to preserve remaining output]`;
+        const noteAddChars = 1 + autoFoldNote.length;
+        const noteAddBytes = 1 + Buffer.byteLength(autoFoldNote, "utf8");
+        effectiveSummaryHeader = `${summaryHeader}
+${autoFoldNote}`;
+        effectiveBodyBudget = Math.max(0, bodyBudget - noteAddChars);
+        effectiveBodyByteBudget = Math.max(0, bodyByteBudget - noteAddBytes);
+        effectiveAvailChars = Math.max(0, availChars - noteAddChars);
+        effectiveAvailBytes = Math.max(0, availBytes - noteAddBytes);
+        hasUnfoldedPassingOutputInFullMode = rawEntries.some(
+          (entry) => !entry.notRun && !entry.isFailFastStop && entry.passed && !entry.isAutoFoldedPass && entry.rawBody !== "(no output)"
+        );
+      }
       const totalRawFullChars = rawEntries.reduce((sum, e) => sum + e.charSize, 0);
       const totalRawFullBytes = rawEntries.reduce((sum, e) => sum + e.byteSize, 0);
-      const willTruncateFull = totalRawFullChars > availChars || totalRawFullBytes > availBytes;
-      const canReserveFullTip = willTruncateFull && hasPassingOutputInFullMode && bodyBudget >= 400 + fullModeTip.length && bodyByteBudget >= 400 + fullModeTipBytes;
+      const willTruncateFull = totalRawFullChars > effectiveAvailChars || totalRawFullBytes > effectiveAvailBytes;
+      const canReserveFullTip = willTruncateFull && hasUnfoldedPassingOutputInFullMode && effectiveBodyBudget >= 400 + fullModeTip.length && effectiveBodyByteBudget >= 400 + fullModeTipBytes;
       const reserveTipChars = canReserveFullTip ? fullModeTip.length : 0;
       const reserveTipBytes = canReserveFullTip ? fullModeTipBytes : 0;
       const fullCharBudgets = computeWaterFillBudgets(
         rawEntries.map((e) => e.charSize),
-        Math.max(0, availChars - reserveTipChars)
+        Math.max(0, effectiveAvailChars - reserveTipChars)
       );
       const fullByteBudgets = computeWaterFillBudgets(
         rawEntries.map((e) => e.byteSize),
-        Math.max(0, availBytes - reserveTipBytes)
+        Math.max(0, effectiveAvailBytes - reserveTipBytes)
       );
       blocks = rawEntries.map((entry, idx) => {
         if (entry.notRun) return entry.block;
@@ -21211,6 +21624,9 @@ ${hints.join("\n")}` } : rawPrepared;
             return compactLine;
           }
           return sliceUtf8Bytes(sliceSafeChars(compactLine, charShare), byteShare);
+        }
+        if (entry.isAutoFoldedPass) {
+          return sliceUtf8Bytes(sliceSafeChars(entry.fullBlock, charShare), byteShare);
         }
         const prefix = formatCmdHeaderPrefix(
           entry.headerLine,
@@ -21404,21 +21820,21 @@ ${hints.join("\n")}` } : rawPrepared;
         if (passShrink.truncated) truncated = true;
       }
     }
-    const appendFullTip = outputMode === "full" && fullModeTruncated && hasPassingOutputInFullMode && bodyBudget >= 400 + fullModeTip.length && bodyByteBudget >= 400 + fullModeTipBytes;
+    const appendFullTip = outputMode === "full" && fullModeTruncated && hasUnfoldedPassingOutputInFullMode && effectiveBodyBudget >= 400 + fullModeTip.length && effectiveBodyByteBudget >= 400 + fullModeTipBytes;
     const nonEmptyBlocks = blocks.filter((b) => b.length > 0);
     const rawJoined = nonEmptyBlocks.join(separator);
     const fittedBlocks = fitSectionsToByteBudget(
       nonEmptyBlocks,
-      appendFullTip ? Math.max(0, bodyBudget - fullModeTip.length) : bodyBudget,
-      appendFullTip ? Math.max(0, bodyByteBudget - fullModeTipBytes) : bodyByteBudget,
+      appendFullTip ? Math.max(0, effectiveBodyBudget - fullModeTip.length) : effectiveBodyBudget,
+      appendFullTip ? Math.max(0, effectiveBodyByteBudget - fullModeTipBytes) : effectiveBodyByteBudget,
       separator,
       "head-tail"
     );
     if (fittedBlocks !== rawJoined) truncated = true;
-    let assembled = `${summaryHeader}${separator}${fittedBlocks}`;
+    let assembled = `${effectiveSummaryHeader}${separator}${fittedBlocks}`;
     if (appendFullTip && assembled.length + fullModeTip.length <= targetMaxChars && Buffer.byteLength(assembled, "utf8") + fullModeTipBytes <= targetMaxBytes) {
       assembled = `${assembled}${fullModeTip}`;
-    } else if (cleanUsageTip !== null && !truncated && bodyBudget >= 400 + cleanUsageTip.length && bodyByteBudget >= 400 + cleanTipBytes && assembled.length + cleanUsageTip.length <= targetMaxChars && Buffer.byteLength(assembled, "utf8") + cleanTipBytes <= targetMaxBytes) {
+    } else if (cleanUsageTip !== null && !truncated && effectiveBodyBudget >= 400 + cleanUsageTip.length && effectiveBodyByteBudget >= 400 + cleanTipBytes && assembled.length + cleanUsageTip.length <= targetMaxChars && Buffer.byteLength(assembled, "utf8") + cleanTipBytes <= targetMaxBytes) {
       assembled = `${assembled}${cleanUsageTip}`;
     }
     let text = truncateWithNotice(assembled, targetMaxChars);
@@ -21439,8 +21855,8 @@ ${hints.join("\n")}` } : rawPrepared;
     return {
       text,
       truncated,
-      bodyBudget,
-      bodyByteBudget,
+      bodyBudget: effectiveBodyBudget,
+      bodyByteBudget: effectiveBodyByteBudget,
       hydrateState: outputMode !== "full" && failRendered.length > 0 && fittedBlocks === rawJoined && text === assembled ? { blocks, failRendered, targetMaxChars, targetMaxBytes } : null
     };
   };

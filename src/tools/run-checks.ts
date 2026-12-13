@@ -23,6 +23,7 @@ import {
   computeWaterFillBudgets,
   fitSectionsToByteBudget,
   formatExitFailureLabel,
+  hasExitZeroWarnings,
   normalizeTerminalOutput,
   prepareCompactCommandOutput,
   renderPreparedCompactCommandOutput,
@@ -91,6 +92,294 @@ async function mapWithConcurrency<T, R>(
   return results;
 }
 
+const DIRECT_TEST_LINT_BINARIES = new Set([
+  "vitest",
+  "jest",
+  "pytest",
+  "tsc",
+  "vue-tsc",
+  "eslint",
+  "biome",
+  "mocha",
+  "oxlint",
+  "ruff",
+  "mypy",
+  "golangci-lint",
+  "stylelint",
+]);
+
+const STANDARD_NPM_SCRIPT_RE =
+  /^(?:test|check|lint|typecheck|type-check|tsc|build)(?::[\w.-]+)?$/i;
+
+const ENV_ASSIGN_TOKEN_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
+
+function splitTopLevelShellSegments(command: string): string[] {
+  const segments: string[] = [];
+  let cur = "";
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i]!;
+    if (quote) {
+      cur += ch;
+      if (ch === "\\" && quote === '"' && i + 1 < command.length) {
+        const next = command[i + 1]!;
+        if (next === '"' || next === "\\") {
+          cur += command[++i]!;
+        }
+      } else if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      cur += ch;
+      continue;
+    }
+    if (ch === ";" || ch === "\n") {
+      if (cur.trim()) segments.push(cur.trim());
+      cur = "";
+      continue;
+    }
+    if (ch === "&" && command[i + 1] === "&") {
+      if (cur.trim()) segments.push(cur.trim());
+      cur = "";
+      i++;
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur.trim()) segments.push(cur.trim());
+  return segments;
+}
+
+function tokenizeShellSegment(segment: string): string[] {
+  const tokens: string[] = [];
+  let cur = "";
+  let inToken = false;
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < segment.length; i++) {
+    const ch = segment[i]!;
+    if (quote) {
+      if (ch === "\\" && quote === '"' && i + 1 < segment.length) {
+        const next = segment[i + 1]!;
+        if (next === '"' || next === "\\") {
+          cur += segment[++i]!;
+        } else {
+          cur += ch;
+        }
+      } else if (ch === quote) {
+        quote = null;
+      } else {
+        cur += ch;
+      }
+      inToken = true;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      inToken = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (inToken) {
+        tokens.push(cur);
+        cur = "";
+        inToken = false;
+      }
+      continue;
+    }
+    cur += ch;
+    inToken = true;
+  }
+  if (inToken) tokens.push(cur);
+  return tokens;
+}
+
+function normalizeBinaryBase(token: string): string {
+  const slashIdx = Math.max(token.lastIndexOf("/"), token.lastIndexOf("\\"));
+  const base = (slashIdx === -1 ? token : token.slice(slashIdx + 1)).toLowerCase();
+  return base.replace(/\.(?:exe|cmd|bat|ps1)$/, "");
+}
+
+function isPureSetupSegment(tokens: string[]): boolean {
+  if (tokens.length === 0) return true;
+  const first = normalizeBinaryBase(tokens[0]!);
+  if (first === "cd" || first === "pushd" || first === "set" || first === "export") {
+    return true;
+  }
+  return tokens.every((t) => ENV_ASSIGN_TOKEN_RE.test(t));
+}
+
+function isStandardTestLintSegment(tokens: string[]): boolean {
+  let i = 0;
+  // Skip leading PowerShell call operator `&`, `env`/`cross-env`, and `KEY=VAL` assignments
+  while (i < tokens.length) {
+    const t = tokens[i]!;
+    if (t === "&" || ENV_ASSIGN_TOKEN_RE.test(t)) {
+      i++;
+      continue;
+    }
+    const base = normalizeBinaryBase(t);
+    if (base === "env" || base === "cross-env") {
+      i++;
+      continue;
+    }
+    break;
+  }
+  if (i >= tokens.length) return false;
+
+  const bin = normalizeBinaryBase(tokens[i]!);
+
+  // `npx`, `pnpx`, `bunx` wrappers -> inspect first non-flag wrapped binary
+  if (bin === "npx" || bin === "pnpx" || bin === "bunx") {
+    i++;
+    while (i < tokens.length && tokens[i]!.startsWith("-")) {
+      const flag = tokens[i]!;
+      i++;
+      if ((flag === "-p" || flag === "--package" || flag === "-c" || flag === "--call") && i < tokens.length) {
+        i++;
+      }
+    }
+    if (i >= tokens.length) return false;
+    return isStandardTestLintSegment(tokens.slice(i));
+  }
+
+  // `uv run` / `poetry run` / `pipenv run`
+  if ((bin === "uv" || bin === "poetry" || bin === "pipenv") && tokens[i + 1]?.toLowerCase() === "run") {
+    i += 2;
+    while (i < tokens.length && tokens[i]!.startsWith("-")) i++;
+    if (i >= tokens.length) return false;
+    return isStandardTestLintSegment(tokens.slice(i));
+  }
+
+  if (DIRECT_TEST_LINT_BINARIES.has(bin)) {
+    return true;
+  }
+
+  if (bin === "node") {
+    for (let j = i + 1; j < tokens.length; j++) {
+      const tok = tokens[j]!;
+      if (tok === "--test" || tok.startsWith("--test=")) return true;
+      if (tok === "-e" || tok === "--eval" || tok === "-p" || tok === "--print") {
+        return false;
+      }
+      if (!tok.startsWith("-")) {
+        // Reached positional script path before seeing --test
+        return false;
+      }
+      // Skip value for known value-taking node flags
+      if (
+        tok === "-r" ||
+        tok === "--require" ||
+        tok === "--import" ||
+        tok === "--loader" ||
+        tok === "--conditions" ||
+        tok === "-C" ||
+        tok === "--test-reporter" ||
+        tok === "--test-name-pattern"
+      ) {
+        j++;
+      }
+    }
+    return false;
+  }
+
+  if (bin === "cargo") {
+    let j = i + 1;
+    // Optional rustup toolchain (`+nightly`) or global flags before subcommand
+    while (j < tokens.length && (tokens[j]!.startsWith("+") || tokens[j]!.startsWith("-"))) {
+      j++;
+    }
+    const sub = tokens[j]?.toLowerCase();
+    return sub === "test" || sub === "check" || sub === "clippy" || sub === "build";
+  }
+
+  if (bin === "go") {
+    const sub = tokens[i + 1]?.toLowerCase();
+    return sub === "test" || sub === "vet";
+  }
+
+  if (bin === "python" || bin === "python3" || bin === "py") {
+    for (let j = i + 1; j < tokens.length; j++) {
+      const tok = tokens[j]!;
+      if (tok === "-m" && j + 1 < tokens.length) {
+        const mod = tokens[j + 1]!.toLowerCase();
+        return mod === "pytest" || mod === "mypy" || mod === "ruff" || mod === "unittest";
+      }
+      if (!tok.startsWith("-")) return false;
+    }
+    return false;
+  }
+
+  if (bin === "npm" || bin === "pnpm" || bin === "yarn" || bin === "bun") {
+    let j = i + 1;
+    while (j < tokens.length && tokens[j]!.startsWith("-")) {
+      const flag = tokens[j]!;
+      j++;
+      if (
+        (flag === "--prefix" ||
+          flag === "-C" ||
+          flag === "--dir" ||
+          flag === "--filter" ||
+          flag === "-F" ||
+          flag === "--workspace" ||
+          flag === "-w") &&
+        j < tokens.length
+      ) {
+        j++;
+      }
+    }
+    if (j >= tokens.length) return false;
+    const sub = tokens[j]!.toLowerCase();
+    if (sub === "exec") {
+      j++;
+      if (tokens[j] === "--") j++;
+      if (j >= tokens.length) return false;
+      return isStandardTestLintSegment(tokens.slice(j));
+    }
+    if (sub === "run" || sub === "run-script") {
+      const scriptName = tokens[j + 1];
+      return scriptName !== undefined && STANDARD_NPM_SCRIPT_RE.test(scriptName);
+    }
+    if (sub === "t") return true;
+    return STANDARD_NPM_SCRIPT_RE.test(sub);
+  }
+
+  return false;
+}
+
+/**
+ * Identifies standard build/test/lint/typecheck commands eligible for
+ * warning-free auto-folding on overflow in `outputMode: "full"`.
+ * Returns false for custom QA scripts (e.g. `node scripts/qa.mjs`, `node -e ...`).
+ */
+export function isStandardTestLintCommand(command: string): boolean {
+  const segments = splitTopLevelShellSegments(command);
+  let executableSegments = 0;
+  for (const seg of segments) {
+    const tokens = tokenizeShellSegment(seg);
+    if (isPureSetupSegment(tokens)) continue;
+    executableSegments++;
+    if (!isStandardTestLintSegment(tokens)) {
+      return false;
+    }
+  }
+  return executableSegments > 0;
+}
+
+function formatPassEntryBlock(header: string, cmdTag: string | null, body: string): string {
+  const prefix = cmdTag ? `${header} (\`${cmdTag}\`)` : header;
+  if (!body.includes("\n")) {
+    return `${prefix}: ${body}`;
+  }
+  const indented = body
+    .split("\n")
+    .map((line) => `  ${line}`)
+    .join("\n");
+  return `${prefix}:\n${indented}`;
+}
+
 interface CompactPassEntry {
   index: number;
   compactHeader: string;
@@ -111,7 +400,7 @@ function shrinkPassBlocks(
   passPoolBytes: number,
   blocks: string[],
 ): { passChars: number; passBytes: number; truncated: boolean } {
-  const noCmds = passEntries.map((p) => `${p.compactHeader}: ${p.body}`);
+  const noCmds = passEntries.map((p) => formatPassEntryBlock(p.compactHeader, null, p.body));
   const totalNoCmdChars = noCmds.reduce((sum, s) => sum + s.length, 0);
   const totalNoCmdBytes = noCmds.reduce(
     (sum, s) => sum + Buffer.byteLength(s, "utf8"),
@@ -176,16 +465,17 @@ function shrinkPassBlocks(
       const bodyCharsAvail = shareChars - p.compactHeader.length - 2;
       const bodyBytesAvail = shareBytes - hdrBytes - 2;
       if (bodyCharsAvail >= 8 && bodyBytesAvail >= 8) {
+        const flatBody = p.body.includes("\n") ? p.body.replace(/\n+/g, " | ") : p.body;
         const tag = p.signalTag;
         const tagBytes = tag ? Buffer.byteLength(tag, "utf8") : 0;
         const suffixWithSpace = tag ? ` ${tag}` : "";
         if (
           tag &&
-          p.body.endsWith(suffixWithSpace) &&
+          flatBody.endsWith(suffixWithSpace) &&
           bodyCharsAvail >= tag.length + 12 &&
           bodyBytesAvail >= tagBytes + 12
         ) {
-          const baseBody = p.body.slice(0, p.body.length - suffixWithSpace.length);
+          const baseBody = flatBody.slice(0, flatBody.length - suffixWithSpace.length);
           const baseCharsAvail = bodyCharsAvail - suffixWithSpace.length;
           const baseBytesAvail = bodyBytesAvail - tagBytes - 1;
           const trimmedBase = sliceUtf8Bytes(
@@ -198,7 +488,7 @@ function shrinkPassBlocks(
               : `${p.compactHeader}: ${tag}`;
         } else {
           const trimmedBody = sliceUtf8Bytes(
-            sliceSafeChars(p.body, bodyCharsAvail - 3),
+            sliceSafeChars(flatBody, bodyCharsAvail - 3),
             bodyBytesAvail - 3,
           );
           shrunk =
@@ -658,15 +948,43 @@ export async function runChecks(
           const hints = [watchHint, sqHint].filter(Boolean);
           const rawBody = hints.length > 0 ? `${baseBody}\n${hints.join("\n")}` : baseBody;
           const fullBlock = `${fullPrefix}${rawBody}`;
+          let foldedPassBlock: string | undefined;
+          if (
+            passed &&
+            isStandardTestLintCommand(spec.command) &&
+            !hasExitZeroWarnings(combined)
+          ) {
+            const preparedPass = prepareCompactCommandOutput({
+              stdout: result.stdout,
+              stderr: result.stderr,
+              exitCode: result.exitCode,
+              timedOut: result.timedOut,
+              error: result.error,
+            });
+            const meta = renderPreparedCompactCommandOutput(preparedPass, 300);
+            const oneLineSummary = meta.text.replace(/\n+/g, " | ");
+            const compactHeader = `- [PASS ${result.durationMs}ms] ${spec.name}`;
+            const safePassCmd = capCmdDisplay(sanitizeOneLineCmd(spec.command), 120, 120);
+            const candidate = `${compactHeader} (\`${safePassCmd}\`): ${oneLineSummary}`;
+            if (
+              candidate.length < fullBlock.length ||
+              Buffer.byteLength(candidate, "utf8") < Buffer.byteLength(fullBlock, "utf8")
+            ) {
+              foldedPassBlock = candidate;
+            }
+          }
           return {
             notRun: false as const,
             isFailFastStop: false as const,
+            isAutoFoldedPass: false as boolean,
+            passed,
             spec,
             echoCmd,
             headerLine,
             fullPrefix,
             rawBody,
             fullBlock,
+            ...(foldedPassBlock !== undefined ? { foldedPassBlock } : {}),
             charSize: fullBlock.length,
             byteSize: Buffer.byteLength(fullBlock, "utf8"),
           };
@@ -747,10 +1065,11 @@ export async function runChecks(
           timedOut: result.timedOut,
           error: result.error,
         });
-        const meta = renderPreparedCompactCommandOutput(preparedPass, 300);
+        const passCharCap = preparedPass.isQaVerdict ? 360 : 300;
+        const meta = renderPreparedCompactCommandOutput(preparedPass, passCharCap);
         const compactHeader = `- [PASS ${result.durationMs}ms] ${spec.name}`;
         const safePassCmd = capCmdDisplay(sanitizeOneLineCmd(spec.command), 120, 120);
-        const fullBlock = `${compactHeader} (\`${safePassCmd}\`): ${meta.text}`;
+        const fullBlock = formatPassEntryBlock(compactHeader, safePassCmd, meta.text);
         const signalTag =
           preparedPass.passSignals && meta.text.endsWith(`[${preparedPass.passSignals}]`)
             ? `[${preparedPass.passSignals}]`
@@ -849,6 +1168,10 @@ export async function runChecks(
 
     let truncated = false;
     let fullModeTruncated = false;
+    let effectiveSummaryHeader = summaryHeader;
+    let effectiveBodyBudget = bodyBudget;
+    let effectiveBodyByteBudget = bodyByteBudget;
+    let hasUnfoldedPassingOutputInFullMode = hasPassingOutputInFullMode;
     let blocks: string[];
     const failRendered: Array<{ entry: CompactFailEntry; body: string }> = [];
 
@@ -875,7 +1198,7 @@ export async function runChecks(
 
       // Collapse verbose [SKIPPED]/[CANCELLED] command echoes BEFORE water-fill
       // budgeting when the batch overflows so they never starve [FAIL] diagnostics.
-      const rawEntries = needsFailFastCollapse
+      const afterFailFastEntries = needsFailFastCollapse
         ? initialRawEntries.map((entry) => {
             if (!entry.notRun && entry.isFailFastStop) {
               const compactLine = `${entry.headerLine}: ${entry.rawBody}`;
@@ -893,25 +1216,73 @@ export async function runChecks(
           })
         : initialRawEntries;
 
+      const afterFailFastChars = afterFailFastEntries.reduce((sum, e) => sum + e.charSize, 0);
+      const afterFailFastBytes = afterFailFastEntries.reduce((sum, e) => sum + e.byteSize, 0);
+      const overflowsFullBudget =
+        afterFailFastChars > availChars || afterFailFastBytes > availBytes;
+
+      // On multi-command overflow in full mode, auto-fold passing warning-free
+      // standard build/test/lint/typecheck commands to 1-line compact summaries
+      // so failing commands, passing warnings, and custom QA outputs survive intact.
+      let autoFoldedCount = 0;
+      const rawEntries =
+        overflowsFullBudget && outcomes.length >= 2
+          ? afterFailFastEntries.map((entry) => {
+              if (!entry.notRun && !entry.isFailFastStop && entry.foldedPassBlock !== undefined) {
+                autoFoldedCount++;
+                return {
+                  ...entry,
+                  isAutoFoldedPass: true,
+                  fullBlock: entry.foldedPassBlock,
+                  charSize: entry.foldedPassBlock.length,
+                  byteSize: Buffer.byteLength(entry.foldedPassBlock, "utf8"),
+                };
+              }
+              return entry;
+            })
+          : afterFailFastEntries;
+
+      let effectiveAvailChars = availChars;
+      let effectiveAvailBytes = availBytes;
+      if (autoFoldedCount > 0) {
+        truncated = true;
+        const autoFoldNote = `[full-mode auto-folded ${autoFoldedCount} passing warning-free test/lint command(s) to preserve remaining output]`;
+        const noteAddChars = 1 + autoFoldNote.length;
+        const noteAddBytes = 1 + Buffer.byteLength(autoFoldNote, "utf8");
+        effectiveSummaryHeader = `${summaryHeader}\n${autoFoldNote}`;
+        effectiveBodyBudget = Math.max(0, bodyBudget - noteAddChars);
+        effectiveBodyByteBudget = Math.max(0, bodyByteBudget - noteAddBytes);
+        effectiveAvailChars = Math.max(0, availChars - noteAddChars);
+        effectiveAvailBytes = Math.max(0, availBytes - noteAddBytes);
+        hasUnfoldedPassingOutputInFullMode = rawEntries.some(
+          (entry) =>
+            !entry.notRun &&
+            !entry.isFailFastStop &&
+            entry.passed &&
+            !entry.isAutoFoldedPass &&
+            entry.rawBody !== "(no output)",
+        );
+      }
+
       const totalRawFullChars = rawEntries.reduce((sum, e) => sum + e.charSize, 0);
       const totalRawFullBytes = rawEntries.reduce((sum, e) => sum + e.byteSize, 0);
       const willTruncateFull =
-        totalRawFullChars > availChars || totalRawFullBytes > availBytes;
+        totalRawFullChars > effectiveAvailChars || totalRawFullBytes > effectiveAvailBytes;
       const canReserveFullTip =
         willTruncateFull &&
-        hasPassingOutputInFullMode &&
-        bodyBudget >= 400 + fullModeTip.length &&
-        bodyByteBudget >= 400 + fullModeTipBytes;
+        hasUnfoldedPassingOutputInFullMode &&
+        effectiveBodyBudget >= 400 + fullModeTip.length &&
+        effectiveBodyByteBudget >= 400 + fullModeTipBytes;
       const reserveTipChars = canReserveFullTip ? fullModeTip.length : 0;
       const reserveTipBytes = canReserveFullTip ? fullModeTipBytes : 0;
 
       const fullCharBudgets = computeWaterFillBudgets(
         rawEntries.map((e) => e.charSize),
-        Math.max(0, availChars - reserveTipChars),
+        Math.max(0, effectiveAvailChars - reserveTipChars),
       );
       const fullByteBudgets = computeWaterFillBudgets(
         rawEntries.map((e) => e.byteSize),
-        Math.max(0, availBytes - reserveTipBytes),
+        Math.max(0, effectiveAvailBytes - reserveTipBytes),
       );
 
       blocks = rawEntries.map((entry, idx) => {
@@ -932,6 +1303,9 @@ export async function runChecks(
             return compactLine;
           }
           return sliceUtf8Bytes(sliceSafeChars(compactLine, charShare), byteShare);
+        }
+        if (entry.isAutoFoldedPass) {
+          return sliceUtf8Bytes(sliceSafeChars(entry.fullBlock, charShare), byteShare);
         }
         const prefix = formatCmdHeaderPrefix(
           entry.headerLine,
@@ -1167,22 +1541,24 @@ export async function runChecks(
     const appendFullTip =
       outputMode === "full" &&
       fullModeTruncated &&
-      hasPassingOutputInFullMode &&
-      bodyBudget >= 400 + fullModeTip.length &&
-      bodyByteBudget >= 400 + fullModeTipBytes;
+      hasUnfoldedPassingOutputInFullMode &&
+      effectiveBodyBudget >= 400 + fullModeTip.length &&
+      effectiveBodyByteBudget >= 400 + fullModeTipBytes;
     const nonEmptyBlocks = blocks.filter((b) => b.length > 0);
     const rawJoined = nonEmptyBlocks.join(separator);
     const fittedBlocks = fitSectionsToByteBudget(
       nonEmptyBlocks,
-      appendFullTip ? Math.max(0, bodyBudget - fullModeTip.length) : bodyBudget,
       appendFullTip
-        ? Math.max(0, bodyByteBudget - fullModeTipBytes)
-        : bodyByteBudget,
+        ? Math.max(0, effectiveBodyBudget - fullModeTip.length)
+        : effectiveBodyBudget,
+      appendFullTip
+        ? Math.max(0, effectiveBodyByteBudget - fullModeTipBytes)
+        : effectiveBodyByteBudget,
       separator,
       "head-tail",
     );
     if (fittedBlocks !== rawJoined) truncated = true;
-    let assembled = `${summaryHeader}${separator}${fittedBlocks}`;
+    let assembled = `${effectiveSummaryHeader}${separator}${fittedBlocks}`;
     if (
       appendFullTip &&
       assembled.length + fullModeTip.length <= targetMaxChars &&
@@ -1192,8 +1568,8 @@ export async function runChecks(
     } else if (
       cleanUsageTip !== null &&
       !truncated &&
-      bodyBudget >= 400 + cleanUsageTip.length &&
-      bodyByteBudget >= 400 + cleanTipBytes &&
+      effectiveBodyBudget >= 400 + cleanUsageTip.length &&
+      effectiveBodyByteBudget >= 400 + cleanTipBytes &&
       assembled.length + cleanUsageTip.length <= targetMaxChars &&
       Buffer.byteLength(assembled, "utf8") + cleanTipBytes <= targetMaxBytes
     ) {
@@ -1217,8 +1593,8 @@ export async function runChecks(
     return {
       text,
       truncated,
-      bodyBudget,
-      bodyByteBudget,
+      bodyBudget: effectiveBodyBudget,
+      bodyByteBudget: effectiveBodyByteBudget,
       hydrateState:
         outputMode !== "full" &&
         failRendered.length > 0 &&
