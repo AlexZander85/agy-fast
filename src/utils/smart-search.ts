@@ -294,7 +294,7 @@ export function buildSymbolSection(params: {
   return createBudgetedRenderer(header, kept, true, "hits", omNonTest, omTest, scanTruncated, budgetExceeded, leadNote);
 }
 
-function findInnermostSymbol(symbols: SymbolEntry[], ln: number): SymbolEntry | null {
+export function findInnermostSymbol(symbols: SymbolEntry[], ln: number): SymbolEntry | null {
   let best: SymbolEntry | null = null;
   let bestSpan = Infinity;
   for (const s of symbols) {
