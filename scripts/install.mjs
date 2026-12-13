@@ -1060,6 +1060,7 @@ function parseArgs(argv) {
   let skipAcp = false;
   let quiet = false;
   let json = false;
+  let cleanStale = false;
   let reset = false;
   let showHelp = false;
   let checkOnly = false;
@@ -1098,6 +1099,8 @@ function parseArgs(argv) {
       quiet = true;
     } else if (a === "--json") {
       json = true;
+    } else if (a === "--clean-stale") {
+      cleanStale = true;
     } else if (a === "--reset") {
       reset = true;
     } else if (a === "--check") {
@@ -1396,6 +1399,7 @@ function parseArgs(argv) {
     skipAcp,
     quiet,
     json,
+    cleanStale,
     reset,
     showHelp,
     checkOnly,
@@ -1536,6 +1540,11 @@ function validateCommandOptions(opts) {
       "--json is only supported with the 'doctor', 'status', or 'config' commands.",
     );
   }
+  if (opts.cleanStale && !["doctor", "status"].includes(opts.command)) {
+    throw new Error(
+      "--clean-stale is only supported with the 'doctor' or 'status' commands.",
+    );
+  }
   if (
     (opts.binShim || opts.binShimDir) &&
     !["install", "update", "status", "doctor", "uninstall"].includes(opts.command)
@@ -1588,6 +1597,7 @@ Options (all value flags accept both '--flag value' and '--flag=value'):
   --spill on|off                Save >8.8 KB tool outputs to private spill cache (default on)
   --reset                       (config) Clear persisted preferences in config.json
   --json                        (doctor, status, config) Emit structured JSON output
+  --clean-stale                 (doctor, status) Remove stale disabled-plugin MCP schema caches
   --host <target>               (mcp-config) Target JSON format: mcp-only | json | generic | antigravity
   --schema-compat standard|minimal
                                 (mcp-config) Include --schema-compat=minimal in emitted args
@@ -3771,6 +3781,59 @@ async function inspectHostContextHygiene(workspaceDir = process.cwd()) {
     }
   }
 
+  // Build a read-only map of serverDir -> "eager" | "lazy" from plugin & user mcp_config.json
+  // (inspects only server keys and boolean `tools.*.eager` flags; never reads credentials/env).
+  const serverModeByKey = new Map();
+  const recordMcpModesFromConfig = (cfgObj, prefix) => {
+    if (!cfgObj || typeof cfgObj !== "object" || !cfgObj.mcpServers || typeof cfgObj.mcpServers !== "object") {
+      return;
+    }
+    for (const [srvName, srvDef] of Object.entries(cfgObj.mcpServers)) {
+      if (!srvDef || typeof srvDef !== "object") continue;
+      const toolsObj = srvDef.tools && typeof srvDef.tools === "object" ? srvDef.tools : null;
+      let anyEager = false;
+      if (toolsObj) {
+        for (const tCfg of Object.values(toolsObj)) {
+          if (tCfg && typeof tCfg === "object" && tCfg.eager === true) {
+            anyEager = true;
+            break;
+          }
+        }
+      }
+      const mode = anyEager ? "eager" : "lazy";
+      const key = prefix ? `${prefix}_${srvName}`.toLowerCase() : srvName.toLowerCase();
+      serverModeByKey.set(key, mode);
+    }
+  };
+  try {
+    const pluginsRoot = path.join(geminiRoot, "config", "plugins");
+    const plugDirs = await fs.readdir(pluginsRoot, { withFileTypes: true }).catch(() => []);
+    for (const pd of plugDirs) {
+      if (!pd.isDirectory()) continue;
+      const rawCfg = await fs
+        .readFile(path.join(pluginsRoot, pd.name, "mcp_config.json"), "utf8")
+        .catch(() => "");
+      if (!rawCfg) continue;
+      try {
+        recordMcpModesFromConfig(JSON.parse(rawCfg), pd.name);
+      } catch {
+        // Ignore malformed plugin mcp_config.json
+      }
+    }
+    const userMcpRaw = await fs
+      .readFile(path.join(geminiRoot, "antigravity", "mcp_config.json"), "utf8")
+      .catch(() => "");
+    if (userMcpRaw) {
+      try {
+        recordMcpModesFromConfig(JSON.parse(userMcpRaw), "");
+      } catch {
+        // Ignore malformed user mcp_config.json
+      }
+    }
+  } catch {
+    // Best-effort mode inspection
+  }
+
   const mcpSurfaces = [];
   const staleDisabledMcp = [];
   for (const surface of [
@@ -3783,6 +3846,8 @@ async function inspectHostContextHygiene(workspaceDir = process.cwd()) {
       const serverEntries = await fs.readdir(surface.dir, { withFileTypes: true });
       let serverCount = 0;
       let totalBytes = 0;
+      let eagerBytes = 0;
+      const servers = [];
       for (const srv of serverEntries) {
         if (!srv.isDirectory()) continue;
         serverCount += 1;
@@ -3805,6 +3870,15 @@ async function inspectHostContextHygiene(workspaceDir = process.cwd()) {
         }
         totalBytes += srvBytes;
         const lowerSrv = srv.name.toLowerCase();
+        const mode = serverModeByKey.get(lowerSrv) || "unknown";
+        if (mode === "eager") eagerBytes += srvBytes;
+        servers.push({
+          name: srv.name,
+          bytes: srvBytes,
+          files: srvFiles,
+          mode,
+          estimatedTokens: Math.ceil(srvBytes / 4),
+        });
         for (const disabledId of disabledPlugins) {
           if (
             srvBytes > 0 &&
@@ -3822,7 +3896,16 @@ async function inspectHostContextHygiene(workspaceDir = process.cwd()) {
         }
       }
       if (serverCount > 0 || totalBytes > 0) {
-        mcpSurfaces.push({ label: surface.label, serverCount, totalBytes });
+        servers.sort((a, b) => b.bytes - a.bytes || a.name.localeCompare(b.name));
+        mcpSurfaces.push({
+          label: surface.label,
+          serverCount,
+          totalBytes,
+          estimatedTokens: Math.ceil(totalBytes / 4),
+          eagerBytes,
+          eagerEstimatedTokens: Math.ceil(eagerBytes / 4),
+          servers,
+        });
       }
     } catch {
       // Surface mcp dir absent
@@ -3836,6 +3919,50 @@ async function inspectHostContextHygiene(workspaceDir = process.cwd()) {
     mcpSurfaces,
     staleDisabledMcp,
   };
+}
+
+async function cleanStaleDisabledMcpCaches(staleEntries, geminiRoot) {
+  const surfaceDirByLabel = {
+    Desktop: path.join(geminiRoot, "antigravity", "mcp"),
+    CLI: path.join(geminiRoot, "antigravity-cli", "mcp"),
+    ACP: path.join(geminiRoot, "antigravity-acp", "mcp"),
+  };
+  const cleaned = [];
+  for (const item of staleEntries) {
+    const baseDir = surfaceDirByLabel[item.surface];
+    if (!baseDir || !item.serverDir || item.serverDir.includes("/") || item.serverDir.includes("\\") || item.serverDir === "." || item.serverDir === "..") {
+      continue;
+    }
+    const resolvedBase = path.resolve(baseDir);
+    const targetPath = path.resolve(resolvedBase, item.serverDir);
+    const rel = path.relative(resolvedBase, targetPath);
+    if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) {
+      continue;
+    }
+    try {
+      const baseStat = await fs.lstat(resolvedBase);
+      if (!baseStat.isDirectory() || baseStat.isSymbolicLink()) continue;
+      const st = await fs.lstat(targetPath);
+      if (!st.isDirectory() || st.isSymbolicLink()) continue;
+      await fs.rm(targetPath, { recursive: true, force: true });
+      cleaned.push({
+        surface: item.surface,
+        serverDir: item.serverDir,
+        pluginId: item.pluginId,
+        bytes: item.bytes,
+        removed: true,
+      });
+    } catch {
+      cleaned.push({
+        surface: item.surface,
+        serverDir: item.serverDir,
+        pluginId: item.pluginId,
+        bytes: item.bytes,
+        removed: false,
+      });
+    }
+  }
+  return cleaned;
 }
 
 async function isExecutableFile(filePath) {
@@ -4403,6 +4530,20 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
   report.hostHygiene = doctorOpts.checkHygiene
     ? await inspectHostContextHygiene(doctorOpts.workspaceDir || process.cwd())
     : null;
+  if (doctorOpts.cleanStale && report.hostHygiene) {
+    report.cleanedStaleMcp =
+      report.hostHygiene.staleDisabledMcp.length > 0
+        ? await cleanStaleDisabledMcpCaches(
+            report.hostHygiene.staleDisabledMcp,
+            geminiRootDir,
+          )
+        : [];
+    if (report.cleanedStaleMcp.some((c) => c.removed)) {
+      report.hostHygiene = await inspectHostContextHygiene(
+        doctorOpts.workspaceDir || process.cwd(),
+      );
+    }
+  }
   report.localRules = doctorOpts.checkHygiene
     ? await inspectLocalRuleFiles(targetDir)
     : null;
@@ -4898,15 +5039,30 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
       }
       if (hyg.mcpSurfaces.length > 0 || hyg.staleDisabledMcp.length > 0) {
         const surfText = hyg.mcpSurfaces
-          .map((s) => `${s.label}: ${s.serverCount} server(s), ${formatByteSize(s.totalBytes)}`)
+          .map((s) => {
+            const eagerPart =
+              s.eagerBytes > 0
+                ? `, eager ~${s.eagerEstimatedTokens} tok`
+                : "";
+            return `${s.label}: ${s.serverCount} server(s), ${formatByteSize(s.totalBytes)} (~${s.estimatedTokens} tok${eagerPart})`;
+          })
           .join(" | ");
         console.log(`  - MCP schemas : ${surfText || "none"}`);
+        if (Array.isArray(report.cleanedStaleMcp) && report.cleanedStaleMcp.length > 0) {
+          const removed = report.cleanedStaleMcp.filter((c) => c.removed);
+          const freedBytes = removed.reduce((sum, c) => sum + c.bytes, 0);
+          console.log(
+            `      Cleaned  : removed ${removed.length} stale MCP schema dir(s) (${formatByteSize(freedBytes)} freed)`,
+          );
+        }
         if (hyg.staleDisabledMcp.length > 0) {
           const staleText = hyg.staleDisabledMcp
             .slice(0, 4)
             .map((s) => `${s.surface}/${s.serverDir} (${formatByteSize(s.bytes)}, disabled plugin '${s.pluginId}')`)
             .join("; ");
-          console.log(`      Notice: disabled plugin MCP schema residue found: ${staleText}`);
+          console.log(
+            `      Notice: disabled plugin MCP schema residue found: ${staleText} (run 'doctor --clean-stale' to remove)`,
+          );
         }
       }
     }
@@ -6196,6 +6352,7 @@ async function main() {
         checkBinShims: true,
         skipBinShims: Boolean(opts.isProject && !opts.binShimDir),
         json: opts.json,
+        cleanStale: opts.cleanStale,
       });
       if (!ok) process.exitCode = 1;
       break;

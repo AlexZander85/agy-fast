@@ -9,7 +9,12 @@ import {
   withValidationExample,
   type CorruptedItem,
 } from "../utils/arg-validation.js";
+import { observeCommandForEnvFacts } from "../utils/envfacts.js";
 import { hydrateErrorContext } from "../utils/error-hydrate.js";
+import {
+  recordCheckOutcomeForLoopHint,
+  recordEditedFilesForLoopHint,
+} from "../utils/loop-hint.js";
 import {
   MCP_CALL_BUDGET_SEC,
   buildNonInteractiveCheckEnv,
@@ -2784,6 +2789,10 @@ export async function runApplyEdits(
         isError: true,
       };
     }
+    const modifiedAbsPaths = plans.filter((p) => !p.isNoOp).map((p) => p.absPath);
+    if (modifiedAbsPaths.length > 0) {
+      recordEditedFilesForLoopHint(baseCwd, modifiedAbsPaths);
+    }
   }
 
   const summaryLines = plans.map((p) => {
@@ -3063,6 +3072,26 @@ export async function runApplyEdits(
         if (packedDiff) {
           finalText = `${finalText}\n\n${packedDiff}`;
         }
+      }
+    }
+
+    if (!res.timedOut && !res.error) {
+      observeCommandForEnvFacts(verifyCwd, {
+        command: verifySpec.command,
+        passed: status === "PASS",
+        exitCode: res.exitCode,
+        outputText: [res.stdout, res.stderr].filter(Boolean).join("\n"),
+      });
+    }
+    const verifyLoopHint = recordCheckOutcomeForLoopHint(verifyCwd, {
+      passed: status === "PASS",
+      errorText: status === "PASS" ? "" : verifyBody,
+    });
+    if (verifyLoopHint) {
+      const spillBytes = Buffer.byteLength(spillFooter, "utf8");
+      const candidate = `${finalText}\n${verifyLoopHint}`;
+      if (Buffer.byteLength(candidate, "utf8") + spillBytes <= DEFAULT_INLINE_MAX_BYTES) {
+        finalText = candidate;
       }
     }
 

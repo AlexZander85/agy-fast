@@ -8,7 +8,9 @@ import {
   withValidationExample,
   type CorruptedItem,
 } from "../utils/arg-validation.js";
+import { observeCommandForEnvFacts } from "../utils/envfacts.js";
 import { hydrateErrorContext } from "../utils/error-hydrate.js";
+import { recordCheckOutcomeForLoopHint } from "../utils/loop-hint.js";
 import {
   MCP_CALL_BUDGET_SEC,
   buildNonInteractiveCheckEnv,
@@ -471,6 +473,15 @@ export async function runChecks(
           : null;
       const passed =
         !result.error && !result.timedOut && result.exitCode === 0 && !maskedFailure;
+      const combinedForObserve = [result.stdout, result.stderr].filter(Boolean).join("\n");
+      if (!result.error && !result.timedOut) {
+        observeCommandForEnvFacts(spec.cwd, {
+          command: spec.command,
+          passed,
+          exitCode: result.exitCode,
+          outputText: combinedForObserve,
+        });
+      }
       if (!passed && abortController && !abortController.signal.aborted) {
         abortController.abort();
       }
@@ -1307,6 +1318,34 @@ export async function runChecks(
     return rendered.text;
   };
 
+  const loopHints: string[] = [];
+  for (const o of outcomes) {
+    if (!o.result || o.skippedByFailFast || o.cancelledByFailFast) continue;
+    const errText = o.passed
+      ? ""
+      : o.result.error
+        ? `spawn error: ${o.result.error}`
+        : [o.result.stdout, o.result.stderr].filter(Boolean).join("\n");
+    const hint = recordCheckOutcomeForLoopHint(o.spec.cwd, {
+      passed: o.passed,
+      errorText: errText,
+    });
+    if (hint && !loopHints.includes(hint)) loopHints.push(hint);
+  }
+  const loopHintSuffix = loopHints.length > 0 ? `\n${loopHints[0]!}` : "";
+
+  const appendLoopHintIfFits = (text: string, charLimit: number, byteLimit: number): string => {
+    if (!loopHintSuffix) return text;
+    const candidate = `${text}${loopHintSuffix}`;
+    if (
+      candidate.length <= charLimit &&
+      Buffer.byteLength(candidate, "utf8") <= byteLimit
+    ) {
+      return candidate;
+    }
+    return text;
+  };
+
   const initial = renderOutput(maxChars, maxBytes);
   if (initial.truncated) {
     const spillContent = buildRunChecksSpillContent(summaryHeader, outcomes);
@@ -1326,7 +1365,12 @@ export async function runChecks(
           maxBytes - reservation.footerBytes,
         );
         const hydratedReduced = applyErrorHydration(reduced);
-        const withFooter = `${hydratedReduced}${footer}`;
+        const withHint = appendLoopHintIfFits(
+          hydratedReduced,
+          maxChars - reservation.footerChars,
+          maxBytes - reservation.footerBytes,
+        );
+        const withFooter = `${withHint}${footer}`;
         if (
           withFooter.length <= maxChars &&
           Buffer.byteLength(withFooter, "utf8") <= maxBytes
@@ -1337,7 +1381,10 @@ export async function runChecks(
     }
   }
 
-  return { text: applyErrorHydration(initial), isError: false };
+  return {
+    text: appendLoopHintIfFits(applyErrorHydration(initial), maxChars, maxBytes),
+    isError: false,
+  };
 }
 
 function buildRunChecksSpillContent(
