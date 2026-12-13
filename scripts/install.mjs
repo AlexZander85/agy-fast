@@ -62,6 +62,7 @@ const CONFIG_PREFERENCE_KEYS = [
   "toolProfile",
   "nodePath",
   "spill",
+  "compactAnchor",
 ];
 const KNOWN_COMMANDS = new Set([
   "install",
@@ -88,6 +89,7 @@ const RUNTIME_FILES = [
   "dist/pre-invocation-media.mjs",
   "dist/pre-invocation-handoff.mjs",
   "dist/pre-invocation-idle-guard.mjs",
+  "dist/pre-invocation-compact-anchor.mjs",
   "dist/benchmark.mjs",
   "dist/updater.mjs",
   "scripts/install.mjs",

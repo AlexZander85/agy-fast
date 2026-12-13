@@ -29,6 +29,7 @@ export const UPDATER_RUNTIME_FILES = [
   "dist/pre-invocation-media.mjs",
   "dist/pre-invocation-handoff.mjs",
   "dist/pre-invocation-idle-guard.mjs",
+  "dist/pre-invocation-compact-anchor.mjs",
   "dist/benchmark.mjs",
   "dist/updater.mjs",
   "scripts/install.mjs",
@@ -89,6 +90,7 @@ export interface UpdaterConfig {
   toolProfile?: ToolProfile;
   nodePath?: string;
   idleWakeupGuard?: boolean;
+  compactAnchor?: boolean;
 }
 
 export interface ResolvedUpdaterSettings {
