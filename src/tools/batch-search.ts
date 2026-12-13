@@ -1,5 +1,5 @@
 import { isUtf8 } from "node:buffer";
-import { promises as fs } from "node:fs";
+import { promises as fs, type Stats } from "node:fs";
 import path from "node:path";
 import {
   coerceBatchSearchArgs,
@@ -43,20 +43,27 @@ import { formatDidYouMeanSuffix, isEnoentError } from "../utils/path-suggest.js"
 import { formatSearchVerdict } from "../utils/search-verdict.js";
 import { reserveSpill } from "../utils/spill.js";
 import {
+  getCachedOutline,
   getWorkspaceEpoch,
   getWorkspaceFileIndexGeneration,
   storeWorkspaceFileIndex,
 } from "../utils/workspace-cache.js";
 import {
+  bubbleDefinitionMatches,
   buildDiscoveryLadderRungs,
   buildEnclosingSection,
   buildSymbolRegexPattern,
   buildSymbolSection,
   computeFacetSummary,
+  createSymbolClassifier,
   demoteAndSortFiles,
   fileTierRank,
+  findInnermostSymbol,
   fitFacetBlock,
   formatFacetHeaderLines,
+  isBareIdentifier,
+  isDocFilePath,
+  isTestFilePath,
   runRelatedQuery,
   shouldAllowDocsTier,
   shouldAllowTestsTier,
@@ -95,6 +102,12 @@ export const MAX_CONTEXT_LINES = 20;
 const DEFAULT_BATCH_SEARCH_CALL_TIMEOUT_MS = 60_000;
 const DEFAULT_WALK_TIMEOUT_MS = 12_000;
 const DEFAULT_WALK_MAX_DIRS = 20_000;
+const LARGE_FILE_HINT_BYTES = 32 * 1024;
+const MAX_FILE_HINT_STATS = 40;
+const MAX_SYMBOL_HINT_CHARS = 35;
+const AUTO_COMPACT_MIN_FILES = 12;
+const AUTO_COMPACT_OVERFLOW_RATIO = 1.5;
+const AUTO_COMPACT_TOP_HITS = 5;
 
 export interface BatchSearchRuntimeOptions {
   forceNodeFallback?: boolean;
@@ -115,6 +128,7 @@ interface QueryBudgetContext {
   walkMaxDirs: number;
   dirCache?: Map<string, Promise<WalkDirEntry[] | null>>;
   ignoreCache?: Map<string, Promise<GitignoreRule[]>>;
+  statCache?: Map<string, Promise<Stats | null>>;
   ladderRungsRemaining?: number;
 }
 
@@ -749,6 +763,7 @@ interface SearchLine {
   isMatch: boolean;
   matchStart?: number;
   matchEnd?: number;
+  symbolHint?: string;
 }
 
 interface MatchedLineInfo {
@@ -762,14 +777,63 @@ interface FileMatches {
   lines: SearchLine[];
   count?: number;
   encoding?: TextFileEncoding;
+  sizeHint?: string;
 }
 
 function formatMatchedFileHeader(
-  fm: Pick<FileMatches, "file" | "encoding">,
+  fm: Pick<FileMatches, "file" | "encoding" | "sizeHint">,
 ): string {
-  return fm.encoding === "gb18030"
-    ? `${fm.file} [encoding: gb18030 (read-only)]`
-    : fm.file;
+  let header =
+    fm.encoding === "gb18030"
+      ? `${fm.file} [encoding: gb18030 (read-only)]`
+      : fm.file;
+  if (fm.sizeHint) {
+    header += ` ${fm.sizeHint}`;
+  }
+  return header;
+}
+
+function getCachedStat(absPath: string, budget: QueryBudgetContext): Promise<Stats | null> {
+  const cache = budget.statCache;
+  if (!cache) return fs.stat(absPath).catch(() => null);
+  const existing = cache.get(absPath);
+  if (existing) return existing;
+  const pending = fs.stat(absPath).catch(() => null);
+  cache.set(absPath, pending);
+  return pending;
+}
+
+async function annotateMatchedFilesWithHints(
+  files: FileMatches[],
+  baseCwd: string,
+  budget: QueryBudgetContext,
+): Promise<void> {
+  if (files.length === 0) return;
+  const targets = files.slice(0, MAX_FILE_HINT_STATS);
+  await Promise.all(
+    targets.map(async (fm) => {
+      const absPath = resolvePath(fm.file, baseCwd);
+      const stat = await getCachedStat(absPath, budget);
+      if (!stat || !stat.isFile()) return;
+      const cachedOutline = getCachedOutline(absPath, stat);
+      if (stat.size > LARGE_FILE_HINT_BYTES) {
+        fm.sizeHint = cachedOutline
+          ? `[${cachedOutline.lineCount}L -> quick_outline]`
+          : `[~${Math.round(stat.size / 40)}L -> quick_outline]`;
+      }
+      if (cachedOutline && cachedOutline.symbols.length > 0) {
+        for (const line of fm.lines) {
+          if (!line.isMatch) continue;
+          const sym = findInnermostSymbol(cachedOutline.symbols, line.lineNumber);
+          if (!sym) continue;
+          const tag = `[in ${sym.name} L${sym.startLine}-${sym.endLine}]`;
+          if (tag.length <= MAX_SYMBOL_HINT_CHARS) {
+            line.symbolHint = tag;
+          }
+        }
+      }
+    }),
+  );
 }
 
 const ALWAYS_SAFE_RG_IDENTITY_ESCAPE_CHARS = new Set([
@@ -1989,6 +2053,9 @@ async function runTextOrRegexWithNode(
       batch.map(async ({ abs: absFile, rel: relFile }): Promise<{ relFile: string; lines: string[]; matchedLines: MatchedLineInfo[]; count: number; fileTruncated: boolean; encoding: TextFileEncoding } | null> => {
         try {
           const st = await fs.stat(absFile);
+          if (budget.statCache && !budget.statCache.has(absFile)) {
+            budget.statCache.set(absFile, Promise.resolve(st));
+          }
           if (st.size > 2 * 1024 * 1024) {
             skippedLargeFiles++;
             return null;
@@ -2677,6 +2744,12 @@ function formatLineSnippet(line: SearchLine, maxChars = MAX_SEARCH_LINE_CHARS): 
   return truncateLineCentered(line.text, maxChars, line.matchStart, matchLength);
 }
 
+function formatRenderedLine(l: SearchLine): string {
+  const sep = l.isMatch ? ":" : "-";
+  const hint = l.isMatch && l.symbolHint ? ` ${l.symbolHint}` : "";
+  return `  ${l.lineNumber}${sep} ${formatLineSnippet(l)}${hint}`;
+}
+
 function formatFileMatches(
   files: FileMatches[],
   totalMatches: number,
@@ -2687,14 +2760,218 @@ function formatFileMatches(
   }
   const blocks: string[] = [];
   for (const fm of files) {
-    const lines = fm.lines.map((l) => {
-      const sep = l.isMatch ? ":" : "-";
-      return `  ${l.lineNumber}${sep} ${formatLineSnippet(l)}`;
-    });
+    const lines = fm.lines.map(formatRenderedLine);
     blocks.push(`${formatMatchedFileHeader(fm)}\n${lines.join("\n")}`);
   }
   const footer = truncated ? `\n... [truncated at ${totalMatches} matches]` : "";
   return `${blocks.join("\n")}${footer}`;
+}
+
+function formatAutoCompactedSection(params: {
+  header: string;
+  files: FileMatches[];
+  totalMatches: number;
+  pattern: string;
+  caseSensitive: boolean;
+  permNote: string;
+  charBudget: number;
+  byteBudget: number;
+}): string | null {
+  const {
+    header,
+    files,
+    totalMatches,
+    pattern,
+    caseSensitive,
+    permNote,
+    charBudget,
+    byteBudget,
+  } = params;
+  if (files.length === 0) return null;
+
+  const fileHitCounts = files.map((fm) => ({
+    fm,
+    hits: fm.lines.reduce((acc, l) => acc + (l.isMatch ? 1 : 0), 0),
+    isSource: !isTestFilePath(fm.file) && !isDocFilePath(fm.file),
+  }));
+  const effectiveMatches = fileHitCounts.reduce((acc, item) => acc + item.hits, 0);
+  const actualTotalMatches = Math.max(totalMatches, effectiveMatches);
+
+  const sourceEntries = fileHitCounts.filter((item) => item.isSource && item.hits > 0);
+  const previewPool =
+    sourceEntries.length > 0
+      ? sourceEntries
+      : fileHitCounts.filter((item) => item.hits > 0);
+
+  const classify = isBareIdentifier(pattern)
+    ? createSymbolClassifier(pattern, caseSensitive)
+    : null;
+  const bucketRank = (bucket: string): number =>
+    bucket === "definitions"
+      ? 0
+      : bucket === "exports/imports"
+        ? 1
+        : bucket === "usages"
+          ? 2
+          : 3;
+
+  interface RankedHit {
+    fm: FileMatches;
+    line: SearchLine;
+    tier: number;
+    seq: number;
+  }
+  const candidates: RankedHit[] = [];
+  let seq = 0;
+  for (const entry of previewPool) {
+    for (const line of entry.fm.lines) {
+      if (!line.isMatch) continue;
+      const tier = classify ? bucketRank(classify(entry.fm.file, line.text)) : 0;
+      candidates.push({ fm: entry.fm, line, tier, seq: seq++ });
+    }
+  }
+
+  // Pick up to AUTO_COMPACT_TOP_HITS hits: higher-priority tiers first, spreading across distinct files within each tier
+  const picked: RankedHit[] = [];
+  const pickedSeq = new Set<number>();
+  const tiers = [...new Set(candidates.map((c) => c.tier))].sort((a, b) => a - b);
+  for (const tier of tiers) {
+    if (picked.length >= AUTO_COMPACT_TOP_HITS) break;
+    const inTier = candidates.filter((c) => c.tier === tier);
+    const seenFiles = new Set<string>();
+    for (const cand of inTier) {
+      if (picked.length >= AUTO_COMPACT_TOP_HITS) break;
+      if (seenFiles.has(cand.fm.file)) continue;
+      seenFiles.add(cand.fm.file);
+      picked.push(cand);
+      pickedSeq.add(cand.seq);
+    }
+    for (const cand of inTier) {
+      if (picked.length >= AUTO_COMPACT_TOP_HITS) break;
+      if (pickedSeq.has(cand.seq)) continue;
+      picked.push(cand);
+      pickedSeq.add(cand.seq);
+    }
+  }
+
+  // Build compact per-file hit-count list (source files first, then higher hit counts)
+  const orderedFiles = [...fileHitCounts].sort((a, b) => {
+    if (a.isSource !== b.isSource) return a.isSource ? -1 : 1;
+    if (a.hits !== b.hits) return b.hits - a.hits;
+    return a.fm.file < b.fm.file ? -1 : a.fm.file > b.fm.file ? 1 : 0;
+  });
+  const fileItems = orderedFiles.map((item) => `${item.fm.file} (${item.hits})`);
+
+  const noteLine = `\n[auto-compacted: ${files.length} files / ${actualTotalMatches} hits; pass outputMode:"content" or narrow path/glob for full lines]`;
+  const bounded = Number.isFinite(charBudget) || Number.isFinite(byteBudget);
+  const fits = (s: string): boolean =>
+    !bounded || (s.length <= charBudget && Buffer.byteLength(s, "utf8") <= byteBudget);
+
+  const footerWithPerm = `${noteLine}${permNote}`;
+  const fullFooter = fits(`${header}${footerWithPerm}`) ? footerWithPerm : noteLine;
+  const footerCost = measureCost(fullFooter);
+  const headerCost = measureCost(header);
+  if (
+    bounded &&
+    (headerCost.chars + footerCost.chars > charBudget ||
+      headerCost.bytes + footerCost.bytes > byteBudget)
+  ) {
+    return null;
+  }
+
+  const minFilesSummary =
+    fileItems.length > 1
+      ? `\nFiles: ${fileItems[0]}, +${fileItems.length - 1} more`
+      : `\nFiles: ${fileItems[0] ?? ""}`;
+  const minFilesCost = measureCost(minFilesSummary);
+  const reserveFiles =
+    !bounded ||
+    (headerCost.chars + footerCost.chars + minFilesCost.chars + 40 <= charBudget &&
+      headerCost.bytes + footerCost.bytes + minFilesCost.bytes + 40 <= byteBudget);
+  const filesReserveChars = reserveFiles ? minFilesCost.chars : 0;
+  const filesReserveBytes = reserveFiles ? minFilesCost.bytes : 0;
+
+  const hitParts: string[] = [header];
+  let usedChars = headerCost.chars;
+  let usedBytes = headerCost.bytes;
+  let shownHits = 0;
+  let lastHeader = "";
+
+  for (const cand of picked) {
+    const fileHeader = formatMatchedFileHeader(cand.fm);
+    const needFileHeader = fileHeader !== lastHeader;
+    const hdrChunk = needFileHeader ? `\n${fileHeader}` : "";
+    const lineChunk = `\n${formatRenderedLine(cand.line)}`;
+    const addChars = hdrChunk.length + lineChunk.length;
+    const addBytes = Buffer.byteLength(hdrChunk, "utf8") + Buffer.byteLength(lineChunk, "utf8");
+    if (
+      !bounded ||
+      (usedChars + addChars + filesReserveChars + footerCost.chars <= charBudget &&
+        usedBytes + addBytes + filesReserveBytes + footerCost.bytes <= byteBudget)
+    ) {
+      if (hdrChunk) hitParts.push(hdrChunk);
+      hitParts.push(lineChunk);
+      usedChars += addChars;
+      usedBytes += addBytes;
+      shownHits += 1;
+      lastHeader = fileHeader;
+    } else if (shownHits === 0) {
+      const hdrBytes = Buffer.byteLength(hdrChunk, "utf8");
+      const availLineChars =
+        charBudget - usedChars - hdrChunk.length - filesReserveChars - footerCost.chars - 1;
+      const availLineBytes =
+        byteBudget - usedBytes - hdrBytes - filesReserveBytes - footerCost.bytes - 1;
+      const shrunk = fitShrunkMatchLine(cand.line, availLineChars, availLineBytes);
+      if (shrunk) {
+        const sChunk = `\n${shrunk}`;
+        if (hdrChunk) hitParts.push(hdrChunk);
+        hitParts.push(sChunk);
+        usedChars += hdrChunk.length + sChunk.length;
+        usedBytes += hdrBytes + Buffer.byteLength(sChunk, "utf8");
+        shownHits += 1;
+        lastHeader = fileHeader;
+      }
+      break;
+    } else {
+      break;
+    }
+  }
+
+  const hitsText = hitParts.join("");
+  const remChars = bounded ? charBudget - usedChars - footerCost.chars : Infinity;
+  const remBytes = bounded ? byteBudget - usedBytes - footerCost.bytes : Infinity;
+
+  let filesLine = "";
+  const fullFilesLine = `\nFiles: ${fileItems.join(", ")}`;
+  if (
+    !bounded ||
+    (fullFilesLine.length <= remChars && Buffer.byteLength(fullFilesLine, "utf8") <= remBytes)
+  ) {
+    filesLine = fullFilesLine;
+  } else {
+    const named: string[] = [];
+    let bestLine = "";
+    for (let i = 0; i < fileItems.length; i++) {
+      const item = fileItems[i]!;
+      const leftAfter = fileItems.length - (i + 1);
+      const list = named.length === 0 ? item : `${named.join(", ")}, ${item}`;
+      const suffix = leftAfter > 0 ? `, +${leftAfter} more` : "";
+      const candidate = `\nFiles: ${list}${suffix}`;
+      if (
+        candidate.length <= remChars &&
+        Buffer.byteLength(candidate, "utf8") <= remBytes
+      ) {
+        named.push(item);
+        bestLine = candidate;
+      } else {
+        break;
+      }
+    }
+    filesLine = bestLine;
+  }
+
+  const out = `${hitsText}${filesLine}${fullFooter}`;
+  return fits(out) ? out : null;
 }
 
 interface TextCost {
@@ -2715,6 +2992,7 @@ interface BudgetedLineEntry {
 
 interface BudgetedFileState {
   file: string;
+  rawFile: string;
   headerCost: TextCost;
   matchEntries: BudgetedLineEntry[];
   contextEntries: BudgetedLineEntry[];
@@ -2850,8 +3128,7 @@ function formatBudgetedContentSection(params: {
     const contextEntries: BudgetedLineEntry[] = [];
     let firstMatchLine: SearchLine | undefined;
     for (const l of fm.lines) {
-      const sep = l.isMatch ? ":" : "-";
-      const formatted = `  ${l.lineNumber}${sep} ${formatLineSnippet(l)}`;
+      const formatted = formatRenderedLine(l);
       const entry: BudgetedLineEntry = {
         lineNumber: l.lineNumber,
         isMatch: l.isMatch,
@@ -2873,6 +3150,7 @@ function formatBudgetedContentSection(params: {
     const displayFile = formatMatchedFileHeader(fm);
     states.push({
       file: displayFile,
+      rawFile: fm.file,
       headerCost: {
         chars: 1 + displayFile.length,
         bytes: 1 + Buffer.byteLength(displayFile, "utf8"),
@@ -3278,10 +3556,13 @@ function formatBudgetedContentSection(params: {
   for (let f = 0; f < shownFiles; f++) {
     const st = states[f]!;
     parts.push(`\n${st.file}`);
-    const chosenLines = [
-      ...st.matchEntries.slice(0, st.shownMatches),
-      ...st.selectedContexts,
-    ].sort((a, b) => a.lineNumber - b.lineNumber);
+    const chosenLines =
+      st.selectedContexts.length > 0
+        ? [
+            ...st.matchEntries.slice(0, st.shownMatches),
+            ...st.selectedContexts,
+          ].sort((a, b) => a.lineNumber - b.lineNumber)
+        : st.matchEntries.slice(0, st.shownMatches);
     for (const line of chosenLines) {
       parts.push(`\n${line.formatted}`);
     }
@@ -3319,7 +3600,7 @@ function formatBudgetedContentSection(params: {
     const remBytes = byteBudget - Buffer.byteLength(bodySoFar, "utf8") - truncCost.bytes;
     const unshown = states.slice(shownFiles);
 
-    const allItems = unshown.map((st) => `${st.file} (${st.matchEntries.length})`);
+    const allItems = unshown.map((st) => `${st.rawFile} (${st.matchEntries.length})`);
     const allLine = `\n... [more files: ${allItems.join(", ")}]`;
     if (
       allLine.length <= remChars &&
@@ -3421,6 +3702,9 @@ interface ExecutedQuerySection {
     totalMatches: number;
     truncated: boolean;
     contextLines: number;
+    outputModeOmitted: boolean;
+    pattern: string;
+    caseSensitive: boolean;
     permissionDenied?: boolean;
     budgetExceeded?: boolean;
     discoveryNote?: string;
@@ -4062,6 +4346,7 @@ async function executeSingleQuery(
         };
       }
       if (isSymbol) {
+        await annotateMatchedFilesWithHints(res.files, baseCwd, budget);
         const sec = buildSymbolSection({
           header,
           files: res.files,
@@ -4094,13 +4379,22 @@ async function executeSingleQuery(
           customFit: wrapCustomFitWithPermNote(sec.customFit, permNote),
         };
       }
-
       const sortedFiles =
         res.files.length > 1 ? demoteAndSortFiles(res.files, tierOpts).files : res.files;
+      const effectiveContextLines = clampInt(query.contextLines, 0, MAX_CONTEXT_LINES, 0);
+      const orderedFiles =
+        query.type === "text" &&
+        isBareIdentifier(query.pattern) &&
+        effectiveContextLines === 0 &&
+        !query.multiline &&
+        sortedFiles.length >= 3
+          ? bubbleDefinitionMatches(sortedFiles, query.pattern, effectiveCaseSensitive)
+          : sortedFiles;
+      await annotateMatchedFilesWithHints(orderedFiles, baseCwd, budget);
       const facetSummary =
-        sortedFiles.length > 0
+        orderedFiles.length > 0
           ? computeFacetSummary({
-              files: sortedFiles,
+              files: orderedFiles,
               needle: query.pattern,
               queryType: query.type,
               caseSensitive: effectiveCaseSensitive,
@@ -4126,15 +4420,15 @@ async function executeSingleQuery(
       const metaPrefix = prefixLines.length > 0 ? `${prefixLines.join("\n")}\n` : "";
 
       const formattedBody =
-        sortedFiles.length === 0 && res.budgetExceeded
+        orderedFiles.length === 0 && res.budgetExceeded
           ? "(no matches before scan budget reached — narrow 'path' or 'glob')"
-          : formatFileMatches(sortedFiles, res.totalMatches, res.truncated) +
-            (res.budgetExceeded && sortedFiles.length > 0
+          : formatFileMatches(orderedFiles, res.totalMatches, res.truncated) +
+            (res.budgetExceeded && orderedFiles.length > 0
               ? "\n... [scan budget reached — narrow 'path' or 'glob']"
               : "");
-      const alreadyNotedTruncation = Boolean(res.truncated && sortedFiles.length > 0);
+      const alreadyNotedTruncation = Boolean(res.truncated && orderedFiles.length > 0);
       const verdict = formatSearchVerdict({
-        matchCount: sortedFiles.length > 0 ? res.totalMatches : 0,
+        matchCount: orderedFiles.length > 0 ? res.totalMatches : 0,
         maxResults: requestedMax,
         hitCap: res.truncated,
         timedOut: res.budgetExceeded,
@@ -4151,12 +4445,15 @@ async function executeSingleQuery(
         text,
         ...(textWithoutFacets ? { textWithoutFacets } : {}),
         contentResult:
-          sortedFiles.length > 0
+          orderedFiles.length > 0
             ? {
-                files: sortedFiles,
+                files: orderedFiles,
                 totalMatches: res.totalMatches,
                 truncated: res.truncated,
-                contextLines: clampInt(query.contextLines, 0, MAX_CONTEXT_LINES, 0),
+                contextLines: effectiveContextLines,
+                outputModeOmitted: query.outputMode === undefined,
+                pattern: query.pattern,
+                caseSensitive: query.caseSensitive !== false,
                 ...(res.permissionDenied ? { permissionDenied: true } : {}),
                 ...(res.budgetExceeded ? { budgetExceeded: true } : {}),
                 ...(discoveryNote ? { discoveryNote, shortDiscoveryNote } : {}),
@@ -4355,13 +4652,68 @@ export async function runBatchSearch(
     ...(walkQueryCount >= 1
       ? { ignoreCache: new Map<string, Promise<GitignoreRule[]>>() }
       : {}),
+    ...(needsTextSearch
+      ? { statCache: new Map<string, Promise<Stats | null>>() }
+      : {}),
   };
 
-  const executed = await Promise.all(
+  const rawExecuted = await Promise.all(
     queries.map((q, idx) => executeSingleQuery(q, idx, baseCwd, useRg, budget)),
   );
 
   const separator = "\n\n";
+  const sepChars = separator.length * Math.max(0, rawExecuted.length - 1);
+  const sepBytes = Buffer.byteLength(separator, "utf8") * Math.max(0, rawExecuted.length - 1);
+
+  // Auto-compact broad default-mode (outputMode omitted) text/regex overflows spanning >= 12 files
+  const preCharLens = rawExecuted.map((e) => e.text.length);
+  const preByteLens = rawExecuted.map((e) => Buffer.byteLength(e.text, "utf8"));
+  const preJoinedChars = preCharLens.reduce((acc, n) => acc + n, 0) + sepChars;
+  const preJoinedBytes = preByteLens.reduce((acc, n) => acc + n, 0) + sepBytes;
+  const preByteBudgets =
+    preJoinedBytes > maxBytes
+      ? computeWaterFillBudgets(preByteLens, Math.max(0, maxBytes - sepBytes))
+      : preByteLens.map(() => maxBytes);
+  const preCharBudgets =
+    preJoinedChars > maxChars
+      ? computeWaterFillBudgets(preCharLens, Math.max(0, maxChars - sepChars))
+      : preCharLens.map(() => maxChars);
+
+  const executed = rawExecuted.map((ex, idx): ExecutedQuerySection => {
+    const cr = ex.contentResult;
+    if (!cr || !cr.outputModeOmitted || cr.files.length < AUTO_COMPACT_MIN_FILES) {
+      return ex;
+    }
+    const qCharBudget = preCharBudgets[idx] ?? maxChars;
+    const qByteBudget = preByteBudgets[idx] ?? maxBytes;
+    const hitsBroadOverflow =
+      cr.truncated ||
+      preCharLens[idx]! > qCharBudget * AUTO_COMPACT_OVERFLOW_RATIO ||
+      preByteLens[idx]! > qByteBudget * AUTO_COMPACT_OVERFLOW_RATIO;
+    if (!hitsBroadOverflow) {
+      return ex;
+    }
+    const permNote = cr.permissionDenied ? PERMISSION_DENIED_WARNING : "";
+    const renderCompact = (cb: number, bb: number): string | null =>
+      formatAutoCompactedSection({
+        header: ex.header,
+        files: cr.files,
+        totalMatches: cr.totalMatches,
+        pattern: cr.pattern,
+        caseSensitive: cr.caseSensitive,
+        permNote,
+        charBudget: cb,
+        byteBudget: bb,
+      });
+    const compactText = renderCompact(Infinity, Infinity);
+    if (!compactText) return ex;
+    return {
+      header: ex.header,
+      text: compactText,
+      customFit: renderCompact,
+    };
+  });
+
   // Optional facet headers must never push an otherwise-fitting batch over maxChars/maxBytes
   // and evict real matches or trigger unnecessary spill files.
   let baseSections = executed.map((e) => e.text);
@@ -4387,8 +4739,6 @@ export async function runBatchSearch(
   const rawSections = dedupInitial.texts;
   const joined = rawSections.join(separator);
   const joinedBytes = Buffer.byteLength(joined, "utf8");
-  const sepChars = separator.length * Math.max(0, rawSections.length - 1);
-  const sepBytes = Buffer.byteLength(separator, "utf8") * Math.max(0, rawSections.length - 1);
   const rawCharLens = rawSections.map((s) => s.length);
   const rawByteLens = rawSections.map((s) => Buffer.byteLength(s, "utf8"));
 
