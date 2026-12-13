@@ -1750,6 +1750,9 @@ async function runTextOrRegexWithNode(
       dirCache: budget.dirCache,
       respectGitignore: true,
       ignoreCache: budget.ignoreCache,
+      ignoreBoundaryRoot: baseCwd,
+      unignoreGitignoreDir:
+        rawGlob && !globNegated ? (dirName) => globTargetsDir(rawGlob, dirName) : undefined,
     });
     discoveryTruncated = walked.truncated;
     if (walked.timedOut || walked.dirsTruncated) {
@@ -2129,6 +2132,9 @@ async function runGlobQuery(
   }
 
   const scanLimit = Math.max(maxResults + 1, 2000);
+  const unignoreGitignoreDir = !pattern.startsWith("!")
+    ? (dirName: string) => globTargetsDir(pattern, dirName)
+    : undefined;
   const walked = await walkFiles(searchRoot, {
     maxFiles: scanLimit,
     includeHidden,
@@ -2137,6 +2143,8 @@ async function runGlobQuery(
     dirCache: budget.dirCache,
     respectGitignore: true,
     ignoreCache: budget.ignoreCache,
+    ignoreBoundaryRoot: baseCwd,
+    unignoreGitignoreDir,
     fileFilter: (relPosix) => {
       if (!matchesType(relPosix)) return false;
       if (matcher.test(relPosix)) return true;
@@ -2170,6 +2178,8 @@ async function runGlobQuery(
       dirCache: budget.dirCache,
       respectGitignore: true,
       ignoreCache: budget.ignoreCache,
+      ignoreBoundaryRoot: baseCwd,
+      unignoreGitignoreDir,
       fileFilter: (relPosix) => {
         if (!matchesType(relPosix)) return false;
         const base = relPosix.split("/").pop() ?? relPosix;
@@ -2238,6 +2248,7 @@ async function runFuzzyQuery(
         dirCache: budget.dirCache,
         respectGitignore: true,
         ignoreCache: budget.ignoreCache,
+        ignoreBoundaryRoot: baseCwd,
       });
   if (
     !isFileTarget &&
@@ -2253,6 +2264,7 @@ async function runFuzzyQuery(
         rootDir: searchRoot,
         realRootDir,
         includeHidden,
+        respectGitignore: true,
         files: walked.files,
         truncated: false,
         timedOut: false,
