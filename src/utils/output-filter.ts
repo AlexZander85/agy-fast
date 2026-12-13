@@ -239,6 +239,98 @@ export function sliceSafeCharsTail(text: string, maxChars: number): string {
   return text.slice(start);
 }
 
+function splitsSurrogatePair(text: string, index: number): boolean {
+  if (index <= 0 || index >= text.length) return false;
+  const before = text.charCodeAt(index - 1);
+  const after = text.charCodeAt(index);
+  return before >= 0xd800 && before <= 0xdbff && after >= 0xdc00 && after <= 0xdfff;
+}
+
+/**
+ * Slices `text[start..end]` without ever splitting a UTF-16 surrogate pair
+ * at either boundary.
+ */
+export function sliceSafeSurrogates(
+  text: string,
+  start: number,
+  end = text.length,
+): string {
+  const len = text.length;
+  let safeStart = Number.isFinite(start)
+    ? Math.max(0, Math.min(len, Math.trunc(start)))
+    : 0;
+  let safeEnd = Number.isFinite(end)
+    ? Math.max(safeStart, Math.min(len, Math.trunc(end)))
+    : len;
+  if (splitsSurrogatePair(text, safeStart)) {
+    safeStart += 1;
+  }
+  if (splitsSurrogatePair(text, safeEnd)) {
+    safeEnd -= 1;
+  }
+  return text.slice(safeStart, Math.max(safeStart, safeEnd));
+}
+
+/**
+ * Truncates a long line to `maxChars` without splitting UTF-16 surrogate pairs.
+ * When `matchIndex` is provided and falls past the prefix window, centers the
+ * kept window around `[matchIndex, matchIndex + matchLength)` with `...` markers.
+ */
+export function truncateLineCentered(
+  line: string,
+  maxChars: number,
+  matchIndex?: number,
+  matchLength?: number,
+): string {
+  if (!Number.isFinite(maxChars) || maxChars <= 0) return "";
+  const limit = Math.trunc(maxChars);
+  if (limit <= 0) return "";
+  if (line.length <= limit) return line;
+  if (matchIndex === undefined || !Number.isFinite(matchIndex)) {
+    return `${sliceSafeChars(line, limit)}...`;
+  }
+
+  const len = line.length;
+  const mStart = Math.max(0, Math.min(len, Math.trunc(matchIndex)));
+  const rawMatchLen =
+    matchLength !== undefined && Number.isFinite(matchLength) && matchLength > 0
+      ? Math.trunc(matchLength)
+      : 0;
+  const mEnd = Math.max(mStart, Math.min(len, mStart + rawMatchLen));
+
+  // Keep prefix truncation whenever the matched span fits inside [0, limit]
+  const prefix = sliceSafeChars(line, limit);
+  if (mStart < prefix.length && mEnd <= prefix.length) {
+    return `${prefix}...`;
+  }
+
+  // Center a ~limit window around [mStart, mEnd] while keeping match start visible
+  const matchLen = mEnd - mStart;
+  const lead =
+    matchLen >= limit
+      ? Math.min(Math.floor(limit * 0.1), mStart)
+      : Math.min(
+          Math.min(80, Math.floor(limit * 0.35)),
+          Math.floor((limit - matchLen) / 2),
+        );
+
+  let winStart = Math.max(0, mStart - lead);
+  let winEnd = Math.min(len, winStart + limit);
+  if (winEnd === len) {
+    winStart = Math.max(0, winEnd - limit);
+  }
+
+  // If the match itself starts on the low half of a surrogate pair, include the high half
+  if (winStart === mStart && splitsSurrogatePair(line, winStart)) {
+    winStart -= 1;
+  }
+
+  const body = sliceSafeSurrogates(line, winStart, winEnd);
+  const leadEllipsis = winStart > 0 ? "..." : "";
+  const trailEllipsis = winEnd < len ? "..." : "";
+  return `${leadEllipsis}${body}${trailEllipsis}`;
+}
+
 export function truncateHeadTailWithNotice(
   text: string,
   maxChars: number,
@@ -611,6 +703,36 @@ function isUnambiguousTestPassLine(trimmed: string): boolean {
   return UNAMBIGUOUS_TEST_PASS_PATTERNS.some((re) => re.test(trimmed));
 }
 
+/**
+ * Failure-section boundary headers across test runners (Cargo, Jest/Vitest, Go,
+ * Python unittest/pytest, tracebacks, assertion blocks). Once encountered in a
+ * failing command's output, compact noise/green-line filtering enters a terminal
+ * `inFailureSection = true` state so captured test stdout printing `PASS` or
+ * `... ok` inside a panic/failure report is never dropped.
+ */
+const FAILURE_SECTION_BOUNDARY_PATTERN =
+  /^(?:failures:\s*$|FAIL(?:\s|\t)\S|---\s+FAIL:|FAILED\s*\(|Traceback \(most recent call last\):|={3,}\s*(?:FAILURES|ERRORS)\s*={3,}\s*$|⎯+\s*Failed Tests\b)|\bAssertionError\b/;
+
+export function isFailureSectionBoundary(line: string): boolean {
+  const trimmed = line.trim();
+  if (!trimmed) return false;
+  if (isUnambiguousTestPassLine(trimmed)) return false;
+  const { prefix, inner } = stripMonorepoPrefix(trimmed);
+  if (prefix && isUnambiguousTestPassLine(inner)) return false;
+  return (
+    FAILURE_SECTION_BOUNDARY_PATTERN.test(trimmed) ||
+    (prefix.length > 0 && FAILURE_SECTION_BOUNDARY_PATTERN.test(inner))
+  );
+}
+
+/**
+ * Safety net: reports whether compact filtering produced an empty or
+ * whitespace-only string from non-empty raw output.
+ */
+export function shouldRestoreRaw(filtered: string, raw: string): boolean {
+  return filtered.trim().length === 0 && raw.trim().length > 0;
+}
+
 const MIN_FOLD_RUN_LINES = 4;
 const PROTECTED_TAIL_LINES = 15;
 
@@ -658,9 +780,21 @@ function foldGreenBuildPhaseLines(lines: string[]): {
 
   const out: string[] = [];
   let collapsedLines = 0;
+  let inFailureSection = false;
   let i = 0;
 
   while (i < foldableEnd) {
+    if (inFailureSection) {
+      out.push(lines[i]!);
+      i++;
+      continue;
+    }
+    if (isFailureSectionBoundary(lines[i]!)) {
+      inFailureSection = true;
+      out.push(lines[i]!);
+      i++;
+      continue;
+    }
     if (!isGreenBuildOrPassLine(lines[i]!)) {
       out.push(lines[i]!);
       i++;
@@ -843,6 +977,7 @@ function compactLongFailureLines(lines: string[], maxChars: number): string {
 
   // Locate first root-cause / real error line and build error+tail candidate set
   let firstErrorLineIdx = -1;
+  let inFailureSection = false;
   const keepIndices = new Set<number>();
 
   for (let i = 0; i < lines.length; i++) {
@@ -850,13 +985,18 @@ function compactLongFailureLines(lines: string[], maxChars: number): string {
     const trimmed = line.trim();
     const monoMatch = MONOREPO_PREFIX_PATTERN.exec(trimmed);
     const monoInner = monoMatch ? trimmed.slice(monoMatch[0].length).trim() : "";
+    const isBoundary = isFailureSectionBoundary(line);
+    if (!inFailureSection && isBoundary) {
+      inFailureSection = true;
+    }
     if (
-      isUnambiguousTestPassLine(trimmed) ||
-      (monoInner.length > 0 && isUnambiguousTestPassLine(monoInner))
+      !inFailureSection &&
+      (isUnambiguousTestPassLine(trimmed) ||
+        (monoInner.length > 0 && isUnambiguousTestPassLine(monoInner)))
     ) {
       continue;
     }
-    if (isRootCauseHeaderLine(line)) {
+    if (isRootCauseHeaderLine(line) || isBoundary) {
       if (firstErrorLineIdx === -1) firstErrorLineIdx = i;
       const from = Math.max(0, i - 1);
       const to = Math.min(lines.length - 1, i + 8);
@@ -1128,6 +1268,7 @@ export interface PreparedCompactCommandOutput {
   passBaseText?: string;
   passSignals?: string;
   foldedLines?: string[];
+  rawFallbackText?: string;
   collapsedLines: number;
   rawLines: number;
   rawChars: number;
@@ -1416,15 +1557,19 @@ export function prepareCompactCommandOutput(
       };
     }
     const summarized = summarizePassingOutput(combined);
+    const bodyText = shouldRestoreRaw(summarized.bodyText, combined)
+      ? combined.trim()
+      : summarized.bodyText;
     return {
       kind: summarized.kind,
-      bodyText: summarized.bodyText,
+      bodyText,
       ...(summarized.passBaseText !== undefined
         ? { passBaseText: summarized.passBaseText }
         : {}),
       ...(summarized.passSignals !== undefined
         ? { passSignals: summarized.passSignals }
         : {}),
+      rawFallbackText: combined,
       collapsedLines: 0,
       rawLines,
       rawChars,
@@ -1432,6 +1577,22 @@ export function prepareCompactCommandOutput(
   }
 
   if (!combined) {
+    const rawCombined = [params.stdout, params.stderr]
+      .filter((s) => s.length > 0)
+      .join("\n");
+    const strippedRaw = stripAnsi(rawCombined).replace(/\r\n?/g, "\n").trim();
+    if (shouldRestoreRaw(combined, strippedRaw)) {
+      const restoredLines = strippedRaw.split("\n");
+      return {
+        kind: "fail-lines",
+        bodyText: strippedRaw,
+        foldedLines: restoredLines,
+        rawFallbackText: strippedRaw,
+        collapsedLines: 0,
+        rawLines: restoredLines.length,
+        rawChars: strippedRaw.length,
+      };
+    }
     const fatalExitLabel = params.signal ? null : describeFatalExitCode(params.exitCode);
     const bodyText = params.signal
       ? `Terminated by ${formatExitFailureLabel(params.exitCode, params.signal)}`
@@ -1448,15 +1609,35 @@ export function prepareCompactCommandOutput(
   }
 
   const splitLines = combined.split("\n");
-  const filteredLines = splitLines.filter((line) => !isFailureNoiseLine(line));
-  const cleanedLines = filteredLines.length > 0 ? filteredLines : splitLines;
+  let inFailureSection = false;
+  const filteredLines: string[] = [];
+  for (const line of splitLines) {
+    if (!inFailureSection && isFailureSectionBoundary(line)) {
+      inFailureSection = true;
+    }
+    if (inFailureSection || !isFailureNoiseLine(line)) {
+      filteredLines.push(line);
+    }
+  }
+  const cleanedLines = shouldRestoreRaw(filteredLines.join("\n"), combined)
+    ? splitLines
+    : filteredLines;
 
   const { lines: foldedLines, collapsedLines } = foldGreenBuildPhaseLines(cleanedLines);
+  let bodyText = foldedLines.join("\n");
+  let finalLines = foldedLines;
+  let finalCollapsed = collapsedLines;
+  if (shouldRestoreRaw(bodyText, combined)) {
+    bodyText = combined;
+    finalLines = splitLines;
+    finalCollapsed = 0;
+  }
   return {
     kind: "fail-lines",
-    bodyText: foldedLines.join("\n"),
-    foldedLines,
-    collapsedLines,
+    bodyText,
+    foldedLines: finalLines,
+    rawFallbackText: combined,
+    collapsedLines: finalCollapsed,
     rawLines,
     rawChars,
   };
@@ -1551,16 +1732,29 @@ export function renderPreparedCompactCommandOutput(
   }
 
   if (prepared.bodyText.length <= maxChars) {
+    const safeText =
+      maxChars > 0 &&
+      prepared.rawFallbackText &&
+      shouldRestoreRaw(prepared.bodyText, prepared.rawFallbackText)
+        ? truncateHeadTailWithNotice(prepared.rawFallbackText, maxChars)
+        : prepared.bodyText;
     return {
-      text: prepared.bodyText,
+      text: safeText,
       collapsedLines: prepared.collapsedLines,
-      truncated: false,
+      truncated: safeText !== prepared.bodyText,
       rawLines: prepared.rawLines,
       rawChars: prepared.rawChars,
     };
   }
 
-  const text = compactLongFailureLines(prepared.foldedLines ?? [], maxChars);
+  let text = compactLongFailureLines(prepared.foldedLines ?? [], maxChars);
+  if (
+    maxChars > 0 &&
+    prepared.rawFallbackText &&
+    shouldRestoreRaw(text, prepared.rawFallbackText)
+  ) {
+    text = truncateHeadTailWithNotice(prepared.rawFallbackText, maxChars);
+  }
   return {
     text,
     collapsedLines: prepared.collapsedLines,

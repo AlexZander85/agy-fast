@@ -8,6 +8,7 @@ export interface ExecResult {
   signal: NodeJS.Signals | null;
   timedOut: boolean;
   aborted?: boolean;
+  pipeHeldOpen?: boolean;
   durationMs: number;
   stdout: string;
   stderr: string;
@@ -19,11 +20,15 @@ export interface ExecOptions {
   cwd: string;
   timeoutMs: number;
   maxOutputBytes?: number;
+  pipeDrainGraceMs?: number;
   env?: NodeJS.ProcessEnv;
   signal?: AbortSignal;
 }
 
 const DEFAULT_MAX_OUTPUT_BYTES = 1024 * 1024; // 1 MiB
+export const DEFAULT_PIPE_DRAIN_GRACE_MS = 150;
+export const PIPE_HELD_OPEN_NOTICE =
+  "[output may be incomplete -- background process held pipe open]";
 
 const WINDOWS_CODEPAGE_LABELS: Record<number, string> = {
   866: "ibm866",
@@ -3104,6 +3109,7 @@ function spawnAndCollect(
     let stderrTruncated = false;
     let timedOut = false;
     let aborted = false;
+    let pipeHeldOpen = false;
     let settled = false;
 
     const stdoutChunks: Buffer[] = [];
@@ -3138,10 +3144,12 @@ function spawnAndCollect(
     }
 
     let settleFallbackTimer: NodeJS.Timeout | null = null;
+    let pipeDrainTimer: NodeJS.Timeout | null = null;
     let onAbort: (() => void) | null = null;
     const timer = setTimeout(() => {
       if (settled || aborted || timedOut) return;
       timedOut = true;
+      if (pipeDrainTimer) clearTimeout(pipeDrainTimer);
       killChildTree(child.pid, detached);
       settleFallbackTimer = setTimeout(() => {
         child.stdout?.destroy();
@@ -3164,6 +3172,7 @@ function spawnAndCollect(
       }
       clearTimeout(timer);
       if (settleFallbackTimer) clearTimeout(settleFallbackTimer);
+      if (pipeDrainTimer) clearTimeout(pipeDrainTimer);
       if (onAbort) {
         options.signal?.removeEventListener("abort", onAbort);
       }
@@ -3172,6 +3181,7 @@ function spawnAndCollect(
         signal,
         timedOut,
         ...(aborted ? { aborted: true } : {}),
+        ...(pipeHeldOpen ? { pipeHeldOpen: true } : {}),
         durationMs: Date.now() - startMs,
         stdout: decodeProcessOutput(Buffer.concat(stdoutChunks), stdoutTruncated),
         stderr: decodeProcessOutput(Buffer.concat(stderrChunks), stderrTruncated),
@@ -3216,6 +3226,25 @@ function spawnAndCollect(
       finish(null, null, err.message);
     });
 
+    child.on("exit", (code, signal) => {
+      if (settled || timedOut || aborted) return;
+      const graceMs =
+        options.pipeDrainGraceMs !== undefined &&
+        Number.isFinite(options.pipeDrainGraceMs) &&
+        options.pipeDrainGraceMs >= 0
+          ? Math.trunc(options.pipeDrainGraceMs)
+          : DEFAULT_PIPE_DRAIN_GRACE_MS;
+      if (pipeDrainTimer) clearTimeout(pipeDrainTimer);
+      pipeDrainTimer = setTimeout(() => {
+        if (settled || timedOut || aborted) return;
+        pipeHeldOpen = true;
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        finish(code, signal);
+      }, graceMs);
+      pipeDrainTimer.unref();
+    });
+
     child.on("close", (code, signal) => {
       finish(code, signal);
     });
@@ -3225,6 +3254,7 @@ function spawnAndCollect(
         if (settled || timedOut || aborted) return;
         aborted = true;
         clearTimeout(timer);
+        if (pipeDrainTimer) clearTimeout(pipeDrainTimer);
         killChildTree(child.pid, detached);
         settleFallbackTimer = setTimeout(() => {
           child.stdout?.destroy();

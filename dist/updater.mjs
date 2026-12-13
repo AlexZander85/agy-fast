@@ -19,6 +19,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 var DEFAULT_MAX_OUTPUT_BYTES = 1024 * 1024;
+var DEFAULT_PIPE_DRAIN_GRACE_MS = 150;
 var WINDOWS_CODEPAGE_LABELS = {
   866: "ibm866",
   874: "windows-874",
@@ -332,6 +333,7 @@ function spawnAndCollect(commandOrBin, args, shell, options) {
     let stderrTruncated = false;
     let timedOut = false;
     let aborted = false;
+    let pipeHeldOpen = false;
     let settled = false;
     const stdoutChunks = [];
     const stderrChunks = [];
@@ -362,10 +364,12 @@ function spawnAndCollect(commandOrBin, args, shell, options) {
       activeChildTrees.set(child.pid, detached);
     }
     let settleFallbackTimer = null;
+    let pipeDrainTimer = null;
     let onAbort = null;
     const timer = setTimeout(() => {
       if (settled || aborted || timedOut) return;
       timedOut = true;
+      if (pipeDrainTimer) clearTimeout(pipeDrainTimer);
       killChildTree(child.pid, detached);
       settleFallbackTimer = setTimeout(() => {
         child.stdout?.destroy();
@@ -383,6 +387,7 @@ function spawnAndCollect(commandOrBin, args, shell, options) {
       }
       clearTimeout(timer);
       if (settleFallbackTimer) clearTimeout(settleFallbackTimer);
+      if (pipeDrainTimer) clearTimeout(pipeDrainTimer);
       if (onAbort) {
         options.signal?.removeEventListener("abort", onAbort);
       }
@@ -391,6 +396,7 @@ function spawnAndCollect(commandOrBin, args, shell, options) {
         signal,
         timedOut,
         ...aborted ? { aborted: true } : {},
+        ...pipeHeldOpen ? { pipeHeldOpen: true } : {},
         durationMs: Date.now() - startMs,
         stdout: decodeProcessOutput(Buffer.concat(stdoutChunks), stdoutTruncated),
         stderr: decodeProcessOutput(Buffer.concat(stderrChunks), stderrTruncated),
@@ -431,6 +437,19 @@ function spawnAndCollect(commandOrBin, args, shell, options) {
     child.on("error", (err) => {
       finish(null, null, err.message);
     });
+    child.on("exit", (code, signal) => {
+      if (settled || timedOut || aborted) return;
+      const graceMs = options.pipeDrainGraceMs !== void 0 && Number.isFinite(options.pipeDrainGraceMs) && options.pipeDrainGraceMs >= 0 ? Math.trunc(options.pipeDrainGraceMs) : DEFAULT_PIPE_DRAIN_GRACE_MS;
+      if (pipeDrainTimer) clearTimeout(pipeDrainTimer);
+      pipeDrainTimer = setTimeout(() => {
+        if (settled || timedOut || aborted) return;
+        pipeHeldOpen = true;
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        finish(code, signal);
+      }, graceMs);
+      pipeDrainTimer.unref();
+    });
     child.on("close", (code, signal) => {
       finish(code, signal);
     });
@@ -439,6 +458,7 @@ function spawnAndCollect(commandOrBin, args, shell, options) {
         if (settled || timedOut || aborted) return;
         aborted = true;
         clearTimeout(timer);
+        if (pipeDrainTimer) clearTimeout(pipeDrainTimer);
         killChildTree(child.pid, detached);
         settleFallbackTimer = setTimeout(() => {
           child.stdout?.destroy();

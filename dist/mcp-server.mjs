@@ -946,6 +946,58 @@ function sliceSafeCharsTail(text, maxChars) {
   }
   return text.slice(start);
 }
+function splitsSurrogatePair(text, index) {
+  if (index <= 0 || index >= text.length) return false;
+  const before = text.charCodeAt(index - 1);
+  const after = text.charCodeAt(index);
+  return before >= 55296 && before <= 56319 && after >= 56320 && after <= 57343;
+}
+function sliceSafeSurrogates(text, start, end = text.length) {
+  const len = text.length;
+  let safeStart = Number.isFinite(start) ? Math.max(0, Math.min(len, Math.trunc(start))) : 0;
+  let safeEnd = Number.isFinite(end) ? Math.max(safeStart, Math.min(len, Math.trunc(end))) : len;
+  if (splitsSurrogatePair(text, safeStart)) {
+    safeStart += 1;
+  }
+  if (splitsSurrogatePair(text, safeEnd)) {
+    safeEnd -= 1;
+  }
+  return text.slice(safeStart, Math.max(safeStart, safeEnd));
+}
+function truncateLineCentered(line, maxChars, matchIndex, matchLength) {
+  if (!Number.isFinite(maxChars) || maxChars <= 0) return "";
+  const limit = Math.trunc(maxChars);
+  if (limit <= 0) return "";
+  if (line.length <= limit) return line;
+  if (matchIndex === void 0 || !Number.isFinite(matchIndex)) {
+    return `${sliceSafeChars(line, limit)}...`;
+  }
+  const len = line.length;
+  const mStart = Math.max(0, Math.min(len, Math.trunc(matchIndex)));
+  const rawMatchLen = matchLength !== void 0 && Number.isFinite(matchLength) && matchLength > 0 ? Math.trunc(matchLength) : 0;
+  const mEnd = Math.max(mStart, Math.min(len, mStart + rawMatchLen));
+  const prefix = sliceSafeChars(line, limit);
+  if (mStart < prefix.length && mEnd <= prefix.length) {
+    return `${prefix}...`;
+  }
+  const matchLen = mEnd - mStart;
+  const lead = matchLen >= limit ? Math.min(Math.floor(limit * 0.1), mStart) : Math.min(
+    Math.min(80, Math.floor(limit * 0.35)),
+    Math.floor((limit - matchLen) / 2)
+  );
+  let winStart = Math.max(0, mStart - lead);
+  let winEnd = Math.min(len, winStart + limit);
+  if (winEnd === len) {
+    winStart = Math.max(0, winEnd - limit);
+  }
+  if (winStart === mStart && splitsSurrogatePair(line, winStart)) {
+    winStart -= 1;
+  }
+  const body = sliceSafeSurrogates(line, winStart, winEnd);
+  const leadEllipsis = winStart > 0 ? "..." : "";
+  const trailEllipsis = winEnd < len ? "..." : "";
+  return `${leadEllipsis}${body}${trailEllipsis}`;
+}
 function truncateHeadTailWithNotice(text, maxChars) {
   if (!Number.isFinite(maxChars) || maxChars <= 0) return "";
   const limit = Math.trunc(maxChars);
@@ -1197,6 +1249,18 @@ function isUnambiguousTestPassLine(trimmed) {
   if (!trimmed || /[✖✕✘✗×]/.test(trimmed)) return false;
   return UNAMBIGUOUS_TEST_PASS_PATTERNS.some((re) => re.test(trimmed));
 }
+var FAILURE_SECTION_BOUNDARY_PATTERN = /^(?:failures:\s*$|FAIL(?:\s|\t)\S|---\s+FAIL:|FAILED\s*\(|Traceback \(most recent call last\):|={3,}\s*(?:FAILURES|ERRORS)\s*={3,}\s*$|⎯+\s*Failed Tests\b)|\bAssertionError\b/;
+function isFailureSectionBoundary(line) {
+  const trimmed = line.trim();
+  if (!trimmed) return false;
+  if (isUnambiguousTestPassLine(trimmed)) return false;
+  const { prefix, inner } = stripMonorepoPrefix(trimmed);
+  if (prefix && isUnambiguousTestPassLine(inner)) return false;
+  return FAILURE_SECTION_BOUNDARY_PATTERN.test(trimmed) || prefix.length > 0 && FAILURE_SECTION_BOUNDARY_PATTERN.test(inner);
+}
+function shouldRestoreRaw(filtered, raw) {
+  return filtered.trim().length === 0 && raw.trim().length > 0;
+}
 var MIN_FOLD_RUN_LINES = 4;
 var PROTECTED_TAIL_LINES = 15;
 function isGreenBuildOrPassLine(line) {
@@ -1227,8 +1291,20 @@ function foldGreenBuildPhaseLines(lines) {
   }
   const out = [];
   let collapsedLines = 0;
+  let inFailureSection = false;
   let i = 0;
   while (i < foldableEnd) {
+    if (inFailureSection) {
+      out.push(lines[i]);
+      i++;
+      continue;
+    }
+    if (isFailureSectionBoundary(lines[i])) {
+      inFailureSection = true;
+      out.push(lines[i]);
+      i++;
+      continue;
+    }
     if (!isGreenBuildOrPassLine(lines[i])) {
       out.push(lines[i]);
       i++;
@@ -1372,16 +1448,21 @@ function compactLongFailureLines(lines, maxChars) {
     return `...${sliceSafeCharsTail(fullText, limit - 3)}`;
   }
   let firstErrorLineIdx = -1;
+  let inFailureSection = false;
   const keepIndices = /* @__PURE__ */ new Set();
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     const trimmed = line.trim();
     const monoMatch = MONOREPO_PREFIX_PATTERN.exec(trimmed);
     const monoInner = monoMatch ? trimmed.slice(monoMatch[0].length).trim() : "";
-    if (isUnambiguousTestPassLine(trimmed) || monoInner.length > 0 && isUnambiguousTestPassLine(monoInner)) {
+    const isBoundary = isFailureSectionBoundary(line);
+    if (!inFailureSection && isBoundary) {
+      inFailureSection = true;
+    }
+    if (!inFailureSection && (isUnambiguousTestPassLine(trimmed) || monoInner.length > 0 && isUnambiguousTestPassLine(monoInner))) {
       continue;
     }
-    if (isRootCauseHeaderLine(line)) {
+    if (isRootCauseHeaderLine(line) || isBoundary) {
       if (firstErrorLineIdx === -1) firstErrorLineIdx = i;
       const from = Math.max(0, i - 1);
       const to = Math.min(lines.length - 1, i + 8);
@@ -1793,36 +1874,70 @@ ${tail}` : "TIMED OUT (no output)",
       };
     }
     const summarized = summarizePassingOutput(combined);
+    const bodyText2 = shouldRestoreRaw(summarized.bodyText, combined) ? combined.trim() : summarized.bodyText;
     return {
       kind: summarized.kind,
-      bodyText: summarized.bodyText,
+      bodyText: bodyText2,
       ...summarized.passBaseText !== void 0 ? { passBaseText: summarized.passBaseText } : {},
       ...summarized.passSignals !== void 0 ? { passSignals: summarized.passSignals } : {},
+      rawFallbackText: combined,
       collapsedLines: 0,
       rawLines,
       rawChars
     };
   }
   if (!combined) {
+    const rawCombined = [params.stdout, params.stderr].filter((s) => s.length > 0).join("\n");
+    const strippedRaw = stripAnsi(rawCombined).replace(/\r\n?/g, "\n").trim();
+    if (shouldRestoreRaw(combined, strippedRaw)) {
+      const restoredLines = strippedRaw.split("\n");
+      return {
+        kind: "fail-lines",
+        bodyText: strippedRaw,
+        foldedLines: restoredLines,
+        rawFallbackText: strippedRaw,
+        collapsedLines: 0,
+        rawLines: restoredLines.length,
+        rawChars: strippedRaw.length
+      };
+    }
     const fatalExitLabel = params.signal ? null : describeFatalExitCode(params.exitCode);
-    const bodyText = params.signal ? `Terminated by ${formatExitFailureLabel(params.exitCode, params.signal)}` : fatalExitLabel ? `Terminated (${fatalExitLabel})` : `Exited with code ${params.exitCode ?? "unknown"}`;
+    const bodyText2 = params.signal ? `Terminated by ${formatExitFailureLabel(params.exitCode, params.signal)}` : fatalExitLabel ? `Terminated (${fatalExitLabel})` : `Exited with code ${params.exitCode ?? "unknown"}`;
     return {
       kind: "fail-empty",
-      bodyText,
+      bodyText: bodyText2,
       collapsedLines: 0,
       rawLines: 0,
       rawChars: 0
     };
   }
   const splitLines = combined.split("\n");
-  const filteredLines = splitLines.filter((line) => !isFailureNoiseLine(line));
-  const cleanedLines = filteredLines.length > 0 ? filteredLines : splitLines;
+  let inFailureSection = false;
+  const filteredLines = [];
+  for (const line of splitLines) {
+    if (!inFailureSection && isFailureSectionBoundary(line)) {
+      inFailureSection = true;
+    }
+    if (inFailureSection || !isFailureNoiseLine(line)) {
+      filteredLines.push(line);
+    }
+  }
+  const cleanedLines = shouldRestoreRaw(filteredLines.join("\n"), combined) ? splitLines : filteredLines;
   const { lines: foldedLines, collapsedLines } = foldGreenBuildPhaseLines(cleanedLines);
+  let bodyText = foldedLines.join("\n");
+  let finalLines = foldedLines;
+  let finalCollapsed = collapsedLines;
+  if (shouldRestoreRaw(bodyText, combined)) {
+    bodyText = combined;
+    finalLines = splitLines;
+    finalCollapsed = 0;
+  }
   return {
     kind: "fail-lines",
-    bodyText: foldedLines.join("\n"),
-    foldedLines,
-    collapsedLines,
+    bodyText,
+    foldedLines: finalLines,
+    rawFallbackText: combined,
+    collapsedLines: finalCollapsed,
     rawLines,
     rawChars
   };
@@ -1903,15 +2018,19 @@ function renderPreparedCompactCommandOutput(prepared, maxChars) {
     };
   }
   if (prepared.bodyText.length <= maxChars) {
+    const safeText = maxChars > 0 && prepared.rawFallbackText && shouldRestoreRaw(prepared.bodyText, prepared.rawFallbackText) ? truncateHeadTailWithNotice(prepared.rawFallbackText, maxChars) : prepared.bodyText;
     return {
-      text: prepared.bodyText,
+      text: safeText,
       collapsedLines: prepared.collapsedLines,
-      truncated: false,
+      truncated: safeText !== prepared.bodyText,
       rawLines: prepared.rawLines,
       rawChars: prepared.rawChars
     };
   }
-  const text = compactLongFailureLines(prepared.foldedLines ?? [], maxChars);
+  let text = compactLongFailureLines(prepared.foldedLines ?? [], maxChars);
+  if (maxChars > 0 && prepared.rawFallbackText && shouldRestoreRaw(text, prepared.rawFallbackText)) {
+    text = truncateHeadTailWithNotice(prepared.rawFallbackText, maxChars);
+  }
   return {
     text,
     collapsedLines: prepared.collapsedLines,
@@ -2160,6 +2279,8 @@ import fs3 from "node:fs";
 import os2 from "node:os";
 import path3 from "node:path";
 var DEFAULT_MAX_OUTPUT_BYTES = 1024 * 1024;
+var DEFAULT_PIPE_DRAIN_GRACE_MS = 150;
+var PIPE_HELD_OPEN_NOTICE = "[output may be incomplete -- background process held pipe open]";
 var WINDOWS_CODEPAGE_LABELS = {
   866: "ibm866",
   874: "windows-874",
@@ -4564,6 +4685,7 @@ function spawnAndCollect(commandOrBin, args, shell, options) {
     let stderrTruncated = false;
     let timedOut = false;
     let aborted = false;
+    let pipeHeldOpen = false;
     let settled = false;
     const stdoutChunks = [];
     const stderrChunks = [];
@@ -4594,10 +4716,12 @@ function spawnAndCollect(commandOrBin, args, shell, options) {
       activeChildTrees.set(child.pid, detached);
     }
     let settleFallbackTimer = null;
+    let pipeDrainTimer = null;
     let onAbort = null;
     const timer = setTimeout(() => {
       if (settled || aborted || timedOut) return;
       timedOut = true;
+      if (pipeDrainTimer) clearTimeout(pipeDrainTimer);
       killChildTree(child.pid, detached);
       settleFallbackTimer = setTimeout(() => {
         child.stdout?.destroy();
@@ -4615,6 +4739,7 @@ function spawnAndCollect(commandOrBin, args, shell, options) {
       }
       clearTimeout(timer);
       if (settleFallbackTimer) clearTimeout(settleFallbackTimer);
+      if (pipeDrainTimer) clearTimeout(pipeDrainTimer);
       if (onAbort) {
         options.signal?.removeEventListener("abort", onAbort);
       }
@@ -4623,6 +4748,7 @@ function spawnAndCollect(commandOrBin, args, shell, options) {
         signal,
         timedOut,
         ...aborted ? { aborted: true } : {},
+        ...pipeHeldOpen ? { pipeHeldOpen: true } : {},
         durationMs: Date.now() - startMs,
         stdout: decodeProcessOutput(Buffer.concat(stdoutChunks), stdoutTruncated),
         stderr: decodeProcessOutput(Buffer.concat(stderrChunks), stderrTruncated),
@@ -4663,6 +4789,19 @@ function spawnAndCollect(commandOrBin, args, shell, options) {
     child.on("error", (err) => {
       finish(null, null, err.message);
     });
+    child.on("exit", (code, signal) => {
+      if (settled || timedOut || aborted) return;
+      const graceMs = options.pipeDrainGraceMs !== void 0 && Number.isFinite(options.pipeDrainGraceMs) && options.pipeDrainGraceMs >= 0 ? Math.trunc(options.pipeDrainGraceMs) : DEFAULT_PIPE_DRAIN_GRACE_MS;
+      if (pipeDrainTimer) clearTimeout(pipeDrainTimer);
+      pipeDrainTimer = setTimeout(() => {
+        if (settled || timedOut || aborted) return;
+        pipeHeldOpen = true;
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        finish(code, signal);
+      }, graceMs);
+      pipeDrainTimer.unref();
+    });
     child.on("close", (code, signal) => {
       finish(code, signal);
     });
@@ -4671,6 +4810,7 @@ function spawnAndCollect(commandOrBin, args, shell, options) {
         if (settled || timedOut || aborted) return;
         aborted = true;
         clearTimeout(timer);
+        if (pipeDrainTimer) clearTimeout(pipeDrainTimer);
         killChildTree(child.pid, detached);
         settleFallbackTimer = setTimeout(() => {
           child.stdout?.destroy();
@@ -18377,49 +18517,12 @@ async function runGitQuery(query, searchRoot, budget) {
   return out || "(empty output)";
 }
 var MAX_SEARCH_LINE_CHARS = 240;
-function isHighSurrogate(code) {
-  return code >= 55296 && code <= 56319;
-}
-function isLowSurrogate(code) {
-  return code >= 56320 && code <= 57343;
-}
 function formatLineSnippet(line, maxChars = MAX_SEARCH_LINE_CHARS) {
-  const text = line.text;
-  if (text.length <= maxChars) return text;
   if (!line.isMatch || line.matchStart === void 0) {
-    return `${sliceSafeChars(text, maxChars)}...`;
+    return truncateLineCentered(line.text, maxChars);
   }
-  const len = text.length;
-  const mStart = clampInt(line.matchStart, 0, len);
-  const mEnd = line.matchEnd !== void 0 ? clampInt(line.matchEnd, mStart, len) : mStart;
-  const prefix = sliceSafeChars(text, maxChars);
-  if (mStart < prefix.length && mEnd <= prefix.length) {
-    return `${prefix}...`;
-  }
-  const matchLen = mEnd - mStart;
-  const lead = matchLen >= maxChars ? Math.min(Math.floor(maxChars * 0.1), mStart) : Math.min(
-    Math.min(80, Math.floor(maxChars * 0.35)),
-    Math.floor((maxChars - matchLen) / 2)
-  );
-  let winStart = Math.max(0, mStart - lead);
-  let winEnd = Math.min(len, winStart + maxChars);
-  if (winEnd === len) {
-    winStart = Math.max(0, winEnd - maxChars);
-  }
-  if (winStart > 0 && winStart < len && isLowSurrogate(text.charCodeAt(winStart))) {
-    if (winStart === mStart && isHighSurrogate(text.charCodeAt(winStart - 1))) {
-      winStart -= 1;
-    } else {
-      winStart += 1;
-    }
-  }
-  if (winEnd < len && winEnd > winStart && isHighSurrogate(text.charCodeAt(winEnd - 1))) {
-    winEnd -= 1;
-  }
-  if (winEnd < winStart) winEnd = winStart;
-  const leadEllipsis = winStart > 0 ? "..." : "";
-  const trailEllipsis = winEnd < len ? "..." : "";
-  return `${leadEllipsis}${text.slice(winStart, winEnd)}${trailEllipsis}`;
+  const matchLength = line.matchEnd !== void 0 && line.matchEnd > line.matchStart ? line.matchEnd - line.matchStart : 0;
+  return truncateLineCentered(line.text, maxChars, line.matchStart, matchLength);
 }
 function formatFileMatches(files, totalMatches, truncated) {
   if (files.length === 0) {
@@ -21017,7 +21120,8 @@ $ ${echoCmd}
       cwd: spec.cwd,
       env: checkEnv
     }) : null;
-    const hints = [watchHint, sqHint].filter(Boolean);
+    const pipeNote = result.pipeHeldOpen ? PIPE_HELD_OPEN_NOTICE : null;
+    const hints = [watchHint, sqHint, pipeNote].filter(Boolean);
     const rawBody = hints.length > 0 ? `${baseBody}
 ${hints.join("\n")}` : baseBody;
     const fullBlock = `${fullPrefix}${rawBody}`;
@@ -21082,14 +21186,16 @@ ${hints.join("\n")}` : baseBody;
           error: result.error
         });
         const meta = renderPreparedCompactCommandOutput(preparedPass, 300);
+        const bodyText = result.pipeHeldOpen ? `${meta.text} ${PIPE_HELD_OPEN_NOTICE}` : meta.text;
         const compactHeader = `- [PASS ${result.durationMs}ms] ${spec.name}`;
         const safePassCmd = capCmdDisplay(sanitizeOneLineCmd(spec.command), 120, 120);
-        const fullBlock = `${compactHeader} (\`${safePassCmd}\`): ${meta.text}`;
-        const signalTag = preparedPass.passSignals && meta.text.endsWith(`[${preparedPass.passSignals}]`) ? `[${preparedPass.passSignals}]` : void 0;
+        const fullBlock = `${compactHeader} (\`${safePassCmd}\`): ${bodyText}`;
+        const baseSignalTag = preparedPass.passSignals && meta.text.endsWith(`[${preparedPass.passSignals}]`) ? `[${preparedPass.passSignals}]` : void 0;
+        const signalTag = result.pipeHeldOpen ? baseSignalTag ? `${baseSignalTag} ${PIPE_HELD_OPEN_NOTICE}` : PIPE_HELD_OPEN_NOTICE : baseSignalTag;
         compactPassPrepared.push({
           index: i,
           compactHeader,
-          body: meta.text,
+          body: bodyText,
           ...signalTag ? { signalTag } : {},
           fullBlock,
           truncated: meta.truncated
@@ -21119,9 +21225,14 @@ $ ${echoCmd}
         cwd: spec.cwd,
         env: checkEnv
       }) : null;
-      const hints = [watchHint, sqHint].filter(Boolean);
-      const prepared = hints.length > 0 ? { ...rawPrepared, bodyText: `${rawPrepared.bodyText}
-${hints.join("\n")}` } : rawPrepared;
+      const pipeNote = result.pipeHeldOpen ? PIPE_HELD_OPEN_NOTICE : null;
+      const hints = [watchHint, sqHint, pipeNote].filter(Boolean);
+      const prepared = hints.length > 0 ? {
+        ...rawPrepared,
+        bodyText: `${rawPrepared.bodyText}
+${hints.join("\n")}`,
+        ...rawPrepared.foldedLines ? { foldedLines: [...rawPrepared.foldedLines, ...hints] } : {}
+      } : rawPrepared;
       const pass1Ceiling = Math.max(maxChars, prepared.bodyText.length + 256);
       const pass1Meta = renderPreparedCompactCommandOutput(prepared, pass1Ceiling);
       compactFailPrepared.push({
@@ -21544,8 +21655,10 @@ spawn error: ${result.error}`);
     const out = normalizeTerminalOutput(result.stdout);
     const err = normalizeTerminalOutput(result.stderr);
     const combined = [out, err].filter(Boolean).join("\n");
-    const body = result.timedOut ? combined ? `TIMED OUT
+    const baseBody = result.timedOut ? combined ? `TIMED OUT
 ${combined}` : "TIMED OUT (no output)" : combined || "(no output)";
+    const body = result.pipeHeldOpen ? `${baseBody}
+${PIPE_HELD_OPEN_NOTICE}` : baseBody;
     sections.push(`${headerLine}
 ${body}`);
   }
