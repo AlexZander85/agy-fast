@@ -861,6 +861,7 @@ var UPDATER_RUNTIME_FILES = [
   "assets/logo.svg",
   "dist/mcp-server.mjs",
   "dist/session-start.mjs",
+  "dist/pre-invocation-idle-guard.mjs",
   "dist/benchmark.mjs",
   "dist/updater.mjs",
   "scripts/install.mjs",
@@ -1432,27 +1433,28 @@ async function applyNodeCommandToHooksConfig(pluginDir, nodeCommand) {
   const hooksPath = path3.join(pluginDir, "hooks.json");
   const cfg = await readJsonFile(hooksPath);
   if (!cfg) return false;
-  const snapshot = cfg["agy-fast-snapshot"];
-  if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)) {
-    return false;
-  }
-  const sessionStart = snapshot.SessionStart;
-  if (!Array.isArray(sessionStart) || sessionStart.length === 0) {
-    return false;
-  }
+  let foundHookEntries = 0;
   let changed = false;
-  for (const entry of sessionStart) {
-    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
-    const obj = entry;
-    if (typeof obj.command !== "string") continue;
-    const nodeArgs = extractSessionStartNodeArgs(obj.command);
-    if (!nodeArgs) continue;
-    const nextCmd = renderSessionStartHookCommand(nodeArgs, nodeCommand);
-    if (nextCmd !== obj.command) {
-      obj.command = nextCmd;
-      changed = true;
+  for (const hookGroup of Object.values(cfg)) {
+    if (!hookGroup || typeof hookGroup !== "object" || Array.isArray(hookGroup)) continue;
+    for (const entries of Object.values(hookGroup)) {
+      if (!Array.isArray(entries)) continue;
+      for (const entry of entries) {
+        if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+        const obj = entry;
+        if (typeof obj.command !== "string") continue;
+        foundHookEntries++;
+        const nodeArgs = extractSessionStartNodeArgs(obj.command);
+        if (!nodeArgs) continue;
+        const nextCmd = renderSessionStartHookCommand(nodeArgs, nodeCommand);
+        if (nextCmd !== obj.command) {
+          obj.command = nextCmd;
+          changed = true;
+        }
+      }
     }
   }
+  if (foundHookEntries === 0) return false;
   if (!changed) return true;
   await writeJsonAtomically(hooksPath, cfg);
   return true;
