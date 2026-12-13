@@ -2,6 +2,21 @@ import { createReadStream, promises as fs } from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
 import { splitSymbolShorthandSpec } from "./utils/symbol-shorthand.js";
+export {
+  SIR_FLASH_LITE_RATE_CLIFF_5H,
+  SIR_FLASH_LITE_WARN_RATIO,
+  analyzeSafetyLogContent,
+  analyzeSafetyLogFiles,
+  discoverSafetyLogFiles,
+  formatSafetyAuditReport,
+  isSafetyLogFileName,
+  type RateLimit429Stats,
+  type SafetyAuditSummary,
+  type SkippedSafetyLogFile,
+  type Stage1AuditStats,
+  type Stage2AuditStats,
+  type Stage3AuditStats,
+} from "./utils/safety-audit.js";
 
 export interface TranscriptToolCall {
   id?: string;

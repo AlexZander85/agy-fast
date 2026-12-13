@@ -3,10 +3,14 @@ import path from "node:path";
 import {
   analyzePaths,
   analyzePathsByUsage,
+  analyzeSafetyLogFiles,
+  discoverSafetyLogFiles,
   formatCompareMarkdown,
   formatMetricsMarkdown,
+  formatSafetyAuditReport,
   formatUsageSplitMarkdown,
   type AnalyzeOptions,
+  type SafetyAuditSummary,
   type SkippedTranscriptFile,
 } from "./benchmark-core.js";
 import {
@@ -192,25 +196,90 @@ function finalizeTimeWindow(
   return resolved;
 }
 
+async function resolveSafetyLogInputs(rawSpecs: string[]): Promise<string[]> {
+  const expanded: string[] = [];
+  for (const raw of rawSpecs) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    if (trimmed.includes(",")) {
+      try {
+        await fs.stat(path.resolve(trimmed));
+        expanded.push(trimmed);
+        continue;
+      } catch {
+        for (const part of trimmed.split(",")) {
+          const seg = part.trim();
+          if (seg) expanded.push(seg);
+        }
+        continue;
+      }
+    }
+    expanded.push(trimmed);
+  }
+  return expanded;
+}
+
+async function runSafetyAuditForSpecs(
+  explicitSpecs: string[],
+): Promise<SafetyAuditSummary | null> {
+  if (explicitSpecs.length > 0) {
+    const targets = await resolveSafetyLogInputs(explicitSpecs);
+    if (targets.length === 0) {
+      process.stderr.write("Error: --safety-logs requires at least one file or directory path\n");
+      return null;
+    }
+    if (!(await assertPathsExist(targets))) {
+      return null;
+    }
+    const files = await discoverSafetyLogFiles(targets);
+    return analyzeSafetyLogFiles(files);
+  }
+  const files = await discoverSafetyLogFiles();
+  return analyzeSafetyLogFiles(files);
+}
+
+function tryConsumeSafetyLogsFlag(
+  args: string[],
+  index: number,
+  outSpecs: string[],
+): ConsumeWindowFlagResult {
+  const a = args[index]!;
+  if (a === "--safety-logs" || a.startsWith("--safety-logs=")) {
+    const fromEquals = a.startsWith("--safety-logs=");
+    const nextIndex = fromEquals ? index : index + 1;
+    const raw = fromEquals ? a.slice("--safety-logs=".length) : args[nextIndex];
+    if (!raw || (!fromEquals && raw.startsWith("-"))) {
+      process.stderr.write("Error: --safety-logs requires a file or directory path\n");
+      return { kind: "error" };
+    }
+    outSpecs.push(raw);
+    return { kind: "consumed", nextIndex };
+  }
+  return { kind: "unmatched" };
+}
+
 function printUsage(): void {
   process.stdout.write(
     [
       "Usage:",
-      "  node dist/benchmark.mjs analyze <path...> [--recent <N>] [--since <TIME>] [--until <TIME>] [--days <N>] [--split-usage] [--json]",
-      "  node dist/benchmark.mjs analyze --local [--recent <N>] [--since <TIME>] [--until <TIME>] [--days <N>] [--split-usage] [--json]",
+      "  node dist/benchmark.mjs analyze <path...> [--recent <N>] [--since <TIME>] [--until <TIME>] [--days <N>] [--split-usage] [--safety-logs <path>] [--safety-audit] [--json]",
+      "  node dist/benchmark.mjs analyze --local [--recent <N>] [--since <TIME>] [--until <TIME>] [--days <N>] [--split-usage] [--safety-logs <path>] [--safety-audit] [--json]",
       "  node dist/benchmark.mjs compare --before <path> --after <path> [--recent <N>] [--since <TIME>] [--until <TIME>] [--days <N>] [--json]",
       "  node dist/benchmark.mjs compare --surfaces [--recent <N>] [--since <TIME>] [--until <TIME>] [--days <N>] [--json]",
+      "  node dist/benchmark.mjs safety-audit [<path...>] [--safety-logs <path>] [--json]",
       "",
       "Options:",
-      "  --local         Scan local Antigravity brain dirs (Desktop 2.0, CLI, IDE, and ACP)",
-      "  --surfaces      Compare local Desktop 2.0 (~/.gemini/antigravity/brain) vs. CLI (~/.gemini/antigravity-cli/brain)",
-      "  --recent <N>    Analyze only the N most recently modified transcripts",
-      "  --since <TIME>  Include only steps at or after an ISO-8601 date/timestamp or relative time",
-      "                  (e.g. 2026-11-19T12:51:00+08:00, 2026-11-19, 7d, 24h, 30m, 2w, today, yesterday, now)",
-      "  --until <TIME>  Include only steps at or before an ISO-8601 date/timestamp or relative time",
-      "  --days <N>      Shorthand for --since <N>d (positive integer 1..3650; cannot combine with --since)",
-      "  --split-usage   Split metrics into sessions with vs. without agy-fast tool calls",
-      "  --json          Output raw JSON metrics",
+      "  --local                Scan local Antigravity brain dirs (Desktop 2.0, CLI, IDE, and ACP)",
+      "  --surfaces             Compare local Desktop 2.0 (~/.gemini/antigravity/brain) vs. CLI (~/.gemini/antigravity-cli/brain)",
+      "  --recent <N>           Analyze only the N most recently modified transcripts",
+      "  --since <TIME>         Include only steps at or after an ISO-8601 date/timestamp or relative time",
+      "                         (e.g. 2026-11-19T12:51:00+08:00, 2026-11-19, 7d, 24h, 30m, 2w, today, yesterday, now)",
+      "  --until <TIME>         Include only steps at or before an ISO-8601 date/timestamp or relative time",
+      "  --days <N>             Shorthand for --since <N>d (positive integer 1..3650; cannot combine with --since)",
+      "  --split-usage          Split metrics into sessions with vs. without agy-fast tool calls",
+      "  --safety-logs <path>   Scan local language_server*.log / cli*.log files (repeatable or comma-separated)",
+      "  --safety-audit         Append read-only safety monitor audit from local Antigravity logs",
+      "  --json                 Output raw JSON metrics",
     ].join("\n") + "\n",
   );
 }
@@ -225,8 +294,60 @@ async function main(argv: string[]): Promise<void> {
   const cmd = args[0];
   const nowMs = Date.now();
 
+  if (cmd === "safety-audit") {
+    const safetySpecs: string[] = [];
+    let asJson = false;
+    let afterDoubleDash = false;
+    for (let i = 1; i < args.length; i++) {
+      const a = args[i]!;
+      if (!afterDoubleDash && a === "--") {
+        afterDoubleDash = true;
+        continue;
+      }
+      if (!afterDoubleDash && a === "--json") {
+        asJson = true;
+        continue;
+      }
+      if (!afterDoubleDash) {
+        const logRes = tryConsumeSafetyLogsFlag(args, i, safetySpecs);
+        if (logRes.kind === "error") {
+          process.exitCode = 1;
+          return;
+        }
+        if (logRes.kind === "consumed") {
+          i = logRes.nextIndex;
+          continue;
+        }
+        if (a.startsWith("-")) {
+          process.stderr.write(`Error: unknown option: ${a}\n`);
+          process.exitCode = 1;
+          return;
+        }
+      }
+      safetySpecs.push(a);
+    }
+    const safetyAudit = await runSafetyAuditForSpecs(safetySpecs);
+    if (safetyAudit === null) {
+      process.exitCode = 1;
+      return;
+    }
+    if (safetyAudit.filesScanned === 0) {
+      process.stderr.write(
+        "Hint: no language_server*.log or cli*.log files found. Pass --safety-logs <file-or-dir> to target specific logs.\n",
+      );
+    }
+    process.stdout.write(
+      asJson
+        ? `${JSON.stringify({ safetyAudit }, null, 2)}\n`
+        : `${formatSafetyAuditReport(safetyAudit)}\n`,
+    );
+    return;
+  }
+
   if (cmd === "analyze") {
     const explicitTargets: string[] = [];
+    const safetySpecs: string[] = [];
+    let runSafetyAudit = false;
     let useLocal = false;
     let splitUsage = false;
     let asJson = false;
@@ -250,7 +371,21 @@ async function main(argv: string[]): Promise<void> {
         useLocal = true;
         continue;
       }
+      if (!afterDoubleDash && a === "--safety-audit") {
+        runSafetyAudit = true;
+        continue;
+      }
       if (!afterDoubleDash) {
+        const logRes = tryConsumeSafetyLogsFlag(args, i, safetySpecs);
+        if (logRes.kind === "error") {
+          process.exitCode = 1;
+          return;
+        }
+        if (logRes.kind === "consumed") {
+          runSafetyAudit = true;
+          i = logRes.nextIndex;
+          continue;
+        }
         const winRes = tryConsumeSharedWindowFlag(args, i, windowState, nowMs);
         if (winRes.kind === "error") {
           process.exitCode = 1;
@@ -293,6 +428,11 @@ async function main(argv: string[]): Promise<void> {
       process.exitCode = 1;
       return;
     }
+    const safetyAudit = runSafetyAudit ? await runSafetyAuditForSpecs(safetySpecs) : undefined;
+    if (runSafetyAudit && safetyAudit === null) {
+      process.exitCode = 1;
+      return;
+    }
     const skippedFiles: SkippedTranscriptFile[] = [];
     const opts: AnalyzeOptions = { ...windowOpts, skippedFiles };
     const hasTimeFilter =
@@ -311,10 +451,12 @@ async function main(argv: string[]): Promise<void> {
           }),
         );
       }
+      const splitPayload = safetyAudit ? { ...split, safetyAudit } : split;
+      const splitMd = safetyAudit
+        ? `${formatUsageSplitMarkdown(split)}\n\n${formatSafetyAuditReport(safetyAudit)}`
+        : formatUsageSplitMarkdown(split);
       process.stdout.write(
-        asJson
-          ? `${JSON.stringify(split, null, 2)}\n`
-          : `${formatUsageSplitMarkdown(split)}\n`,
+        asJson ? `${JSON.stringify(splitPayload, null, 2)}\n` : `${splitMd}\n`,
       );
       return;
     }
@@ -330,10 +472,12 @@ async function main(argv: string[]): Promise<void> {
         }),
       );
     }
+    const metricsPayload = safetyAudit ? { ...metrics, safetyAudit } : metrics;
+    const metricsMd = safetyAudit
+      ? `${formatMetricsMarkdown(metrics)}\n\n${formatSafetyAuditReport(safetyAudit)}`
+      : formatMetricsMarkdown(metrics);
     process.stdout.write(
-      asJson
-        ? `${JSON.stringify(metrics, null, 2)}\n`
-        : `${formatMetricsMarkdown(metrics)}\n`,
+      asJson ? `${JSON.stringify(metricsPayload, null, 2)}\n` : `${metricsMd}\n`,
     );
     return;
   }
