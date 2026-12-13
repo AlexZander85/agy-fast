@@ -25,6 +25,7 @@ import {
 
 interface SessionStartPayload {
   cwd?: string;
+  source?: string;
   workspacePaths?: string[];
   workspace_paths?: string[];
   workspaceRoots?: string[];
@@ -170,6 +171,26 @@ async function main(): Promise<void> {
 
     if (!workspaceDir) {
       writeAndExit("{}\n");
+      return;
+    }
+
+    const sessionSource =
+      typeof payload.source === "string" ? payload.source.trim().toLowerCase() : "";
+    if (sessionSource === "resume") {
+      const resumeText = truncateWithByteNotice(
+        `[agy-fast session resumed] Workspace: ${workspaceDir} (use batch_search / quick_outline / read_slices)`,
+        MAX_SNAPSHOT_BYTES,
+      );
+      const response = {
+        injectSteps: [
+          {
+            systemMessage: {
+              systemMessage: resumeText,
+            },
+          },
+        ],
+      };
+      writeAndExit(`${JSON.stringify(response)}\n`);
       return;
     }
 

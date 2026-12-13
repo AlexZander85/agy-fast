@@ -35,7 +35,7 @@ import {
   computeWaterFillBudgets,
   DEFAULT_INLINE_MAX_BYTES,
   fitSectionsToByteBudget,
-  sliceSafeChars,
+  truncateLineCentered,
 } from "../utils/output-filter.js";
 import { internRepeatedPathsSections } from "../utils/compact-wire.js";
 import { formatDidYouMeanSuffix, isEnoentError } from "../utils/path-suggest.js";
@@ -2665,64 +2665,15 @@ async function runGitQuery(
 
 const MAX_SEARCH_LINE_CHARS = 240;
 
-function isHighSurrogate(code: number): boolean {
-  return code >= 0xd800 && code <= 0xdbff;
-}
-
-function isLowSurrogate(code: number): boolean {
-  return code >= 0xdc00 && code <= 0xdfff;
-}
-
 function formatLineSnippet(line: SearchLine, maxChars = MAX_SEARCH_LINE_CHARS): string {
-  const text = line.text;
-  if (text.length <= maxChars) return text;
   if (!line.isMatch || line.matchStart === undefined) {
-    return `${sliceSafeChars(text, maxChars)}...`;
+    return truncateLineCentered(line.text, maxChars);
   }
-
-  const len = text.length;
-  const mStart = clampInt(line.matchStart, 0, len);
-  const mEnd =
-    line.matchEnd !== undefined ? clampInt(line.matchEnd, mStart, len) : mStart;
-
-  // Keep existing prefix truncation whenever the matched span fits inside [0, maxChars]
-  const prefix = sliceSafeChars(text, maxChars);
-  if (mStart < prefix.length && mEnd <= prefix.length) {
-    return `${prefix}...`;
-  }
-
-  // Center a ~maxChars window around [mStart, mEnd] while keeping the match start visible
-  const matchLen = mEnd - mStart;
-  const lead =
-    matchLen >= maxChars
-      ? Math.min(Math.floor(maxChars * 0.1), mStart)
-      : Math.min(
-          Math.min(80, Math.floor(maxChars * 0.35)),
-          Math.floor((maxChars - matchLen) / 2),
-        );
-
-  let winStart = Math.max(0, mStart - lead);
-  let winEnd = Math.min(len, winStart + maxChars);
-  if (winEnd === len) {
-    winStart = Math.max(0, winEnd - maxChars);
-  }
-
-  // Keep both boundaries UTF-16 surrogate-pair safe
-  if (winStart > 0 && winStart < len && isLowSurrogate(text.charCodeAt(winStart))) {
-    if (winStart === mStart && isHighSurrogate(text.charCodeAt(winStart - 1))) {
-      winStart -= 1;
-    } else {
-      winStart += 1;
-    }
-  }
-  if (winEnd < len && winEnd > winStart && isHighSurrogate(text.charCodeAt(winEnd - 1))) {
-    winEnd -= 1;
-  }
-  if (winEnd < winStart) winEnd = winStart;
-
-  const leadEllipsis = winStart > 0 ? "..." : "";
-  const trailEllipsis = winEnd < len ? "..." : "";
-  return `${leadEllipsis}${text.slice(winStart, winEnd)}${trailEllipsis}`;
+  const matchLength =
+    line.matchEnd !== undefined && line.matchEnd > line.matchStart
+      ? line.matchEnd - line.matchStart
+      : 0;
+  return truncateLineCentered(line.text, maxChars, line.matchStart, matchLength);
 }
 
 function formatFileMatches(

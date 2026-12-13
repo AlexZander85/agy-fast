@@ -13,6 +13,7 @@ import { hydrateErrorContext } from "../utils/error-hydrate.js";
 import { recordCheckOutcomeForLoopHint } from "../utils/loop-hint.js";
 import {
   MCP_CALL_BUDGET_SEC,
+  PIPE_HELD_OPEN_NOTICE,
   buildNonInteractiveCheckEnv,
   detectWatchModeHint,
   detectWindowsCmdSingleQuoteHint,
@@ -682,7 +683,8 @@ export async function runChecks(
                   env: checkEnv,
                 })
               : null;
-          const hints = [watchHint, sqHint].filter(Boolean);
+          const pipeNote = result.pipeHeldOpen ? PIPE_HELD_OPEN_NOTICE : null;
+          const hints = [watchHint, sqHint, pipeNote].filter(Boolean);
           const rawBody = hints.length > 0 ? `${baseBody}\n${hints.join("\n")}` : baseBody;
           const fullBlock = `${fullPrefix}${rawBody}`;
           return {
@@ -776,17 +778,25 @@ export async function runChecks(
           error: result.error,
         });
         const meta = renderPreparedCompactCommandOutput(preparedPass, 300);
+        const bodyText = result.pipeHeldOpen
+          ? `${meta.text} ${PIPE_HELD_OPEN_NOTICE}`
+          : meta.text;
         const compactHeader = `- [PASS ${result.durationMs}ms] ${spec.name}`;
         const safePassCmd = capCmdDisplay(sanitizeOneLineCmd(spec.command), 120, 120);
-        const fullBlock = `${compactHeader} (\`${safePassCmd}\`): ${meta.text}`;
-        const signalTag =
+        const fullBlock = `${compactHeader} (\`${safePassCmd}\`): ${bodyText}`;
+        const baseSignalTag =
           preparedPass.passSignals && meta.text.endsWith(`[${preparedPass.passSignals}]`)
             ? `[${preparedPass.passSignals}]`
             : undefined;
+        const signalTag = result.pipeHeldOpen
+          ? baseSignalTag
+            ? `${baseSignalTag} ${PIPE_HELD_OPEN_NOTICE}`
+            : PIPE_HELD_OPEN_NOTICE
+          : baseSignalTag;
         compactPassPrepared.push({
           index: i,
           compactHeader,
-          body: meta.text,
+          body: bodyText,
           ...(signalTag ? { signalTag } : {}),
           fullBlock,
           truncated: meta.truncated,
@@ -827,10 +837,17 @@ export async function runChecks(
               env: checkEnv,
             })
           : null;
-      const hints = [watchHint, sqHint].filter(Boolean);
+      const pipeNote = result.pipeHeldOpen ? PIPE_HELD_OPEN_NOTICE : null;
+      const hints = [watchHint, sqHint, pipeNote].filter(Boolean) as string[];
       const prepared =
         hints.length > 0
-          ? { ...rawPrepared, bodyText: `${rawPrepared.bodyText}\n${hints.join("\n")}` }
+          ? {
+              ...rawPrepared,
+              bodyText: `${rawPrepared.bodyText}\n${hints.join("\n")}`,
+              ...(rawPrepared.foldedLines
+                ? { foldedLines: [...rawPrepared.foldedLines, ...hints] }
+                : {}),
+            }
           : rawPrepared;
       const pass1Ceiling = Math.max(maxChars, prepared.bodyText.length + 256);
       const pass1Meta = renderPreparedCompactCommandOutput(prepared, pass1Ceiling);
@@ -1431,11 +1448,14 @@ function buildRunChecksSpillContent(
     const out = normalizeTerminalOutput(result.stdout);
     const err = normalizeTerminalOutput(result.stderr);
     const combined = [out, err].filter(Boolean).join("\n");
-    const body = result.timedOut
+    const baseBody = result.timedOut
       ? combined
         ? `TIMED OUT\n${combined}`
         : "TIMED OUT (no output)"
       : combined || "(no output)";
+    const body = result.pipeHeldOpen
+      ? `${baseBody}\n${PIPE_HELD_OPEN_NOTICE}`
+      : baseBody;
     sections.push(`${headerLine}\n${body}`);
   }
   return `${sections.join("\n\n")}\n`;
