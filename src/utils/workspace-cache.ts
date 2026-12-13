@@ -38,6 +38,8 @@ export interface CachedFileIndex {
 const outlineCache = new Map<string, CachedOutlineEntry>();
 const fileIndexCache = new Map<string, CachedFileIndex>();
 const inFlightFileIndex = new Map<string, Promise<CachedFileIndex>>();
+const workspaceEpochs = new Map<string, number>();
+const MAX_TRACKED_EPOCHS = 64;
 let fileIndexGeneration = 0;
 
 function normalizeCachePath(p: string): string {
@@ -54,6 +56,63 @@ function normalizeInvalidationPath(p: string): string {
 
 export function getWorkspaceFileIndexGeneration(): number {
   return fileIndexGeneration;
+}
+
+/**
+ * Returns the current monotonic invalidation epoch for `cwd` (0 initially).
+ */
+export function getWorkspaceEpoch(cwd: string): number {
+  const key = normalizeInvalidationPath(cwd);
+  return workspaceEpochs.get(key) ?? 0;
+}
+
+function evictFileIndexCacheForRoot(normRootTarget: string): void {
+  for (const [key, entry] of fileIndexCache.entries()) {
+    const normRoot = normalizeInvalidationPath(entry.rootDir);
+    const normRealRoot = entry.realRootDir
+      ? normalizeInvalidationPath(entry.realRootDir)
+      : null;
+    if (
+      isPathUnderRoot(normRootTarget, normRoot) ||
+      isPathUnderRoot(normRoot, normRootTarget) ||
+      (normRealRoot !== null &&
+        (isPathUnderRoot(normRootTarget, normRealRoot) ||
+          isPathUnderRoot(normRealRoot, normRootTarget)))
+    ) {
+      fileIndexCache.delete(key);
+    }
+  }
+}
+
+/**
+ * Monotonically advances the invalidation epoch for `cwd` (and any tracked
+ * ancestor/descendant roots) and drops cached file indexes for that root so
+ * concurrent in-flight scans started under an older epoch cannot write back
+ * stale snapshots.
+ */
+export function bumpWorkspaceEpoch(cwd: string): number {
+  const normCwd = normalizeInvalidationPath(cwd);
+  const next = (workspaceEpochs.get(normCwd) ?? 0) + 1;
+  if (!workspaceEpochs.has(normCwd) && workspaceEpochs.size >= MAX_TRACKED_EPOCHS) {
+    const oldest = workspaceEpochs.keys().next().value;
+    if (oldest !== undefined) {
+      workspaceEpochs.delete(oldest);
+    }
+  }
+  workspaceEpochs.delete(normCwd);
+  workspaceEpochs.set(normCwd, next);
+
+  for (const [trackedRoot, trackedEpoch] of [...workspaceEpochs.entries()]) {
+    if (trackedRoot === normCwd) continue;
+    if (
+      isPathUnderRoot(normCwd, trackedRoot) ||
+      isPathUnderRoot(trackedRoot, normCwd)
+    ) {
+      workspaceEpochs.set(trackedRoot, trackedEpoch + 1);
+    }
+  }
+  evictFileIndexCacheForRoot(normCwd);
+  return next;
 }
 
 function fileIndexKey(
@@ -162,6 +221,11 @@ function isPathUnderRoot(normTarget: string, normRoot: string): boolean {
 export function invalidateWorkspaceFileIndexForPath(absPath: string): void {
   fileIndexGeneration++;
   const normTarget = normalizeInvalidationPath(absPath);
+  for (const [trackedRoot, trackedEpoch] of [...workspaceEpochs.entries()]) {
+    if (isPathUnderRoot(normTarget, trackedRoot)) {
+      workspaceEpochs.set(trackedRoot, trackedEpoch + 1);
+    }
+  }
   for (const [key, entry] of fileIndexCache.entries()) {
     const normRoot = normalizeInvalidationPath(entry.rootDir);
     const normRealRoot = entry.realRootDir
@@ -219,11 +283,18 @@ export function getCachedWorkspaceFileIndex(
 export function storeWorkspaceFileIndex(
   entry: CachedFileIndex,
   expectedGeneration?: number,
-): void {
+  expectedEpoch?: number,
+): boolean {
   // Never poison the shared cache with a truncated, timed-out, or superseded scan
-  if (entry.truncated || entry.timedOut || entry.dirsTruncated) return;
+  if (entry.truncated || entry.timedOut || entry.dirsTruncated) return false;
   if (expectedGeneration !== undefined && expectedGeneration !== fileIndexGeneration) {
-    return;
+    return false;
+  }
+  if (
+    expectedEpoch !== undefined &&
+    expectedEpoch !== getWorkspaceEpoch(entry.rootDir)
+  ) {
+    return false;
   }
   const key = fileIndexKey(
     entry.rootDir,
@@ -239,6 +310,7 @@ export function storeWorkspaceFileIndex(
     }
   }
   fileIndexCache.set(key, entry);
+  return true;
 }
 
 export interface WorkspaceFileIndexOptions {
@@ -275,12 +347,13 @@ export async function getOrBuildWorkspaceFileIndex(
   const maxDirs = Math.min(options.maxDirs ?? FILE_INDEX_MAX_DIRS, FILE_INDEX_MAX_DIRS);
   const timeoutMs = options.timeoutMs ?? 80;
 
+  const startGen = fileIndexGeneration;
+  const startEpoch = getWorkspaceEpoch(resolvedRoot);
   const baseKey = fileIndexKey(resolvedRoot, includeHidden, respectGitignore);
-  const inFlightKey = `${baseKey}\0${maxFiles}\0${maxDirs}`;
+  const inFlightKey = `${baseKey}\0${maxFiles}\0${maxDirs}\0${startEpoch}`;
   const existing = inFlightFileIndex.get(inFlightKey);
   if (existing) return existing;
 
-  const startGen = fileIndexGeneration;
   const promise = (async (): Promise<CachedFileIndex> => {
     try {
       const [st, realRootDir] = await Promise.all([
@@ -317,7 +390,7 @@ export async function getOrBuildWorkspaceFileIndex(
         dirsTruncated: Boolean(walked.dirsTruncated),
         createdAtMs: Date.now(),
       };
-      storeWorkspaceFileIndex(index, startGen);
+      storeWorkspaceFileIndex(index, startGen, startEpoch);
       return index;
     } catch {
       return {
@@ -348,6 +421,7 @@ export function clearWorkspaceCaches(): void {
   fileIndexCache.clear();
   inFlightFileIndex.clear();
   invalidateModuleGraphCaches();
+  workspaceEpochs.clear();
 }
 
 export function getWorkspaceCacheStats(): { outlines: number; fileIndexes: number } {

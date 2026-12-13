@@ -1,7 +1,11 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { McpStdioServer, type McpToolDefinition } from "./protocol/mcp.js";
+import {
+  McpStdioServer,
+  type McpToolAnnotations,
+  type McpToolDefinition,
+} from "./protocol/mcp.js";
 import { MCP_CALL_BUDGET_SEC } from "./utils/exec-utils.js";
 import {
   detectNonWorkspaceCwd,
@@ -48,9 +52,50 @@ export interface AgyFastServerOptions {
   env?: NodeJS.ProcessEnv;
   configEditsFormat?: EditsFormatMode;
   schemaCompat?: SchemaCompatMode;
+  toolAnnotations?: boolean;
   processCwd?: () => string;
   pluginRoot?: string;
   tools?: readonly AgyFastToolName[] | ReadonlySet<AgyFastToolName>;
+}
+
+const TOOL_ANNOTATIONS: Record<AgyFastToolName, McpToolAnnotations> = {
+  batch_search: {
+    readOnlyHint: true,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: false,
+  },
+  read_slices: {
+    readOnlyHint: true,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: false,
+  },
+  quick_outline: {
+    readOnlyHint: true,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: false,
+  },
+  apply_edits: {
+    readOnlyHint: false,
+    destructiveHint: false,
+    idempotentHint: false,
+    openWorldHint: false,
+  },
+  run_checks: {
+    readOnlyHint: false,
+    destructiveHint: false,
+    idempotentHint: false,
+    openWorldHint: true,
+  },
+};
+
+export function parseToolAnnotationsFlag(raw: unknown): boolean {
+  if (typeof raw === "boolean") return raw;
+  if (typeof raw !== "string") return false;
+  const normalized = raw.trim().toLowerCase();
+  return normalized === "1" || normalized === "true";
 }
 
 export function parseToolFilter(
@@ -169,6 +214,7 @@ type ParsedServerCliArgs =
       help: false;
       schemaCompat?: SchemaCompatMode;
       tools?: Set<AgyFastToolName>;
+      toolAnnotations?: boolean;
     }
   | { ok: false; error: string };
 
@@ -178,10 +224,15 @@ export function parseMcpServerCliArgs(
 ): ParsedServerCliArgs {
   let schemaCompat: SchemaCompatMode | undefined;
   let tools: Set<AgyFastToolName> | undefined;
+  let toolAnnotations: boolean | undefined;
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!;
     if (arg === "-h" || arg === "--help") {
       return { ok: true, help: true };
+    }
+    if (arg === "--tool-annotations") {
+      toolAnnotations = true;
+      continue;
     }
     if (arg === "--tools" || arg.startsWith("--tools=")) {
       let rawTools: string;
@@ -246,13 +297,18 @@ export function parseMcpServerCliArgs(
       }
     }
   }
-  return { ok: true, help: false, schemaCompat, tools };
+  return { ok: true, help: false, schemaCompat, tools, toolAnnotations };
 }
 
 export function parseServerCliArgs(
   argv: readonly string[],
   env: NodeJS.ProcessEnv = process.env,
-): { help: boolean; schemaCompat?: SchemaCompatMode; tools?: Set<AgyFastToolName> } {
+): {
+  help: boolean;
+  schemaCompat?: SchemaCompatMode;
+  tools?: Set<AgyFastToolName>;
+  toolAnnotations?: boolean;
+} {
   const parsed = parseMcpServerCliArgs(argv, env);
   if (!parsed.ok) {
     throw new Error(parsed.error);
@@ -264,6 +320,7 @@ export function parseServerCliArgs(
     help: false,
     schemaCompat: parsed.schemaCompat,
     tools: parsed.tools,
+    toolAnnotations: parsed.toolAnnotations,
   };
 }
 
@@ -273,8 +330,8 @@ export function printMcpServerHelp(): void {
       "agy-fast MCP stdio server",
       "",
       "Usage:",
-      "  agy-fast-mcp [--tools <tool1,tool2,...>] [--schema-compat <standard|minimal>]",
-      "  agy-fast mcp [--tools <tool1,tool2,...>] [--schema-compat <standard|minimal>]",
+      "  agy-fast-mcp [--tools <tool1,tool2,...>] [--schema-compat <standard|minimal>] [--tool-annotations]",
+      "  agy-fast mcp [--tools <tool1,tool2,...>] [--schema-compat <standard|minimal>] [--tool-annotations]",
       "  agy-fast-mcp --cli <search|outline|slice|edit|check> [args...]",
       "",
       "Options:",
@@ -285,6 +342,8 @@ export function printMcpServerHelp(): void {
       "      Schema keyword profile for tools/list (env: AGY_FAST_SCHEMA_COMPAT).",
       "      'minimal' strips numeric/array range keywords (minimum/maximum/minItems/maxItems)",
       "      for strict JSON Schema subset hosts while keeping all runtime checks intact.",
+      "  --tool-annotations",
+      "      Emit optional MCP ToolAnnotations hints on tools/list (env: AGY_FAST_TOOL_ANNOTATIONS=1).",
       "  -h, --help",
       "      Show this help message.",
       "",
@@ -387,10 +446,17 @@ export function createAgyFastServer(
     options.schemaCompat ??
     parseSchemaCompatMode(env.AGY_FAST_SCHEMA_COMPAT) ??
     "standard";
-  const applySchemaCompat = (def: McpToolDefinition): McpToolDefinition =>
-    schemaCompat === "minimal"
-      ? { ...def, inputSchema: sanitizeSchemaToMinimalSubset(def.inputSchema) }
-      : def;
+  const emitToolAnnotations =
+    options.toolAnnotations ?? parseToolAnnotationsFlag(env.AGY_FAST_TOOL_ANNOTATIONS);
+  const applySchemaCompat = (def: McpToolDefinition): McpToolDefinition => {
+    const withSchema =
+      schemaCompat === "minimal"
+        ? { ...def, inputSchema: sanitizeSchemaToMinimalSubset(def.inputSchema) }
+        : def;
+    if (!emitToolAnnotations) return withSchema;
+    const annotations = TOOL_ANNOTATIONS[def.name as AgyFastToolName];
+    return annotations ? { ...withSchema, annotations } : withSchema;
+  };
   let hostCompat = resolveHostCompat({
     env,
     configEditsFormat: savedEditsFormat,

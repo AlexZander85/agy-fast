@@ -5,6 +5,7 @@ import { performance } from "node:perf_hooks";
 import { formatEnvFactsSnapshotLine } from "./envfacts.js";
 import { execBinaryAsync, withNonInteractiveGitEnv } from "./exec-utils.js";
 import { DEFAULT_IGNORE_DIRS } from "./fs-utils.js";
+import { detectGitLayout, type GitLayout } from "./git-layout.js";
 import { isGitignored, parseGitignoreRules, type GitignoreRule } from "./gitignore.js";
 import { sliceSafeChars, sliceUtf8Bytes, truncateWithByteNotice } from "./output-filter.js";
 
@@ -313,41 +314,6 @@ const HARDENED_GIT_BASE_ARGS = [
   "--no-pager",
 ] as const;
 
-async function findGitEntry(workspaceDir: string): Promise<string | null> {
-  let cur = path.resolve(workspaceDir);
-  while (true) {
-    const candidate = path.join(cur, ".git");
-    try {
-      await fs.lstat(candidate);
-      return candidate;
-    } catch {
-      // keep walking up
-    }
-    const parent = path.dirname(cur);
-    if (parent === cur) return null;
-    cur = parent;
-  }
-}
-
-async function readBranchFromGitEntry(gitEntry: string | null): Promise<string | null> {
-  if (!gitEntry) return null;
-  try {
-    const st = await fs.stat(gitEntry);
-    let gitDir = gitEntry;
-    if (st.isFile()) {
-      const ptr = await fs.readFile(gitEntry, "utf8");
-      const m = /^gitdir:\s*(.+)$/im.exec(ptr.trim());
-      if (!m?.[1]) return null;
-      gitDir = path.resolve(path.dirname(gitEntry), m[1].trim());
-    }
-    const headRaw = (await fs.readFile(path.join(gitDir, "HEAD"), "utf8")).trim();
-    const refMatch = /^ref:\s*refs\/heads\/(.+)$/.exec(headRaw);
-    return refMatch?.[1]?.trim() || "HEAD";
-  } catch {
-    return null;
-  }
-}
-
 export function parsePorcelainBranchHeader(headerLine: string): {
   branch: string;
   isUnborn: boolean;
@@ -374,23 +340,23 @@ export function parsePorcelainBranchHeader(headerLine: string): {
  */
 async function resolveNestedRepoInfo(
   workspaceDir: string,
-  gitEntry: string,
-): Promise<{ nestingDepth: number; effectiveGitEntry: string }> {
-  if (path.dirname(gitEntry) === path.resolve(workspaceDir)) {
-    return { nestingDepth: 0, effectiveGitEntry: gitEntry };
+  gitLayout: GitLayout,
+): Promise<{ nestingDepth: number; effectiveLayout: GitLayout }> {
+  if (gitLayout.repoRoot === path.resolve(workspaceDir)) {
+    return { nestingDepth: 0, effectiveLayout: gitLayout };
   }
   const realWorkspace = await fs.realpath(workspaceDir).catch(() => path.resolve(workspaceDir));
-  const realEntry = await findGitEntry(realWorkspace);
-  if (!realEntry) {
-    return { nestingDepth: 0, effectiveGitEntry: gitEntry };
+  const realLayout = detectGitLayout(realWorkspace);
+  if (!realLayout) {
+    return { nestingDepth: 0, effectiveLayout: gitLayout };
   }
-  const rel = path.relative(path.dirname(realEntry), realWorkspace);
+  const rel = path.relative(realLayout.repoRoot, realWorkspace);
   if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) {
-    return { nestingDepth: 0, effectiveGitEntry: realEntry };
+    return { nestingDepth: 0, effectiveLayout: realLayout };
   }
   return {
     nestingDepth: rel.split(path.sep).filter(Boolean).length,
-    effectiveGitEntry: realEntry,
+    effectiveLayout: realLayout,
   };
 }
 
@@ -436,16 +402,19 @@ async function getGitSummary(
   gitExec: typeof execBinaryAsync = execBinaryAsync,
 ): Promise<string | null> {
   const hasExplicitGitEnv = Boolean(process.env.GIT_DIR || process.env.GIT_WORK_TREE);
-  const gitEntry = hasExplicitGitEnv ? null : await findGitEntry(workspaceDir);
-  if (!hasExplicitGitEnv && !gitEntry) {
+  const gitLayout = hasExplicitGitEnv ? null : detectGitLayout(workspaceDir);
+  if (!hasExplicitGitEnv && !gitLayout) {
     return null;
+  }
+  if (!hasExplicitGitEnv && gitLayout?.isBare) {
+    return `Git: branch \`${gitLayout.headRef ?? "HEAD"}\` (bare)`;
   }
 
   // A workspace nested inside an enclosing repository (a monorepo package, or a plain folder
   // below a repo-initialised parent/home directory) only reports its own subtree.
-  const { nestingDepth, effectiveGitEntry } = gitEntry
-    ? await resolveNestedRepoInfo(workspaceDir, gitEntry)
-    : { nestingDepth: 0, effectiveGitEntry: null };
+  const { nestingDepth, effectiveLayout } = gitLayout
+    ? await resolveNestedRepoInfo(workspaceDir, gitLayout)
+    : { nestingDepth: 0, effectiveLayout: null };
   const isNested = nestingDepth > 0;
 
   const gitEnv = withNonInteractiveGitEnv();
@@ -490,7 +459,7 @@ async function getGitSummary(
     headTreeRes && !headTreeRes.error && !headTreeRes.timedOut && headTreeRes.exitCode !== 0,
   );
   const fallbackBranch =
-    !statusOk && effectiveGitEntry ? await readBranchFromGitEntry(effectiveGitEntry) : null;
+    !statusOk && effectiveLayout ? effectiveLayout.headRef : null;
 
   if (isNested && !statusOk && headConfirmedMissing) {
     return null;
@@ -531,7 +500,11 @@ async function getGitSummary(
     }
   }
 
-  if (!statusOk && !logOk && !(statusRes.timedOut && fallbackBranch)) {
+  if (
+    !statusOk &&
+    !logOk &&
+    !((statusRes.timedOut || Boolean(statusRes.error)) && fallbackBranch)
+  ) {
     return null;
   }
 
@@ -552,7 +525,7 @@ async function getGitSummary(
       isUnborn = parsed.isUnborn;
       rawLines.splice(headerIdx, 1);
     } else {
-      branch = (await readBranchFromGitEntry(effectiveGitEntry)) ?? "HEAD";
+      branch = effectiveLayout?.headRef ?? "HEAD";
     }
     if (isNested) {
       const relLines = rawLines.map((l) => toWorkspaceRelativeStatusLine(l, nestingDepth));
@@ -588,6 +561,7 @@ async function getGitSummary(
 
   const branchNotes: string[] = [];
   if (isUnborn) branchNotes.push("unborn, no commits yet");
+  if (effectiveLayout?.isWorktree) branchNotes.push("worktree");
   if (isNested) {
     branchNotes.push(`repo root: ${Array.from({ length: nestingDepth }, () => "..").join("/")}`);
   }
@@ -1986,6 +1960,143 @@ function fitSectionToBytes(
     : sliceUtf8Bytes(result, limit);
 }
 
+const MAX_INFRA_ANCHOR_CHARS = 110;
+const MAX_ENV_TEMPLATE_BYTES = 65_536;
+const ENV_TEMPLATE_FILES = [".env.example", ".env.sample"] as const;
+const ENV_KEY_LINE_RE = /^\s*(?:export\s+)?[A-Za-z_][A-Za-z0-9_]*\s*=/;
+
+/**
+ * Pure-fs, zero-subprocess 1-line infra summary (`<= 110` chars):
+ * detects `.github/workflows/*.{yml,yaml}` count, git hook configs
+ * (`.husky`, `lefthook.yml`, `.pre-commit-config.yaml`), and key counts
+ * from `.env.example` / `.env.sample` (never reads `.env` or secret values).
+ */
+async function getInfraSummary(
+  workspaceDir: string,
+  topRes: RaceResult<Dirent[]>,
+  isHomeRoot: boolean,
+  deadlineMs: number,
+): Promise<string | null> {
+  if (isHomeRoot || !topRes.ok || performance.now() >= deadlineMs) {
+    return null;
+  }
+
+  let hasGithubDir = false;
+  let hasHusky = false;
+  let hasLefthook = false;
+  let hasPreCommit = false;
+  const regularRootFiles = new Set<string>();
+
+  for (const entry of topRes.value) {
+    const name = entry.name;
+    const lower = name.toLowerCase();
+    if (lower === ".github" && entry.isDirectory()) {
+      hasGithubDir = true;
+    } else if (lower === ".husky" && entry.isDirectory()) {
+      hasHusky = true;
+    } else if (
+      entry.isFile() &&
+      (lower === "lefthook.yml" ||
+        lower === ".lefthook.yml" ||
+        lower === "lefthook.yaml" ||
+        lower === ".lefthook.yaml")
+    ) {
+      hasLefthook = true;
+    } else if (
+      entry.isFile() &&
+      (lower === ".pre-commit-config.yaml" || lower === ".pre-commit-config.yml")
+    ) {
+      hasPreCommit = true;
+    }
+    if (entry.isFile()) {
+      regularRootFiles.add(name);
+    }
+  }
+
+  // Strictly allowlist template files only — never touch `.env` or secret files.
+  const envTemplateFile = ENV_TEMPLATE_FILES.find((candidate) =>
+    regularRootFiles.has(candidate),
+  );
+
+  const [workflowCount, envKeyCount] = await Promise.all([
+    (async (): Promise<number> => {
+      if (!hasGithubDir || performance.now() >= deadlineMs) return 0;
+      const wfRes = await raceWithDeadline(
+        fs.readdir(path.join(workspaceDir, ".github", "workflows"), {
+          withFileTypes: true,
+        }),
+        deadlineMs,
+      );
+      if (!wfRes.ok) return 0;
+      let count = 0;
+      for (const e of wfRes.value) {
+        if (e.isFile() && /\.ya?ml$/i.test(e.name)) {
+          count++;
+        }
+      }
+      return count;
+    })(),
+    (async (): Promise<number> => {
+      if (!envTemplateFile || performance.now() >= deadlineMs) return 0;
+      const fullPath = path.join(workspaceDir, envTemplateFile);
+      const stRes = await raceWithDeadline(fs.lstat(fullPath), deadlineMs);
+      if (
+        !stRes.ok ||
+        !stRes.value.isFile() ||
+        stRes.value.isSymbolicLink() ||
+        stRes.value.size > MAX_ENV_TEMPLATE_BYTES
+      ) {
+        return 0;
+      }
+      const contentRes = await raceWithDeadline(
+        fs.readFile(fullPath, "utf8"),
+        deadlineMs,
+      );
+      if (!contentRes.ok) return 0;
+      let keys = 0;
+      for (const line of contentRes.value.split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (!trimmed || trimmed.startsWith("#")) continue;
+        if (ENV_KEY_LINE_RE.test(trimmed)) keys++;
+      }
+      return keys;
+    })(),
+  ]);
+
+  const segments: string[] = [];
+  if (workflowCount > 0) {
+    segments.push(`CI(${workflowCount} workflow${workflowCount === 1 ? "" : "s"})`);
+  }
+  const hooks: string[] = [];
+  if (hasHusky) hooks.push("husky");
+  if (hasLefthook) hooks.push("lefthook");
+  if (hasPreCommit) hooks.push("pre-commit");
+  if (hooks.length > 0) {
+    segments.push(`hooks(${hooks.join(", ")})`);
+  }
+  if (envTemplateFile && envKeyCount > 0) {
+    segments.push(
+      `env(${envTemplateFile}: ${envKeyCount} key${envKeyCount === 1 ? "" : "s"})`,
+    );
+  }
+
+  if (segments.length === 0) return null;
+
+  let line = "Infra: ";
+  let count = 0;
+  for (const seg of segments) {
+    const candidate = count === 0 ? `${line}${seg}` : `${line}, ${seg}`;
+    if (
+      candidate.length <= MAX_INFRA_ANCHOR_CHARS &&
+      Buffer.byteLength(candidate, "utf8") <= MAX_INFRA_ANCHOR_CHARS
+    ) {
+      line = candidate;
+      count++;
+    }
+  }
+  return count > 0 ? line : null;
+}
+
 export async function buildWorkspaceSnapshot(
   workspaceDir: string,
   options: SnapshotOptions = {},
@@ -2085,7 +2196,7 @@ export async function buildWorkspaceSnapshot(
     return promise;
   };
 
-  const [gitSummary, treeAndRules, projectAndEnv] = await Promise.all([
+  const [gitSummary, treeAndRules, projectAndEnv, infraSummary] = await Promise.all([
     gitPromise,
     getTwoLevelTree(workspaceDir, topRes, isHomeRoot, readTopSubdir, scanDeadline, rootIgnoreRules),
     getProjectAndEnvSummary(
@@ -2097,6 +2208,7 @@ export async function buildWorkspaceSnapshot(
       readTopSubdir,
       rootIgnoreRules,
     ),
+    getInfraSummary(workspaceDir, topRes, isHomeRoot, scanDeadline),
   ]);
   const { treeSummary, rulesSummary } = treeAndRules;
   const { projectSummary, envSummary, workspacesSummary } = projectAndEnv;
@@ -2109,6 +2221,7 @@ export async function buildWorkspaceSnapshot(
     projectSummary,
     envSummary,
     workspacesSummary,
+    infraSummary,
     rulesSummary,
     cmdHintsSummary,
     treeSummary,
@@ -2139,6 +2252,7 @@ export async function buildWorkspaceSnapshot(
     (projectSummary ? 1 : 0) +
     (envSummary ? 1 : 0) +
     (workspacesSummary ? 1 : 0) +
+    (infraSummary ? 1 : 0) +
     (rulesSummary ? 1 : 0) +
     (cmdHintsSummary ? 1 : 0) +
     (treeSummary ? 1 : 0);
@@ -2147,6 +2261,7 @@ export async function buildWorkspaceSnapshot(
   let projectPart = "";
   let envPart = "";
   let workspacesPart = "";
+  let infraPart = "";
   let rulesPart = "";
   let cmdHintsPart = "";
   let gitPart = "";
@@ -2207,6 +2322,15 @@ export async function buildWorkspaceSnapshot(
     }
   }
 
+  if (infraSummary && budgetLeft > 0) {
+    const infraBytes = Buffer.byteLength(infraSummary, "utf8");
+    const minTreeReserve = treeSummary ? 64 : 0;
+    if (infraBytes + minTreeReserve <= budgetLeft) {
+      infraPart = infraSummary;
+      budgetLeft -= infraBytes;
+    }
+  }
+
   if (cmdHintsSummary && budgetLeft > 0) {
     const hintsBytes = Buffer.byteLength(cmdHintsSummary, "utf8");
     const minTreeReserve = treeSummary ? 64 : 0;
@@ -2221,7 +2345,7 @@ export async function buildWorkspaceSnapshot(
     budgetLeft -= Buffer.byteLength(treePart, "utf8");
   }
 
-  let assembled = [header, gitPart, projectPart, envPart, workspacesPart, rulesPart, cmdHintsPart, treePart]
+  let assembled = [header, gitPart, projectPart, envPart, workspacesPart, infraPart, rulesPart, cmdHintsPart, treePart]
     .filter(Boolean)
     .join("\n");
   if (assembled.length > maxChars) {
