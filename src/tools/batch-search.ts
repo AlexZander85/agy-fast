@@ -44,10 +44,20 @@ import {
   storeWorkspaceFileIndex,
 } from "../utils/workspace-cache.js";
 import {
+  buildDiscoveryLadderRungs,
   buildEnclosingSection,
   buildSymbolRegexPattern,
   buildSymbolSection,
+  computeFacetSummary,
+  demoteAndSortFiles,
+  fileTierRank,
+  fitFacetBlock,
+  formatFacetHeaderLines,
   runRelatedQuery,
+  shouldAllowDocsTier,
+  shouldAllowTestsTier,
+  shouldShowFacetHeader,
+  type FileTierOptions,
 } from "../utils/smart-search.js";
 import { extractSymbols } from "./outliners/index.js";
 
@@ -90,12 +100,56 @@ export interface BatchSearchRuntimeOptions {
   walkMaxDirs?: number;
 }
 
+const MAX_BATCH_LADDER_RUNGS = 6;
+const LADDER_RUNG_TIMEOUT_MS = 1_800;
+
 interface QueryBudgetContext {
   callDeadline: number;
   walkTimeoutMs: number;
   walkMaxDirs: number;
   dirCache?: Map<string, Promise<WalkDirEntry[] | null>>;
   ignoreCache?: Map<string, Promise<GitignoreRule[]>>;
+  ladderRungsRemaining?: number;
+}
+
+interface LinearTokenRelaxOptions {
+  tokens: string[];
+  maxGap: number;
+  caseSensitive: boolean;
+}
+
+function matchLinearTokensInLine(
+  line: string,
+  opts: LinearTokenRelaxOptions,
+): { index: number; length: number } | null {
+  const tokens = opts.tokens;
+  if (tokens.length === 0) return null;
+  const hay = opts.caseSensitive ? line : line.toLowerCase();
+  const toks = opts.caseSensitive ? tokens : tokens.map((t) => t.toLowerCase());
+  const first = toks[0]!;
+  let searchFrom = 0;
+  let attempts = 0;
+  while (attempts < 256) {
+    const start = hay.indexOf(first, searchFrom);
+    if (start === -1) return null;
+    attempts++;
+    let curEnd = start + first.length;
+    let allMatched = true;
+    for (let k = 1; k < toks.length; k++) {
+      const tk = toks[k]!;
+      const next = hay.indexOf(tk, curEnd);
+      if (next === -1 || next - curEnd > opts.maxGap) {
+        allMatched = false;
+        break;
+      }
+      curEnd = next + tk.length;
+    }
+    if (allMatched) {
+      return { index: start, length: curEnd - start };
+    }
+    searchFrom = start + 1;
+  }
+  return null;
 }
 
 function getRemainingMs(deadline: number): number {
@@ -1118,7 +1172,8 @@ async function runTextOrRegexWithRg(
   baseCwd: string,
   budget: QueryBudgetContext,
   patternOverride?: string,
-): Promise<{ files: FileMatches[]; totalMatches: number; truncated: boolean; budgetExceeded?: boolean; permissionDenied?: boolean }> {
+  tierOpts?: FileTierOptions,
+): Promise<{ files: FileMatches[]; totalMatches: number; truncated: boolean; budgetExceeded?: boolean; permissionDenied?: boolean; zeroCandidates?: boolean }> {
   const maxResults = clampInt(query.maxResults, 1, 200, 40);
   const contextLines = clampInt(query.contextLines, 0, MAX_CONTEXT_LINES, 0);
   const summary = query.outputMode === "count" || query.outputMode === "files_with_matches";
@@ -1128,10 +1183,10 @@ async function runTextOrRegexWithRg(
   const isFileTarget = fileStat.isFile();
   if (isFileTarget) {
     if (typeGlobs && !matchesType(searchRoot)) {
-      return { files: [], totalMatches: 0, truncated: false };
+      return { files: [], totalMatches: 0, truncated: false, zeroCandidates: true };
     }
     if (fileStat.size > 2 * 1024 * 1024) {
-      return { files: [], totalMatches: 0, truncated: false };
+      return { files: [], totalMatches: 0, truncated: false, zeroCandidates: true };
     }
     if (query.glob) {
       const negated = query.glob.startsWith("!");
@@ -1140,7 +1195,7 @@ async function runTextOrRegexWithRg(
       const relPosix = relativeFile(baseCwd, searchRoot);
       const matched = globRe.test(relPosix) || globRe.test(path.basename(searchRoot));
       if (negated ? matched : !matched) {
-        return { files: [], totalMatches: 0, truncated: false };
+        return { files: [], totalMatches: 0, truncated: false, zeroCandidates: true };
       }
     }
     const fh = await fs.open(searchRoot, "r");
@@ -1148,7 +1203,7 @@ async function runTextOrRegexWithRg(
       const head = Buffer.alloc(Math.min(fileStat.size, 8192));
       const { bytesRead } = await fh.read(head, 0, head.length, 0);
       if (isLikelyBinary(head.subarray(0, bytesRead))) {
-        return { files: [], totalMatches: 0, truncated: false };
+        return { files: [], totalMatches: 0, truncated: false, zeroCandidates: true };
       }
     } finally {
       await fh.close();
@@ -1361,7 +1416,14 @@ async function runTextOrRegexWithRg(
       if (!matchesType(rawFile)) continue;
       counted.push({ rawFile, relFile: relativeFile(baseCwd, rawFile), count });
     }
-    counted.sort((a, b) => (a.relFile < b.relFile ? -1 : a.relFile > b.relFile ? 1 : 0));
+    counted.sort((a, b) => {
+      if (tierOpts) {
+        const ra = fileTierRank(a.relFile, tierOpts);
+        const rb = fileTierRank(b.relFile, tierOpts);
+        if (ra !== rb) return ra - rb;
+      }
+      return a.relFile < b.relFile ? -1 : a.relFile > b.relFile ? 1 : 0;
+    });
 
     // A multiline count is a lower bound on the matched lines, so the chosen files
     // still cover maxResults.
@@ -1657,7 +1719,9 @@ async function runTextOrRegexWithNode(
   searchRoot: string,
   baseCwd: string,
   budget: QueryBudgetContext,
-): Promise<{ files: FileMatches[]; totalMatches: number; truncated: boolean; budgetExceeded?: boolean; permissionDenied?: boolean; permissionDeniedCount?: number }> {
+  tierOpts?: FileTierOptions,
+  linearTokenRelax?: LinearTokenRelaxOptions,
+): Promise<{ files: FileMatches[]; totalMatches: number; truncated: boolean; budgetExceeded?: boolean; permissionDenied?: boolean; permissionDeniedCount?: number; zeroCandidates?: boolean }> {
   const maxResults = clampInt(query.maxResults, 1, 200, 40);
   const contextLines = clampInt(query.contextLines, 0, MAX_CONTEXT_LINES, 0);
   const flags = (query.caseSensitive === false ? "i" : "") + (query.multiline ? "gmsu" : "");
@@ -1775,12 +1839,31 @@ async function runTextOrRegexWithNode(
         : relativeFile(baseCwd, abs);
       return { abs, rel: displayRel };
     });
-    targetFiles.sort((a, b) => (a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0));
+    targetFiles.sort((a, b) => {
+      if (tierOpts) {
+        const ra = fileTierRank(a.rel, tierOpts);
+        const rb = fileTierRank(b.rel, tierOpts);
+        if (ra !== rb) return ra - rb;
+      }
+      return a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0;
+    });
+  }
+
+  if (targetFiles.length === 0) {
+    return {
+      files: [],
+      totalMatches: 0,
+      truncated: discoveryTruncated,
+      zeroCandidates: !discoveryTruncated && !discoveryBudgetExceeded,
+      ...(discoveryBudgetExceeded ? { budgetExceeded: true } : {}),
+      ...(permissionDeniedCount > 0 ? { permissionDenied: true, permissionDeniedCount } : {}),
+    };
   }
 
   // Fast whole-buffer / whole-file prechecks skip UTF-8 decoding and line splitting
   // on non-matching files while staying 100% faithful to line-by-line matching.
   const canBufPrecheck =
+    !linearTokenRelax &&
     query.type === "text" &&
     query.caseSensitive !== false &&
     !query.multiline &&
@@ -1790,6 +1873,7 @@ async function runTextOrRegexWithNode(
   const patternIsAscii =
     patternBuf !== null && patternBuf.length === query.pattern.length;
   const canTextCaseInsensitivePrecheck =
+    !linearTokenRelax &&
     query.type === "text" &&
     query.caseSensitive === false &&
     !query.multiline &&
@@ -1801,7 +1885,7 @@ async function runTextOrRegexWithNode(
   // multiline mode (e.g. `(?-m:^foo)`), so skip precheck for them.
   const regexUnsafeForWholeFile =
     query.type === "regex" && /\(\?<?[=!]|\(\?[a-z]*-[a-z]*m/.test(query.pattern);
-  if (query.type === "regex" && !query.multiline && !regexUnsafeForWholeFile) {
+  if (!linearTokenRelax && query.type === "regex" && !query.multiline && !regexUnsafeForWholeFile) {
     try {
       wholeFileRegex = new RegExp(
         regex.source,
@@ -1909,10 +1993,16 @@ async function runTextOrRegexWithNode(
             if (lines.length > 0 && lines.at(-1) === "") lines.pop();
             for (let idx = 0; idx < lines.length; idx++) {
               const line = lines[idx]!;
-              const hit = summary ? (regex.test(line) ? { index: 0, length: 0 } : null) : (() => {
-                const m = regex.exec(line);
-                return m ? { index: m.index, length: m[0].length } : null;
-              })();
+              const hit = linearTokenRelax
+                ? matchLinearTokensInLine(line, linearTokenRelax)
+                : summary
+                  ? regex.test(line)
+                    ? { index: 0, length: 0 }
+                    : null
+                  : (() => {
+                      const m = regex.exec(line);
+                      return m ? { index: m.index, length: m[0].length } : null;
+                    })();
               if (hit) {
                 if (!summary && matchedLines.length >= perFileCap) {
                   fileTruncated = true;
@@ -2612,16 +2702,52 @@ function formatBudgetedContentSection(params: {
   contextLines: number;
   charBudget: number;
   byteBudget: number;
+  discoveryNote?: string;
+  shortDiscoveryNote?: string;
+  facetLines?: { facetsLine: string; areasLine?: string; nextLine?: string };
 }): string | null {
   const {
-    header,
+    header: rawHeader,
     files,
     totalMatches,
     maxResultsTruncated,
     contextLines,
     charBudget,
     byteBudget,
+    discoveryNote,
+    shortDiscoveryNote,
+    facetLines,
   } = params;
+
+  let header = rawHeader;
+  // Never emit relaxed discovery matches without retaining a provenance tag.
+  if (discoveryNote) {
+    const withFullDisc = `${header}\n${discoveryNote}`;
+    const c = measureCost(withFullDisc);
+    if (charBudget > c.chars + 48 && byteBudget > c.bytes + 48) {
+      header = withFullDisc;
+    } else {
+      const fallbackTag = shortDiscoveryNote ?? "... [discovery: relaxed]";
+      const withShortDisc = `${header}\n${fallbackTag}`;
+      const sc = measureCost(withShortDisc);
+      if (charBudget > sc.chars + 40 && byteBudget > sc.bytes + 40) {
+        header = withShortDisc;
+      } else {
+        return null;
+      }
+    }
+  }
+  if (facetLines) {
+    const curCost = measureCost(header);
+    const reserveChars = Math.max(260, Math.floor(charBudget * 0.55));
+    const reserveBytes = Math.max(260, Math.floor(byteBudget * 0.55));
+    const availC = charBudget - curCost.chars - 1 - reserveChars;
+    const availB = byteBudget - curCost.bytes - 1 - reserveBytes;
+    const block = availC > 0 && availB > 0 ? fitFacetBlock(facetLines, availC, availB) : "";
+    if (block) {
+      header = `${header}\n${block}`;
+    }
+  }
 
   const headerCost = measureCost(header);
   if (charBudget <= headerCost.chars + 40 || byteBudget <= headerCost.bytes + 40) {
@@ -3198,6 +3324,8 @@ function formatBudgetedContentSection(params: {
 interface ExecutedQuerySection {
   text: string;
   header: string;
+  /** Optional version of `text` without optional facet lines so facets never evict real matches or trigger spills. */
+  textWithoutFacets?: string;
   customFit?: (charBudget: number, byteBudget: number) => string | null;
   contentResult?: {
     files: FileMatches[];
@@ -3205,6 +3333,9 @@ interface ExecutedQuerySection {
     truncated: boolean;
     contextLines: number;
     permissionDenied?: boolean;
+    discoveryNote?: string;
+    shortDiscoveryNote?: string;
+    facetLines?: { facetsLine: string; areasLine?: string; nextLine?: string };
   };
 }
 
@@ -3318,13 +3449,38 @@ async function executeSingleQuery(
       return { header, text: `${header}\n${out}` };
     }
 
-    const runContentSearch = async (q: SearchQuery, root: string) => {
+    const runContentSearch = async (
+      q: SearchQuery,
+      root: string,
+      opts?: {
+        budgetOverride?: QueryBudgetContext;
+        tierOpts?: FileTierOptions;
+        linearTokenRelax?: LinearTokenRelaxOptions;
+      },
+    ) => {
+      const effectiveBudget = opts?.budgetOverride ?? budget;
+      const effectiveTierOpts = opts?.tierOpts;
+      const linearRelax = opts?.linearTokenRelax;
       if (useRg) {
         try {
-          return await runTextOrRegexWithRg(q, root, baseCwd, budget);
+          return await runTextOrRegexWithRg(
+            q,
+            root,
+            baseCwd,
+            effectiveBudget,
+            undefined,
+            effectiveTierOpts,
+          );
         } catch (err) {
           if (err instanceof Error && err.message.startsWith("rg spawn error:")) {
-            return await runTextOrRegexWithNode(q, root, baseCwd, budget);
+            return await runTextOrRegexWithNode(
+              q,
+              root,
+              baseCwd,
+              effectiveBudget,
+              effectiveTierOpts,
+              linearRelax,
+            );
           } else if (
             err instanceof Error &&
             q.type === "regex" &&
@@ -3340,12 +3496,20 @@ async function executeSingleQuery(
                   q,
                   root,
                   baseCwd,
-                  budget,
+                  effectiveBudget,
                   analysis.sanitized,
+                  effectiveTierOpts,
                 );
               } catch (retryErr) {
                 if (retryErr instanceof Error && retryErr.message.startsWith("rg spawn error:")) {
-                  return await runTextOrRegexWithNode(q, root, baseCwd, budget);
+                  return await runTextOrRegexWithNode(
+                    q,
+                    root,
+                    baseCwd,
+                    effectiveBudget,
+                    effectiveTierOpts,
+                    linearRelax,
+                  );
                 } else if (
                   retryErr instanceof Error &&
                   /unrecognized escape sequence/i.test(retryErr.message) &&
@@ -3356,7 +3520,9 @@ async function executeSingleQuery(
                     { ...q, pattern: analysis.sanitized },
                     root,
                     baseCwd,
-                    budget,
+                    effectiveBudget,
+                    effectiveTierOpts,
+                    linearRelax,
                   );
                 } else {
                   throw retryErr;
@@ -3366,7 +3532,14 @@ async function executeSingleQuery(
               analysis.hasPreservedSafeIdentityEscape &&
               !analysis.hasUnknownEscape
             ) {
-              return await runTextOrRegexWithNode(q, root, baseCwd, budget);
+              return await runTextOrRegexWithNode(
+                q,
+                root,
+                baseCwd,
+                effectiveBudget,
+                effectiveTierOpts,
+                linearRelax,
+              );
             } else {
               throw err;
             }
@@ -3375,7 +3548,14 @@ async function executeSingleQuery(
           }
         }
       }
-      return await runTextOrRegexWithNode(q, root, baseCwd, budget);
+      return await runTextOrRegexWithNode(
+        q,
+        root,
+        baseCwd,
+        effectiveBudget,
+        effectiveTierOpts,
+        linearRelax,
+      );
     };
 
     if (query.type === "related") {
@@ -3422,7 +3602,93 @@ async function executeSingleQuery(
         : query.enclosing && !summaryMode
           ? { ...query, contextLines: 0 }
           : query;
-      const res = await runContentSearch(execQuery, searchRoot);
+      const tierOpts: FileTierOptions = {
+        allowDocs: shouldAllowDocsTier({ ...query, path: effectivePath }),
+        allowTests: shouldAllowTestsTier({ ...query, path: effectivePath }),
+      };
+      let res = await runContentSearch(execQuery, searchRoot, {
+        tierOpts: summaryMode ? undefined : tierOpts,
+      });
+      let effectiveCaseSensitive = query.caseSensitive !== false;
+      let discoveryNote: string | undefined;
+      let shortDiscoveryNote: string | undefined;
+      let symbolPatternOverride: string | undefined;
+
+      // Discovery ladder (greeg-inspired): only runs when caller opts into non-strict
+      // `caseSensitive: false` (omitted `caseSensitive` === `true` stays strictly exact),
+      // bounded by per-rung timeout, shared batch rung budget, candidate presence, and budgetExceeded.
+      if (
+        res.files.length === 0 &&
+        !summaryMode &&
+        !res.budgetExceeded &&
+        !res.permissionDenied &&
+        !res.zeroCandidates &&
+        (query.type === "symbol" || query.type === "text")
+      ) {
+        const rungs = buildDiscoveryLadderRungs({
+          queryType: query.type,
+          pattern: isSymbol ? symName : query.pattern,
+          explicitCaseSensitive: query.caseSensitive,
+          multiline: Boolean(query.multiline),
+        });
+        for (const rung of rungs) {
+          if (getRemainingMs(budget.callDeadline) <= 300) break;
+          if (
+            budget.ladderRungsRemaining !== undefined &&
+            budget.ladderRungsRemaining <= 0
+          ) {
+            break;
+          }
+          if (budget.ladderRungsRemaining !== undefined) {
+            budget.ladderRungsRemaining -= 1;
+          }
+          const rungDeadline = Math.min(budget.callDeadline, Date.now() + LADDER_RUNG_TIMEOUT_MS);
+          const rungBudget: QueryBudgetContext = {
+            ...budget,
+            callDeadline: rungDeadline,
+            walkTimeoutMs: Math.min(budget.walkTimeoutMs, LADDER_RUNG_TIMEOUT_MS),
+          };
+          const rungQuery: SearchQuery = {
+            ...execQuery,
+            type: rung.type,
+            pattern: rung.pattern,
+            caseSensitive: rung.caseSensitive,
+          };
+          const cand = await runContentSearch(rungQuery, searchRoot, {
+            budgetOverride: rungBudget,
+            tierOpts,
+            linearTokenRelax:
+              rung.linearTokens && !query.multiline
+                ? {
+                    tokens: rung.linearTokens,
+                    maxGap: rung.linearMaxGap ?? 40,
+                    caseSensitive: rung.caseSensitive,
+                  }
+                : undefined,
+          });
+          if (cand.budgetExceeded) {
+            res = { ...res, budgetExceeded: true };
+            break;
+          }
+          if (cand.files.length > 0) {
+            res = cand;
+            effectiveCaseSensitive = rung.caseSensitive;
+            discoveryNote = `... [discovery: 0 exact hits -> matched via ${rung.label} (${rung.detail})]`;
+            shortDiscoveryNote = `... [discovery: ${rung.label}]`;
+            if (rung.type === "regex") {
+              if (isSymbol) {
+                symbolPatternOverride =
+                  rung.label === "substring-relax"
+                    ? `[A-Za-z0-9_$]*${rung.pattern}[A-Za-z0-9_$]*`
+                    : rung.pattern;
+              } else if (rung.label === "identifier-split") {
+                symbolPatternOverride = rung.pattern;
+              }
+            }
+            break;
+          }
+        }
+      }
       const budgetNote = res.budgetExceeded ? "; scan budget reached — narrow 'path' or 'glob'" : "";
       const permNote = res.permissionDenied ? PERMISSION_DENIED_WARNING : "";
       if (summaryMode) {
@@ -3447,13 +3713,17 @@ async function executeSingleQuery(
             ? {
                 symbolMode: {
                   symbol: symName,
-                  caseSensitive: query.caseSensitive !== false,
+                  caseSensitive: effectiveCaseSensitive,
                   maxResults: requestedMax,
+                  symbolPatternOverride,
                 },
               }
             : {}),
           scanTruncated: res.truncated,
           budgetExceeded: res.budgetExceeded,
+          tierOpts,
+          discoveryNote,
+          shortDiscoveryNote,
         });
         return {
           header,
@@ -3466,10 +3736,16 @@ async function executeSingleQuery(
           header,
           files: res.files,
           symbol: symName,
-          caseSensitive: query.caseSensitive !== false,
+          caseSensitive: effectiveCaseSensitive,
           maxResults: requestedMax,
           scanTruncated: res.truncated,
           budgetExceeded: res.budgetExceeded,
+          tierOpts,
+          discoveryNote,
+          shortDiscoveryNote,
+          symbolPatternOverride,
+          scopedPath: effectivePath,
+          baseCwd,
           formatSnippet: formatLineSnippet,
         });
         return {
@@ -3478,25 +3754,62 @@ async function executeSingleQuery(
           customFit: wrapCustomFitWithPermNote(sec.customFit, permNote),
         };
       }
+
+      const sortedFiles =
+        res.files.length > 1 ? demoteAndSortFiles(res.files, tierOpts).files : res.files;
+      const facetSummary =
+        sortedFiles.length > 0
+          ? computeFacetSummary({
+              files: sortedFiles,
+              needle: query.pattern,
+              queryType: query.type,
+              caseSensitive: effectiveCaseSensitive,
+              scanTruncated: res.truncated,
+              tierOpts,
+              symbolPatternOverride,
+              scopedPath: effectivePath,
+              baseCwd,
+            })
+          : null;
+      const facetLines =
+        facetSummary && shouldShowFacetHeader(facetSummary)
+          ? formatFacetHeaderLines(facetSummary)
+          : undefined;
+      const discOnlyPrefix = discoveryNote ? `${discoveryNote}\n` : "";
+      const prefixLines: string[] = [];
+      if (discoveryNote) prefixLines.push(discoveryNote);
+      if (facetLines) {
+        prefixLines.push(facetLines.facetsLine);
+        if (facetLines.areasLine) prefixLines.push(facetLines.areasLine);
+        if (facetLines.nextLine) prefixLines.push(facetLines.nextLine);
+      }
+      const metaPrefix = prefixLines.length > 0 ? `${prefixLines.join("\n")}\n` : "";
+
       const formattedBody =
-        res.files.length === 0 && res.budgetExceeded
+        sortedFiles.length === 0 && res.budgetExceeded
           ? "(no matches before scan budget reached — narrow 'path' or 'glob')"
-          : formatFileMatches(res.files, res.totalMatches, res.truncated) +
-            (res.budgetExceeded && res.files.length > 0
+          : formatFileMatches(sortedFiles, res.totalMatches, res.truncated) +
+            (res.budgetExceeded && sortedFiles.length > 0
               ? "\n... [scan budget reached — narrow 'path' or 'glob']"
               : "");
-      const text = `${header}\n${formattedBody}${permNote}`;
+      const text = `${header}\n${metaPrefix}${formattedBody}${permNote}`;
+      const textWithoutFacets = facetLines
+        ? `${header}\n${discOnlyPrefix}${formattedBody}${permNote}`
+        : undefined;
       return {
         header,
         text,
+        ...(textWithoutFacets ? { textWithoutFacets } : {}),
         contentResult:
-          res.files.length > 0
+          sortedFiles.length > 0
             ? {
-                files: res.files,
+                files: sortedFiles,
                 totalMatches: res.totalMatches,
                 truncated: res.truncated,
                 contextLines: clampInt(query.contextLines, 0, MAX_CONTEXT_LINES, 0),
                 ...(res.permissionDenied ? { permissionDenied: true } : {}),
+                ...(discoveryNote ? { discoveryNote, shortDiscoveryNote } : {}),
+                ...(facetLines ? { facetLines } : {}),
               }
             : undefined,
       };
@@ -3667,11 +3980,21 @@ export async function runBatchSearch(
         typeof q.pattern === "string" &&
         buildGlobFallbackPlan(q.pattern.trim() || "**/*") !== null,
     );
+  const hasLadderEligibleNodeQuery =
+    !useRg &&
+    queries.some(
+      (q) =>
+        (q.type === "symbol" || q.type === "text") &&
+        q.caseSensitive === false &&
+        q.outputMode !== "count" &&
+        q.outputMode !== "files_with_matches",
+    );
   const budget: QueryBudgetContext = {
     callDeadline: Date.now() + callTimeoutMs,
     walkTimeoutMs,
     walkMaxDirs,
-    ...(walkQueryCount >= 2 || hasGlobFallbackCandidate
+    ladderRungsRemaining: MAX_BATCH_LADDER_RUNGS,
+    ...(walkQueryCount >= 2 || hasGlobFallbackCandidate || hasLadderEligibleNodeQuery
       ? { dirCache: new Map<string, Promise<WalkDirEntry[] | null>>() }
       : {}),
     ...(walkQueryCount >= 1
@@ -3684,9 +4007,21 @@ export async function runBatchSearch(
   );
 
   const separator = "\n\n";
-  const rawSections = executed.map((e) => e.text);
-  const joined = rawSections.join(separator);
-  const joinedBytes = Buffer.byteLength(joined, "utf8");
+  // Optional facet headers must never push an otherwise-fitting batch over maxChars/maxBytes
+  // and evict real matches or trigger unnecessary spill files.
+  let rawSections = executed.map((e) => e.text);
+  let joined = rawSections.join(separator);
+  let joinedBytes = Buffer.byteLength(joined, "utf8");
+  if ((joined.length > maxChars || joinedBytes > maxBytes) && executed.some((e) => e.textWithoutFacets)) {
+    const strippedSections = executed.map((e) => e.textWithoutFacets ?? e.text);
+    const strippedJoined = strippedSections.join(separator);
+    const strippedBytes = Buffer.byteLength(strippedJoined, "utf8");
+    if (strippedJoined.length <= maxChars && strippedBytes <= maxBytes) {
+      rawSections = strippedSections;
+      joined = strippedJoined;
+      joinedBytes = strippedBytes;
+    }
+  }
   const sepChars = separator.length * Math.max(0, rawSections.length - 1);
   const sepBytes = Buffer.byteLength(separator, "utf8") * Math.max(0, rawSections.length - 1);
   const rawCharLens = rawSections.map((s) => s.length);
@@ -3749,6 +4084,9 @@ export async function runBatchSearch(
           contextLines: ex.contentResult.contextLines,
           charBudget: reservePerm ? charBudget - permNote.length : charBudget,
           byteBudget: reservePerm ? byteBudget - permNoteBytes : byteBudget,
+          discoveryNote: ex.contentResult.discoveryNote,
+          shortDiscoveryNote: ex.contentResult.shortDiscoveryNote,
+          facetLines: ex.contentResult.facetLines,
         });
         if (budgeted !== null) return reservePerm ? `${budgeted}${permNote}` : budgeted;
         if (ex.contentResult.contextLines > 0) {
@@ -3759,7 +4097,10 @@ export async function runBatchSearch(
             }))
             .filter((fm) => fm.lines.length > 0);
           if (matchOnlyFiles.length > 0) {
-            return `${ex.header}\n${formatFileMatches(
+            const discPrefix = ex.contentResult.discoveryNote
+              ? `${ex.contentResult.discoveryNote}\n`
+              : "";
+            return `${ex.header}\n${discPrefix}${formatFileMatches(
               matchOnlyFiles,
               ex.contentResult.totalMatches,
               ex.contentResult.truncated,
@@ -3775,7 +4116,8 @@ export async function runBatchSearch(
   };
 
   const hasInlineFilesModeHint = (text: string): boolean =>
-    text.includes('use outputMode: "files_with_matches"]');
+    text.includes('use outputMode: "files_with_matches"]') ||
+    text.includes('outputMode:"count"');
 
   const renderWithOptionalTip = (
     targetMaxChars: number,

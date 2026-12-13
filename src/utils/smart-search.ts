@@ -34,16 +34,75 @@ const SYMBOL_SCAN_CAP = 200;
 const SYMBOL_CAP_NO_DEFS_NOTE =
   "[note: 200-match cap reached with 0 definitions found — narrow path/glob to locate definitions]";
 const TEST_PATH_RE = /(?:^|\/)(?:test|tests|__tests__|spec|specs)\/|\.(?:test|spec)\.[^.]+$|(?:^|\/)test_[^/]+\.py$|_test\.go$/i;
+const BUILD_OR_CONFIG_TXT_RE =
+  /(?:^|\/)(?:CMakeLists|requirements(?:[-_.][^/]*)?|constraints(?:[-_.][^/]*)?|robots|humans|security)\.txt$/i;
+const CODE_EXTS_FOR_DOC_DIR = new Set([
+  ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs",
+  ".py", ".go", ".rs", ".java", ".kt", ".kts", ".cs", ".c", ".cc", ".cpp", ".cxx", ".h", ".hpp",
+  ".rb", ".php", ".swift", ".scala", ".vue", ".svelte", ".lua", ".gd", ".zig", ".sh", ".ps1",
+]);
+const DOCS_DIR_RE = /(?:^|\/)(?:docs|documentation)\//i;
+const DOCS_EXT_RE = /\.(?:md|mdx|markdown|rst|txt)$/i;
+const DOCS_BASENAME_RE = /(?:^|\/)(?:README|CHANGELOG|CONTRIBUTING|LICENSE)(?:\.[^/]+)?$/i;
+const MOCK_GEN_PATH_RE = /(?:^|\/)(?:__mocks__|__fixtures__|mocks|fixtures|generated)\/|\.(?:mock|fixture|gen|generated)\.[^.]+$/i;
 const C_EXTS = new Set([".java", ".kt", ".kts", ".cs", ".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".m", ".mm", ".swift"]);
 const JS_TS_EXTS = new Set([".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"]);
 const STMT_KW_RE = /^(?:return|throw|await|yield|new|delete|typeof|case|else|raise|assert|del|go|defer|package|import|from|export|if|for|while|switch|catch|with)\b/;
 const CTRL_KW_RE = /^(?:if|for|while|switch|catch|with)$/;
+const GENERIC_DEF_RE = /^(?:export\s+(?:default\s+)?)?(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?(?:function\s*\*?|class|interface|type|(?:const\s+)?enum|namespace|def|func|pub(?:\([^)]*\))?\s+(?:async\s+)?(?:fn|struct|enum|trait|type|mod)|fn|struct|trait|mod)\s+[A-Za-z_$]/;
+const GENERIC_VAR_FN_DEF_RE = /^(?:export\s+)?(?:const|let|var)\s+[A-Za-z_$][A-Za-z0-9_$]*\s*(?::[^=]+)?=\s*(?:async\s+)?(?:function\b|\([^)]*\)\s*=>|[A-Za-z_$][A-Za-z0-9_$]*\s*=>|class\b)/;
+const GENERIC_CALL_RE = /(?:^|[^A-Za-z0-9_$])(?!(?:if|for|while|switch|catch|with|return|else|case|throw|await|yield|typeof|delete|new|sizeof)\b)[A-Za-z_$][A-Za-z0-9_$]*\s*\(/;
+const GENERIC_IMPORT_RE = /^(?:import\b|export\s+(?:type\s+)?\{|export\s+\*|from\s+\S+\s+import\b|(?:pub(?:\([^)]*\))?\s+)?use\s+|(?:module\.)?exports\b|#include\b)|\brequire\s*\(/;
+const GENERIC_TYPE_RE = /(?:\b(?:extends|implements|as|impl)\s+[A-Za-z_$]|\)\s*:\s*[A-Z][A-Za-z0-9_<>[\]|&\s]*|->\s*[A-Za-z_$])/;
+
+export type FileTier = "source" | "test" | "docs";
+export type HitRole = "def" | "import" | "call" | "type" | "ident" | "comment";
+
+export interface FileTierOptions {
+  allowDocs?: boolean;
+  allowTests?: boolean;
+}
+
+export interface FacetSummary {
+  totalHits: number;
+  fileCount: number;
+  scanTruncated: boolean;
+  roles: Record<HitRole, number>;
+  testHits: number;
+  testFiles: number;
+  docsHits: number;
+  docsFiles: number;
+  areas: Array<{ area: string; hits: number; isSource: boolean }>;
+  nextHints: string[];
+}
+
+export interface DiscoveryRung {
+  label: "case-insensitive" | "identifier-split" | "substring-relax" | "token-relax";
+  detail: string;
+  type: "text" | "regex";
+  pattern: string;
+  caseSensitive: boolean;
+  /** Linear token matcher payload for Node fallback (avoids regex backtracking). */
+  linearTokens?: string[];
+  linearMaxGap?: number;
+}
 
 const bLen = (s: string): number => Buffer.byteLength(s, "utf8");
 export const escapeRegExp = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 export const buildSymbolRegexPattern = (sym: string): string =>
   `${/^[A-Za-z0-9_]/.test(sym) ? "\\b" : ""}${escapeRegExp(sym)}${/[A-Za-z0-9_]$/.test(sym) ? "\\b" : ""}`;
 export const isTestFilePath = (rel: string): boolean => TEST_PATH_RE.test(rel);
+export const isDocsFilePath = (rel: string): boolean => {
+  const posix = rel.replace(/\\/g, "/");
+  if (BUILD_OR_CONFIG_TXT_RE.test(posix)) return false;
+  if (DOCS_EXT_RE.test(posix) || DOCS_BASENAME_RE.test(posix)) return true;
+  if (DOCS_DIR_RE.test(posix)) {
+    const ext = path.posix.extname(posix).toLowerCase();
+    return !CODE_EXTS_FOR_DOC_DIR.has(ext);
+  }
+  return false;
+};
+export const isMockOrGeneratedPath = (rel: string): boolean => MOCK_GEN_PATH_RE.test(rel);
 const C_PREPROCESSOR_LINE_RE =
   /^#\s*(?:include|include_next|define|undef|if|ifdef|ifndef|elif|else|endif|pragma|error|warning|line)\b/;
 const PREPROCESSOR_EXTS = new Set([
@@ -54,12 +113,402 @@ const PREPROCESSOR_EXTS = new Set([
   ".glsl", ".hlsl", ".metal", ".vert", ".frag",
 ]);
 export const isCommentLine = (t: string, relPath?: string): boolean => {
-  if (t.startsWith("//") || t.startsWith("/*") || t.startsWith("*")) return true;
+  if (t.startsWith("//") || t.startsWith("/*") || t.startsWith("*") || t.startsWith("<!--")) return true;
   if (!t.startsWith("#")) return false;
   if (!C_PREPROCESSOR_LINE_RE.test(t)) return true;
   if (!relPath) return false;
   return !PREPROCESSOR_EXTS.has(path.posix.extname(relPath.replace(/\\/g, "/")).toLowerCase());
 };
+
+export function classifyFileTier(rel: string, opts: FileTierOptions = {}): FileTier {
+  if (isDocsFilePath(rel)) return opts.allowDocs ? "source" : "docs";
+  if (!opts.allowTests && (isTestFilePath(rel) || isMockOrGeneratedPath(rel))) return "test";
+  return "source";
+}
+
+export function fileTierRank(rel: string, opts: FileTierOptions = {}): 0 | 1 | 2 {
+  const tier = classifyFileTier(rel, opts);
+  return tier === "source" ? 0 : tier === "test" ? 1 : 2;
+}
+
+function getPositiveGlob(glob?: string): string | null {
+  if (!glob) return null;
+  const trimmed = glob.trim();
+  if (!trimmed || trimmed.startsWith("!")) return null;
+  return trimmed;
+}
+
+export function shouldAllowDocsTier(query: { path?: string; glob?: string; fileType?: string }): boolean {
+  if (query.fileType && /^(?:md|mdx|markdown|rst|txt)$/i.test(query.fileType.trim().replace(/^\./, ""))) {
+    return true;
+  }
+  if (query.path && /(?:^|[\\/])(?:docs?|documentation)(?:$|[\\/])|\.(?:md|mdx|markdown|rst|txt)$/i.test(query.path)) {
+    return true;
+  }
+  const posGlob = getPositiveGlob(query.glob);
+  if (posGlob && /(?:^|[/,{])(?:docs?|documentation)(?:$|[/},])|\.(?:md|mdx|markdown|rst|txt)(?:$|[},])/i.test(posGlob)) {
+    return true;
+  }
+  return false;
+}
+
+const ALLOW_TESTS_PATH_RE =
+  /(?:^|[\\/])(?:test|tests|__tests__|spec|specs|__mocks__|__fixtures__|mocks|fixtures|generated)(?:$|[\\/])|\.(?:test|spec|mock|fixture|gen|generated)\.[^.]+$|(?:^|[\\/])test_[^\\/]+\.py$|_test\.go$/i;
+const ALLOW_TESTS_GLOB_RE =
+  /(?:^|[/,{])(?:test|tests|__tests__|spec|specs|__mocks__|__fixtures__|mocks|fixtures|generated)(?:$|[/},])|\.(?:test|spec|mock|fixture|gen|generated)\.|(?:^|[/,{*])test_[^/,}]*\.py|_test\.go(?:$|[},])/i;
+
+export function shouldAllowTestsTier(query: { path?: string; glob?: string }): boolean {
+  if (query.path && ALLOW_TESTS_PATH_RE.test(query.path)) {
+    return true;
+  }
+  const posGlob = getPositiveGlob(query.glob);
+  if (posGlob && ALLOW_TESTS_GLOB_RE.test(posGlob)) {
+    return true;
+  }
+  return false;
+}
+
+export function demoteAndSortFiles<T extends { file: string }>(
+  files: T[],
+  opts: FileTierOptions = {},
+): { files: T[]; testFiles: number; docsFiles: number } {
+  let testFiles = 0;
+  let docsFiles = 0;
+  if (files.length <= 1) {
+    for (const f of files) {
+      const tier = classifyFileTier(f.file, opts);
+      if (tier === "test") testFiles++;
+      else if (tier === "docs") docsFiles++;
+    }
+    return { files, testFiles, docsFiles };
+  }
+  const tierRank: Record<FileTier, number> = { source: 0, test: 1, docs: 2 };
+  const decorated = files.map((item, idx) => {
+    const tier = classifyFileTier(item.file, opts);
+    if (tier === "test") testFiles++;
+    else if (tier === "docs") docsFiles++;
+    return { item, rank: tierRank[tier], idx };
+  });
+  if (testFiles === 0 && docsFiles === 0) {
+    return { files, testFiles: 0, docsFiles: 0 };
+  }
+  decorated.sort((a, b) => a.rank - b.rank || a.idx - b.idx);
+  return { files: decorated.map((d) => d.item), testFiles, docsFiles };
+}
+
+export function getAreaKey(relPosix: string): string {
+  const clean = relPosix.replace(/\\/g, "/").replace(/^\.\//, "");
+  const parts = clean.split("/");
+  if (parts.length <= 1) return "(root)";
+  if (parts.length === 2) return parts[0]!;
+  return `${parts[0]!}/${parts[1]!}`;
+}
+
+const PROSE_DOC_EXTS = new Set([".md", ".mdx", ".markdown", ".rst", ".txt"]);
+const isProseDocFile = (rel: string): boolean =>
+  PROSE_DOC_EXTS.has(path.posix.extname(rel.replace(/\\/g, "/")).toLowerCase());
+
+export function createHitRoleClassifier(
+  needle: string,
+  caseSensitive: boolean,
+  isIdentifierNeedle: boolean,
+  symbolPatternOverride?: string,
+): (relPath: string, lineText: string) => HitRole {
+  if (isIdentifierNeedle && needle.trim().length > 0) {
+    const sym = needle.trim();
+    const fl = caseSensitive ? "" : "i";
+    const s = symbolPatternOverride ?? buildSymbolRegexPattern(sym);
+    // Pass allowTests/allowDocs: true so role reflects line syntax (e.g. defs inside test files
+    // still count as `def`), while test/docs demotion counts are tracked independently by tier.
+    const symClassify = createSymbolClassifier(
+      sym,
+      caseSensitive,
+      { allowTests: true, allowDocs: true },
+      symbolPatternOverride,
+    );
+    const callRe = new RegExp(`(?:^|[^A-Za-z0-9_$])${s}\\s*(?:<[^>()]{1,60}>)?\\s*\\(`, fl);
+    const typeRe = new RegExp(
+      `(?:\\)\\s*:\\s*(?:readonly\\s+)?${s}(?![A-Za-z0-9_$])|\\b(?:const|let|var|type|interface|readonly|param|return)\\b[^=?\\n]*:\\s*(?:readonly\\s+)?${s}(?![A-Za-z0-9_$])|[A-Za-z_$][A-Za-z0-9_$]*<\\s*(?:readonly\\s+)?${s}(?![A-Za-z0-9_$])|\\b(?:extends|implements|as|impl|instanceof)\\s+${s}(?![A-Za-z0-9_$])|->\\s*${s}(?![A-Za-z0-9_$]))`,
+      fl,
+    );
+    return (rel, line) => {
+      const t = line.trim();
+      if (!t || isCommentLine(t, rel) || isProseDocFile(rel)) return "comment";
+      if (GENERIC_IMPORT_RE.test(t)) return "import";
+      const bucket = symClassify(rel, line);
+      if (bucket === "definitions") return "def";
+      if (bucket === "exports/imports") return "import";
+      if (callRe.test(t)) return "call";
+      if (typeRe.test(t)) return "type";
+      return "ident";
+    };
+  }
+
+  return (rel, line) => {
+    const t = line.trim();
+    if (!t || isCommentLine(t, rel) || isProseDocFile(rel)) return "comment";
+    if (GENERIC_IMPORT_RE.test(t)) return "import";
+    if (GENERIC_DEF_RE.test(t) || GENERIC_VAR_FN_DEF_RE.test(t)) return "def";
+    if (GENERIC_CALL_RE.test(t)) return "call";
+    if (GENERIC_TYPE_RE.test(t)) return "type";
+    return "ident";
+  };
+}
+
+export function computeFacetSummary(params: {
+  files: SmartFileMatches[];
+  needle: string;
+  queryType: "text" | "regex" | "symbol";
+  caseSensitive: boolean;
+  scanTruncated: boolean;
+  tierOpts?: FileTierOptions;
+  symbolPatternOverride?: string;
+  scopedPath?: string;
+  baseCwd?: string;
+}): FacetSummary {
+  const {
+    files,
+    needle,
+    queryType,
+    caseSensitive,
+    scanTruncated,
+    tierOpts = {},
+    symbolPatternOverride,
+    scopedPath,
+    baseCwd,
+  } = params;
+  const isIdent =
+    queryType === "symbol" ||
+    Boolean(symbolPatternOverride) ||
+    /^[A-Za-z_$][A-Za-z0-9_$]{1,63}$/.test(needle.trim());
+  const classifyRole = createHitRoleClassifier(needle, caseSensitive, isIdent, symbolPatternOverride);
+  const roles: Record<HitRole, number> = {
+    def: 0,
+    call: 0,
+    import: 0,
+    type: 0,
+    ident: 0,
+    comment: 0,
+  };
+  let totalHits = 0;
+  let testHits = 0;
+  let testFiles = 0;
+  let docsHits = 0;
+  let docsFiles = 0;
+  const areaMap = new Map<string, { hits: number; sourceHits: number }>();
+
+  for (const fm of files) {
+    let fileHits = 0;
+    const tier = classifyFileTier(fm.file, tierOpts);
+    for (const line of fm.lines) {
+      if (!line.isMatch) continue;
+      fileHits += 1;
+      totalHits += 1;
+      const role = classifyRole(fm.file, line.text);
+      roles[role] += 1;
+    }
+    if (fileHits === 0) continue;
+    if (tier === "test") {
+      testHits += fileHits;
+      testFiles += 1;
+    } else if (tier === "docs") {
+      docsHits += fileHits;
+      docsFiles += 1;
+    }
+    const area = getAreaKey(fm.file);
+    const cur = areaMap.get(area) ?? { hits: 0, sourceHits: 0 };
+    cur.hits += fileHits;
+    if (tier === "source") cur.sourceHits += fileHits;
+    areaMap.set(area, cur);
+  }
+
+  const areas = [...areaMap.entries()]
+    .map(([area, v]) => ({ area, hits: v.hits, isSource: v.sourceHits > 0 }))
+    .sort((a, b) => b.hits - a.hits || (a.area < b.area ? -1 : 1));
+
+  const nextHints: string[] = [];
+  let normScoped = "";
+  if (scopedPath) {
+    if (baseCwd && path.isAbsolute(scopedPath)) {
+      const rel = path.relative(baseCwd, scopedPath);
+      if (rel && !rel.startsWith("..") && !path.isAbsolute(rel)) {
+        normScoped = rel.replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/+$/, "");
+      }
+    } else {
+      normScoped = scopedPath.replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/+$/, "");
+    }
+  }
+  const isAlreadyScopedTo = (area: string): boolean =>
+    Boolean(normScoped) && (normScoped === area || normScoped.startsWith(`${area}/`));
+  const topSourceArea =
+    areas.find((a) => a.isSource && a.area !== "(root)" && !isAlreadyScopedTo(a.area)) ??
+    areas.find((a) => a.area !== "(root)" && !isAlreadyScopedTo(a.area));
+  if (topSourceArea) {
+    nextHints.push(`path:${JSON.stringify(topSourceArea.area)}`);
+  }
+  if (queryType === "text" && isIdent) {
+    nextHints.push('type:"symbol"');
+  }
+  nextHints.push('outputMode:"count"');
+
+  return {
+    totalHits,
+    fileCount: files.length,
+    scanTruncated,
+    roles,
+    testHits,
+    testFiles,
+    docsHits,
+    docsFiles,
+    areas,
+    nextHints,
+  };
+}
+
+export function shouldShowFacetHeader(summary: FacetSummary): boolean {
+  return summary.fileCount >= 3 && (summary.totalHits >= 12 || summary.scanTruncated);
+}
+
+export function formatFacetHeaderLines(summary: FacetSummary): {
+  facetsLine: string;
+  areasLine?: string;
+  nextLine?: string;
+} {
+  const roleOrder: HitRole[] = ["def", "call", "import", "type", "ident", "comment"];
+  const roleParts = roleOrder.filter((r) => summary.roles[r] > 0).map((r) => `${r} ${summary.roles[r]}`);
+  const demotedParts: string[] = [];
+  if (summary.testHits > 0) demotedParts.push(`${summary.testHits} test`);
+  if (summary.docsHits > 0) demotedParts.push(`${summary.docsHits} docs`);
+  const demotedStr = demotedParts.length > 0 ? ` · demoted: ${demotedParts.join(", ")}` : "";
+  const hitLabel = `${summary.totalHits}${summary.scanTruncated ? "+" : ""} hits`;
+  const roleStr = roleParts.length > 0 ? ` · ${roleParts.join(" ")}` : "";
+  const facetsLine = `... [facets: ${hitLabel} · ${summary.fileCount} files${roleStr}${demotedStr}]`;
+
+  let areasLine: string | undefined;
+  if (summary.areas.length >= 2) {
+    const shown = summary.areas.slice(0, 4).map((a) => `${a.area} (${a.hits})`);
+    const more = summary.areas.length > 4 ? ` · +${summary.areas.length - 4} more` : "";
+    areasLine = `... [areas: ${shown.join(" · ")}${more}]`;
+  }
+
+  const nextLine = summary.nextHints.length > 0 ? `... [next: ${summary.nextHints.join(" | ")}]` : undefined;
+  return { facetsLine, areasLine, nextLine };
+}
+
+export function fitFacetBlock(
+  lines: { facetsLine: string; areasLine?: string; nextLine?: string },
+  availChars: number,
+  availBytes: number,
+): string {
+  const candidates: string[] = [];
+  const all = [lines.facetsLine, lines.areasLine, lines.nextLine].filter((x): x is string => Boolean(x));
+  if (all.length >= 2) candidates.push(all.join("\n"));
+  if (lines.areasLine && lines.nextLine) candidates.push(`${lines.facetsLine}\n${lines.areasLine}`);
+  if (lines.nextLine && !lines.areasLine) candidates.push(`${lines.facetsLine}\n${lines.nextLine}`);
+  candidates.push(lines.facetsLine);
+  const seen = new Set<string>();
+  for (const cand of candidates) {
+    if (seen.has(cand)) continue;
+    seen.add(cand);
+    if (cand.length <= availChars && bLen(cand) <= availBytes) {
+      return cand;
+    }
+  }
+  return "";
+}
+
+export function splitIdentifierTokens(raw: string): string[] {
+  const trimmed = raw.trim();
+  if (!trimmed || /[\s/\\.*+?^${}()|[\]]/.test(trimmed)) return [];
+  const normalized = trimmed
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
+    .replace(/[_-]+/g, " ");
+  return normalized
+    .split(/\s+/)
+    .map((t) => t.toLowerCase())
+    .filter((t) => t.length > 0);
+}
+
+function countIdentifierChars(s: string): number {
+  let count = 0;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i]!;
+    if (/[A-Za-z0-9_$]/.test(ch)) count++;
+  }
+  return count;
+}
+
+/**
+ * Build a deterministic, bounded discovery ladder (greeg-inspired) when an exact
+ * `symbol` or `text` search yields 0 matches.
+ *
+ * Contract: `caseSensitive` defaults to `true` (omitted === explicit `true`), so
+ * default strict searches never silently relax case or match substrings (preserving
+ * 0-reference refactor verification). Passing `caseSensitive: false` opts into
+ * exploratory relaxation rungs (identifier-split, substring-relax >= 5 ident chars,
+ * and token-relax).
+ */
+export function buildDiscoveryLadderRungs(params: {
+  queryType: "symbol" | "text";
+  pattern: string;
+  explicitCaseSensitive?: boolean;
+  multiline?: boolean;
+}): DiscoveryRung[] {
+  const { queryType, pattern, explicitCaseSensitive, multiline = false } = params;
+  // Treat omitted `caseSensitive` identically to explicit `caseSensitive: true`.
+  if (explicitCaseSensitive !== false) return [];
+
+  const trimmed = pattern.trim();
+  if (!trimmed) return [];
+  const rungs: DiscoveryRung[] = [];
+  const identChars = countIdentifierChars(trimmed);
+
+  // Rung 1: camelCase / snake_case / kebab-case cross-style matching (e.g. SpawnBlocking -> spawn_blocking)
+  const tokens = splitIdentifierTokens(trimmed);
+  if (tokens.length >= 2 && tokens.length <= 6 && identChars >= 5) {
+    const joined = tokens.map(escapeRegExp).join("[_-]?");
+    const firstTok = tokens[0]!;
+    const lastTok = tokens[tokens.length - 1]!;
+    const leftBound = /^[A-Za-z0-9_]/.test(firstTok) ? "\\b" : "";
+    const rightBound = /[A-Za-z0-9_]$/.test(lastTok) ? "\\b" : "";
+    const wrapped = queryType === "symbol" ? `${leftBound}${joined}${rightBound}` : joined;
+    rungs.push({
+      label: "identifier-split",
+      detail: tokens.join(" / "),
+      type: "regex",
+      pattern: wrapped,
+      caseSensitive: false,
+    });
+  }
+
+  // Rung 2: drop word-boundary on symbol (prefix/substring), or relax whitespace on multi-word text
+  if (queryType === "symbol" && identChars >= 5 && /^[A-Za-z0-9_$-]+$/.test(trimmed)) {
+    rungs.push({
+      label: "substring-relax",
+      detail: `*${trimmed}*`,
+      type: "regex",
+      pattern: escapeRegExp(trimmed),
+      caseSensitive: false,
+    });
+  } else if (queryType === "text" && /\s/.test(trimmed)) {
+    const words = trimmed.split(/\s+/).filter((w) => w.length >= 2);
+    if (words.length >= 2 && words.length <= 4) {
+      const gap = multiline ? "[\\s\\S]{0,40}" : "[^\\n]{0,40}";
+      rungs.push({
+        label: "token-relax",
+        detail: words.join(" ... "),
+        type: "regex",
+        pattern: words.map(escapeRegExp).join(gap),
+        caseSensitive: false,
+        linearTokens: words,
+        linearMaxGap: 40,
+      });
+    }
+  }
+
+  return rungs;
+}
 
 async function runWithConcurrency<T>(
   items: readonly T[],
@@ -79,9 +528,14 @@ async function runWithConcurrency<T>(
   );
 }
 
-export function createSymbolClassifier(symbol: string, caseSensitive = true): (relPath: string, lineText: string) => SymbolBucket {
+export function createSymbolClassifier(
+  symbol: string,
+  caseSensitive = true,
+  tierOpts: FileTierOptions = {},
+  symbolPatternOverride?: string,
+): (relPath: string, lineText: string) => SymbolBucket {
   const fl = caseSensitive ? "" : "i";
-  const s = buildSymbolRegexPattern(symbol);
+  const s = symbolPatternOverride ?? buildSymbolRegexPattern(symbol);
   const mod = "(?:public|private|protected|internal|static|final|abstract|sealed|partial|readonly|virtual|override|async|synchronized|inline|constexpr|explicit|extern|friend|get|set)";
   const impExpRe = new RegExp(`^(?:import\\b|export\\s+(?:type\\s+)?\\{|export\\s+\\*|export\\s+default\\s+${s}(?![A-Za-z0-9_$])|from\\s+\\S+\\s+import\\b|(?:pub(?:\\([^)]*\\))?\\s+)?use\\s+|(?:module\\.)?exports(?:\\.[A-Za-z0-9_$]+)?\\s*=)|\\brequire\\s*\\(`, fl);
   const defRes = [
@@ -101,7 +555,7 @@ export function createSymbolClassifier(symbol: string, caseSensitive = true): (r
 
   return (rel, line) => {
     const t = line.trim();
-    if (!t || isCommentLine(t, rel) || isTestFilePath(rel)) return "tests/comments";
+    if (!t || isCommentLine(t, rel) || classifyFileTier(rel, tierOpts) !== "source") return "tests/comments";
     if (impExpRe.test(t)) return "exports/imports";
     if (defRes.some((re) => re.test(t)) || (!isCtrl && bareMethodRe.test(t))) return "definitions";
     if (C_EXTS.has(path.posix.extname(rel).toLowerCase()) && !STMT_KW_RE.test(t) && cMethodRe.test(t)) return "definitions";
@@ -160,6 +614,9 @@ function createBudgetedRenderer(
   budgetExceeded: boolean,
   leadNote?: string,
   extraFooterNote?: string,
+  facetLines?: { facetsLine: string; areasLine?: string; nextLine?: string },
+  discoveryNote?: string,
+  shortDiscoveryNote?: string,
 ): RenderedSmartSection {
   if (items.length === 0) {
     return { text: `${header}\n${budgetExceeded ? "(no matches before scan budget reached — narrow 'path' or 'glob')" : "(no matches)"}` };
@@ -186,11 +643,38 @@ function createBudgetedRenderer(
 
   const render = (cb: number, bb: number): string | null => {
     const bounded = Number.isFinite(cb) || Number.isFinite(bb);
-    const fullHdr = leadNote ? `${header}\n${leadNote}` : header;
-    const hdr =
-      leadNote && bounded && (cb <= fullHdr.length + 24 || bb <= bLen(fullHdr) + 24)
-        ? header
-        : fullHdr;
+    let hdr = header;
+    // Never emit relaxed discovery matches without retaining a provenance tag.
+    if (discoveryNote) {
+      const withFullDisc = `${hdr}\n${discoveryNote}`;
+      if (!bounded || (cb > withFullDisc.length + 32 && bb > bLen(withFullDisc) + 32)) {
+        hdr = withFullDisc;
+      } else {
+        const fallbackTag = shortDiscoveryNote ?? "... [discovery: relaxed]";
+        const withShortDisc = `${hdr}\n${fallbackTag}`;
+        if (cb > withShortDisc.length + 24 && bb > bLen(withShortDisc) + 24) {
+          hdr = withShortDisc;
+        } else {
+          return null;
+        }
+      }
+    }
+    if (facetLines) {
+      const reserveForBody = bounded ? Math.max(260, Math.floor(cb * 0.55)) : 0;
+      const reserveBytes = bounded ? Math.max(260, Math.floor(bb * 0.55)) : 0;
+      const availC = bounded ? cb - hdr.length - 1 - reserveForBody : Infinity;
+      const availB = bounded ? bb - bLen(hdr) - 1 - reserveBytes : Infinity;
+      const facetBlock = availC > 0 && availB > 0 ? fitFacetBlock(facetLines, availC, availB) : "";
+      if (facetBlock) {
+        hdr = `${hdr}\n${facetBlock}`;
+      }
+    }
+    if (leadNote) {
+      const withLead = `${hdr}\n${leadNote}`;
+      if (!bounded || (cb > withLead.length + 24 && bb > bLen(withLead) + 24)) {
+        hdr = withLead;
+      }
+    }
     const hdrB = bLen(hdr);
     if (bounded && (cb <= hdr.length + 24 || bb <= hdrB + 24)) return null;
     const totalItemHits = items.reduce((a, b) => a + b.hitCount, 0);
@@ -268,10 +752,31 @@ export function buildSymbolSection(params: {
   maxResults: number;
   scanTruncated: boolean;
   budgetExceeded?: boolean;
+  tierOpts?: FileTierOptions;
+  discoveryNote?: string;
+  shortDiscoveryNote?: string;
+  symbolPatternOverride?: string;
+  scopedPath?: string;
+  baseCwd?: string;
   formatSnippet: (line: SmartSearchLine) => string;
 }): RenderedSmartSection {
-  const { header, files, symbol, caseSensitive, maxResults, scanTruncated, budgetExceeded = false, formatSnippet } = params;
-  const classify = createSymbolClassifier(symbol, caseSensitive);
+  const {
+    header,
+    files,
+    symbol,
+    caseSensitive,
+    maxResults,
+    scanTruncated,
+    budgetExceeded = false,
+    tierOpts = {},
+    discoveryNote,
+    shortDiscoveryNote,
+    symbolPatternOverride,
+    scopedPath,
+    baseCwd,
+    formatSnippet,
+  } = params;
+  const classify = createSymbolClassifier(symbol, caseSensitive, tierOpts, symbolPatternOverride);
   const buckets: Record<SymbolBucket, RenderItem[]> = { definitions: [], "exports/imports": [], usages: [], "tests/comments": [] };
   let rawMatchCount = 0;
   for (const fm of files) {
@@ -291,7 +796,35 @@ export function buildSymbolSection(params: {
     (rawMatchCount >= SYMBOL_SCAN_CAP || scanTruncated)
       ? SYMBOL_CAP_NO_DEFS_NOTE
       : undefined;
-  return createBudgetedRenderer(header, kept, true, "hits", omNonTest, omTest, scanTruncated, budgetExceeded, leadNote);
+  const facetSummary = computeFacetSummary({
+    files,
+    needle: symbol,
+    queryType: "symbol",
+    caseSensitive,
+    scanTruncated,
+    tierOpts,
+    symbolPatternOverride,
+    scopedPath,
+    baseCwd,
+  });
+  const facetLines = shouldShowFacetHeader(facetSummary)
+    ? formatFacetHeaderLines(facetSummary)
+    : undefined;
+  return createBudgetedRenderer(
+    header,
+    kept,
+    true,
+    "hits",
+    omNonTest,
+    omTest,
+    scanTruncated,
+    budgetExceeded,
+    leadNote,
+    undefined,
+    facetLines,
+    discoveryNote,
+    shortDiscoveryNote,
+  );
 }
 
 function findInnermostSymbol(symbols: SymbolEntry[], ln: number): SymbolEntry | null {
@@ -366,9 +899,12 @@ export async function buildEnclosingSection(params: {
   baseCwd: string;
   files: SmartFileMatches[];
   extractSymbols: SymbolExtractor;
-  symbolMode?: { symbol: string; caseSensitive: boolean; maxResults: number };
+  symbolMode?: { symbol: string; caseSensitive: boolean; maxResults: number; symbolPatternOverride?: string };
   scanTruncated: boolean;
   budgetExceeded?: boolean;
+  tierOpts?: FileTierOptions;
+  discoveryNote?: string;
+  shortDiscoveryNote?: string;
   maxEnclosingFiles?: number;
   enclosingConcurrency?: number;
 }): Promise<RenderedSmartSection> {
@@ -380,11 +916,16 @@ export async function buildEnclosingSection(params: {
     symbolMode,
     scanTruncated,
     budgetExceeded = false,
+    tierOpts = {},
+    discoveryNote,
+    shortDiscoveryNote,
     maxEnclosingFiles = MAX_ENCLOSING_FILES,
     enclosingConcurrency = MAX_ENCLOSING_CONCURRENCY,
   } = params;
 
-  const classify = symbolMode ? createSymbolClassifier(symbolMode.symbol, symbolMode.caseSensitive) : null;
+  const classify = symbolMode
+    ? createSymbolClassifier(symbolMode.symbol, symbolMode.caseSensitive, tierOpts, symbolMode.symbolPatternOverride)
+    : null;
   const rank = (b?: SymbolBucket) => SYMBOL_BUCKETS.indexOf(b ?? "usages");
 
   const uniqueFiles: Array<{ file: string; bestRank: number; order: number }> = [];
@@ -392,7 +933,7 @@ export async function buildEnclosingSection(params: {
   for (const fm of files) {
     if (seenFiles.has(fm.file)) continue;
     let hasMatch = false;
-    let bestRank = SYMBOL_BUCKETS.length;
+    let bestRank = classify ? SYMBOL_BUCKETS.length : fileTierRank(fm.file, tierOpts);
     for (const line of fm.lines) {
       if (!line.isMatch) continue;
       hasMatch = true;
@@ -407,11 +948,9 @@ export async function buildEnclosingSection(params: {
   }
 
   const effectiveFileCap = Math.max(1, Math.trunc(maxEnclosingFiles));
-  const filesToInspect = (
-    classify
-      ? [...uniqueFiles].sort((a, b) => a.bestRank - b.bestRank || a.order - b.order)
-      : uniqueFiles
-  ).slice(0, effectiveFileCap);
+  const filesToInspect = [...uniqueFiles]
+    .sort((a, b) => a.bestRank - b.bestRank || a.order - b.order)
+    .slice(0, effectiveFileCap);
   const cappedEnclosingFiles = uniqueFiles.length > filesToInspect.length;
 
   const fileData = new Map<string, { lines: string[]; symbols: SymbolEntry[] }>();
@@ -481,6 +1020,9 @@ export async function buildEnclosingSection(params: {
     budgetExceeded,
     leadNote,
     enclosingCapNote,
+    undefined,
+    discoveryNote,
+    shortDiscoveryNote,
   );
 }
 
