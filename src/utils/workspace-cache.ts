@@ -2,6 +2,7 @@ import { promises as fs, type Stats } from "node:fs";
 import path from "node:path";
 import type { SymbolEntry } from "../tools/outliners/types.js";
 import { walkFiles, type TextFileEncoding } from "./fs-utils.js";
+import { invalidateModuleGraphCaches } from "./module-graph.js";
 
 export const OUTLINE_CACHE_MAX_ENTRIES = 256;
 export const FILE_INDEX_CACHE_MAX_WORKSPACES = 4;
@@ -183,7 +184,9 @@ export function invalidateCachesAfterWrite(
 ): void {
   for (const p of writtenAbsPaths) {
     invalidateCachedOutline(p);
-    if (createdAny || isIgnoreConfigBasename(p)) {
+    const ignoreChanged = isIgnoreConfigBasename(p);
+    invalidateModuleGraphCaches(p, createdAny || ignoreChanged);
+    if (createdAny || ignoreChanged) {
       invalidateWorkspaceFileIndexForPath(p);
     }
   }
@@ -340,6 +343,7 @@ export function clearWorkspaceCaches(): void {
   outlineCache.clear();
   fileIndexCache.clear();
   inFlightFileIndex.clear();
+  invalidateModuleGraphCaches();
 }
 
 export function getWorkspaceCacheStats(): { outlines: number; fileIndexes: number } {

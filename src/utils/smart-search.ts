@@ -3,8 +3,23 @@ import path from "node:path";
 import type { SymbolEntry } from "../tools/outliners/index.js";
 import { execBinaryAsync, withNonInteractiveGitEnv } from "./exec-utils.js";
 import { DEFAULT_IGNORE_DIRS, isLikelyBinary, resolvePath, toPosixPath } from "./fs-utils.js";
+import {
+  C_EXTS,
+  JS_TS_EXTS,
+  checkBarrelReExport,
+  extractModuleImportRefs,
+  getOrBuildWorkspaceImportGraph,
+  getReverseAliasSpecifiers,
+  getWorkspaceModuleResolver,
+  isInsideDir,
+  resolveModuleSpecifier,
+  stripCommentsPreservingStrings,
+  type WorkspaceModuleResolver,
+} from "./module-graph.js";
 import { sliceSafeChars } from "./output-filter.js";
 import { formatDidYouMeanSuffix, isEnoentError } from "./path-suggest.js";
+
+export { stripCommentsPreservingStrings };
 
 export interface SmartSearchLine {
   lineNumber: number;
@@ -45,8 +60,6 @@ const DOCS_DIR_RE = /(?:^|\/)(?:docs|documentation)\//i;
 const DOCS_EXT_RE = /\.(?:md|mdx|markdown|rst|txt)$/i;
 const DOCS_BASENAME_RE = /(?:^|\/)(?:README|CHANGELOG|CONTRIBUTING|LICENSE)(?:\.[^/]+)?$/i;
 const MOCK_GEN_PATH_RE = /(?:^|\/)(?:__mocks__|__fixtures__|mocks|fixtures|generated)\/|\.(?:mock|fixture|gen|generated)\.[^.]+$/i;
-const C_EXTS = new Set([".java", ".kt", ".kts", ".cs", ".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".m", ".mm", ".swift"]);
-const JS_TS_EXTS = new Set([".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"]);
 const STMT_KW_RE = /^(?:return|throw|await|yield|new|delete|typeof|case|else|raise|assert|del|go|defer|package|import|from|export|if|for|while|switch|catch|with)\b/;
 const CTRL_KW_RE = /^(?:if|for|while|switch|catch|with)$/;
 const GENERIC_DEF_RE = /^(?:export\s+(?:default\s+)?)?(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?(?:function\s*\*?|class|interface|type|(?:const\s+)?enum|namespace|def|func|pub(?:\([^)]*\))?\s+(?:async\s+)?(?:fn|struct|enum|trait|type|mod)|fn|struct|trait|mod)\s+[A-Za-z_$]/;
@@ -827,7 +840,7 @@ export function buildSymbolSection(params: {
   );
 }
 
-function findInnermostSymbol(symbols: SymbolEntry[], ln: number): SymbolEntry | null {
+export function findInnermostSymbol(symbols: SymbolEntry[], ln: number): SymbolEntry | null {
   let best: SymbolEntry | null = null;
   let bestSpan = Infinity;
   for (const s of symbols) {
@@ -1028,311 +1041,451 @@ export async function buildEnclosingSection(params: {
 
 // --- Related files discovery (type: "related") ---
 
-const EXT_CANDS = [".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts", ".py", ".json"];
-const IDX_CANDS = ["index.ts", "index.tsx", "index.js", "index.jsx", "index.mjs", "index.cjs", "__init__.py"];
-const ESM_MAP: Record<string, string[]> = { ".js": [".ts", ".tsx", ".mts", ".cts"], ".jsx": [".tsx", ".ts"], ".mjs": [".mts", ".ts"], ".cjs": [".cts", ".ts"] };
 const IMPORT_LINE_RE = /(?:^\s*(?:import|export|from|(?:pub(?:\([^)]*\))?\s+)?(?:use|mod)|#include)\b|\bfrom\s+['"]|\brequire\s*\(|\bimport\s*\()/;
-const REGEX_PREV_KEYWORDS = new Set([
-  "return",
-  "case",
-  "throw",
-  "in",
-  "of",
-  "typeof",
-  "void",
-  "delete",
-  "new",
-  "yield",
-  "await",
-  "else",
-  "do",
-  "export",
-  "default",
-]);
+const REEXPORT_LINE_RE = /^\s*export\s+(?:type\s+)?(?:\*|\{)|\bexport\b[^\n]*\bfrom\s+['"]/;
 
 const isRegFile = (p: string): Promise<boolean> => fs.stat(p).then((s) => s.isFile(), () => false);
-const isInsideDir = (root: string, cand: string): boolean => {
-  const rel = path.relative(root, cand);
-  return rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
-};
+const normPathEq = (a: string, b: string): boolean =>
+  process.platform === "win32"
+    ? path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase()
+    : path.resolve(a) === path.resolve(b);
 
-// Lightweight single-pass comment stripper that preserves single/double-quoted
-// strings, template literals (including nested `${...}` expressions), and JS/TS
-// regex literals so `"/*"` / `"*/"` inside strings or globs never swallow real
-// import/require statements.
-export function stripCommentsPreservingStrings(
-  content: string,
-  allowRegexLiterals = true,
-): string {
-  let out = "";
-  const len = content.length;
-  let inTemplateText = false;
-  const templateExprBraces: number[] = [];
-  let canStartRegex = true;
-
-  for (let i = 0; i < len; ) {
-    const ch = content[i]!;
-
-    if (inTemplateText) {
-      if (ch === "\\" && i + 1 < len) {
-        out += ch + content[i + 1]!;
-        i += 2;
-        continue;
-      }
-      if (ch === "`") {
-        out += ch;
-        inTemplateText = false;
-        canStartRegex = false;
-        i += 1;
-        continue;
-      }
-      if (ch === "$" && content[i + 1] === "{") {
-        out += "${";
-        inTemplateText = false;
-        templateExprBraces.push(0);
-        canStartRegex = true;
-        i += 2;
-        continue;
-      }
-      out += ch;
-      i += 1;
-      continue;
-    }
-
-    if (ch === "`") {
-      out += ch;
-      inTemplateText = true;
-      i += 1;
-      continue;
-    }
-
-    if (templateExprBraces.length > 0) {
-      if (ch === "{") {
-        templateExprBraces[templateExprBraces.length - 1]! += 1;
-        out += ch;
-        canStartRegex = true;
-        i += 1;
-        continue;
-      }
-      if (ch === "}") {
-        const top = templateExprBraces[templateExprBraces.length - 1]!;
-        out += ch;
-        i += 1;
-        if (top === 0) {
-          templateExprBraces.pop();
-          inTemplateText = true;
-        } else {
-          templateExprBraces[templateExprBraces.length - 1] = top - 1;
-          canStartRegex = false;
-        }
-        continue;
-      }
-    }
-
-    if (ch === "'" || ch === '"') {
-      const quote = ch;
-      out += ch;
-      i += 1;
-      while (i < len) {
-        const c = content[i]!;
-        if (c === "\\" && i + 1 < len) {
-          out += c + content[i + 1]!;
-          i += 2;
-          continue;
-        }
-        out += c;
-        i += 1;
-        if (c === quote || c === "\n") break;
-      }
-      canStartRegex = false;
-      continue;
-    }
-
-    if (ch === "/" && content[i + 1] === "/") {
-      i += 2;
-      while (i < len && content[i] !== "\n") i += 1;
-      continue;
-    }
-
-    if (ch === "/" && content[i + 1] === "*") {
-      i += 2;
-      let hadNewline = false;
-      while (i < len) {
-        if (content[i] === "*" && content[i + 1] === "/") {
-          i += 2;
-          break;
-        }
-        if (content[i] === "\n") {
-          out += "\n";
-          hadNewline = true;
-        }
-        i += 1;
-      }
-      if (!hadNewline) out += " ";
-      continue;
-    }
-
-    if (allowRegexLiterals && ch === "/" && canStartRegex) {
-      let j = i + 1;
-      let inClass = false;
-      let closed = false;
-      while (j < len) {
-        const c = content[j]!;
-        if (c === "\n" || c === "\r") break;
-        if (c === "\\" && j + 1 < len) {
-          const next = content[j + 1]!;
-          if (next === "\n" || next === "\r") break;
-          j += 2;
-          continue;
-        }
-        if (c === "[") {
-          inClass = true;
-          j += 1;
-          continue;
-        }
-        if (c === "]" && inClass) {
-          inClass = false;
-          j += 1;
-          continue;
-        }
-        if (c === "/" && !inClass) {
-          j += 1;
-          closed = true;
-          break;
-        }
-        j += 1;
-      }
-      if (closed) {
-        out += content.slice(i, j);
-        i = j;
-        canStartRegex = false;
-        continue;
-      }
-    }
-
-    if (/[A-Za-z_$]/.test(ch)) {
-      let j = i + 1;
-      while (j < len && /[A-Za-z0-9_$]/.test(content[j]!)) j += 1;
-      const word = content.slice(i, j);
-      out += word;
-      canStartRegex = REGEX_PREV_KEYWORDS.has(word);
-      i = j;
-      continue;
-    }
-
-    if (ch >= "0" && ch <= "9") {
-      let j = i + 1;
-      while (j < len && /[0-9A-Za-z_.]/.test(content[j]!)) j += 1;
-      out += content.slice(i, j);
-      canStartRegex = false;
-      i = j;
-      continue;
-    }
-
-    out += ch;
-    if (!/\s/.test(ch)) {
-      if (ch === ">") {
-        canStartRegex = i > 0 && content[i - 1] === "=";
-      } else {
-        canStartRegex = !")]<".includes(ch);
-      }
-    }
-    i += 1;
-  }
-
-  return out;
+export interface ReverseImporterEntry {
+  file: string;
+  viaBarrel?: string;
 }
 
-async function resolveLocalImport(spec: string, fromDir: string, cwd: string): Promise<string | null> {
-  const cleaned = spec.trim().replace(/[?#].*$/, "");
-  if (!cleaned) return null;
-  const base = path.resolve(fromDir, cleaned);
-  if (!isInsideDir(cwd, base)) return null;
-  const cands = [base];
-  const ext = path.extname(base).toLowerCase();
-  if (ESM_MAP[ext]) for (const alt of ESM_MAP[ext]!) cands.push(`${base.slice(0, -ext.length)}${alt}`);
-  if (!EXT_CANDS.includes(ext)) for (const s of EXT_CANDS) cands.push(`${base}${s}`);
-  for (const idx of IDX_CANDS) cands.push(path.join(base, idx));
-  for (const c of cands) if (isInsideDir(cwd, c) && (await isRegFile(c))) return c;
-  return null;
+export interface ReverseImporterResult {
+  direct: string[];
+  barrels: string[];
+  viaBarrels: ReverseImporterEntry[];
+  all: ReverseImporterEntry[];
 }
 
-function extractRelativeSpecifiers(content: string, ext: string): string[] {
-  const specs = new Set<string>();
-  if (ext === ".py" || ext === ".pyi") {
-    for (const m of content.matchAll(/^[ \t]*from\s+(\.+)([A-Za-z0-9_.]*)\s+import\s+([^\n#]+)/gm)) {
-      const pfx = m[1]!.length === 1 ? "." : Array(m[1]!.length - 1).fill("..").join("/");
-      if (m[2]) specs.add(`${pfx}/${m[2].replace(/\./g, "/")}`);
-      else for (const p of (m[3] || "").replace(/[()]/g, "").split(",")) {
-        const id = p.trim().split(/\s+as\s+/)[0]?.trim();
-        if (id && /^[A-Za-z_][A-Za-z0-9_]*$/.test(id)) specs.add(`${pfx}/${id}`);
-      }
-    }
-    return [...specs];
-  }
-  const clean = stripCommentsPreservingStrings(content, JS_TS_EXTS.has(ext));
-  for (const re of [
-    /\bfrom\s+['"](\.[^'"]+)['"]/g,
-    /^[ \t]*import\s+['"](\.[^'"]+)['"]/gm,
-    /\b(?:import|require)\s*\(\s*['"](\.[^'"]+)['"]\s*\)/g,
-    /^[ \t]*@import\s+['"](\.[^'"]+)['"]/gm,
-  ]) {
-    for (const m of clean.matchAll(re)) if (m[1]) specs.add(m[1]);
-  }
-  if (C_EXTS.has(ext)) for (const m of clean.matchAll(/^[ \t]*#include\s+"([^"]+)"/gm)) if (m[1]) specs.add(m[1].startsWith(".") ? m[1] : `./${m[1]}`);
-  return [...specs];
-}
-
-async function findLocalImports(targetAbs: string, cwd: string): Promise<string[]> {
+export async function findLocalImports(
+  targetAbs: string,
+  cwd: string,
+  resolver?: WorkspaceModuleResolver,
+): Promise<string[]> {
   try {
     if ((await fs.stat(targetAbs)).size > MAX_FILE_BYTES) return [];
     const buf = await fs.readFile(targetAbs);
     if (isLikelyBinary(buf)) return [];
-    const specs = extractRelativeSpecifiers(buf.toString("utf8"), path.extname(targetAbs).toLowerCase());
-    const resolved = await Promise.all(specs.map((s) => resolveLocalImport(s, path.dirname(targetAbs), cwd)));
-    return [...new Set(resolved.filter((p): p is string => Boolean(p && p !== targetAbs)).map((p) => toPosixPath(path.relative(cwd, p))))].sort();
-  } catch { return []; }
+    const effResolver = resolver ?? (await getWorkspaceModuleResolver(cwd));
+    const refs = extractModuleImportRefs(buf.toString("utf8"), path.extname(targetAbs).toLowerCase());
+    const fromDir = path.dirname(targetAbs);
+    const resolved = await Promise.all(
+      refs.map((r) => resolveModuleSpecifier(r.spec, fromDir, effResolver)),
+    );
+    return [
+      ...new Set(
+        resolved
+          .filter((p): p is string => Boolean(p && !normPathEq(p, targetAbs)))
+          .map((p) => toPosixPath(path.relative(cwd, p))),
+      ),
+    ].sort();
+  } catch {
+    return [];
+  }
 }
 
-async function findReverseImporters(
-  targetAbs: string,
-  relTarget: string,
-  cwd: string,
-  searchRoot: string,
-  searchText: (needle: string, searchRoot: string, maxResults: number) => Promise<SmartFileMatches[]>,
-): Promise<string[]> {
+const GENERIC_CONTAINER_DIRS = new Set(["src", "lib", "dist", "app", "pkg", "source"]);
+
+async function findDirectReverseImporters(params: {
+  targetAbs: string;
+  relTarget: string;
+  cwd: string;
+  searchRoot: string;
+  resolver: WorkspaceModuleResolver;
+  searchText: (needle: string, searchRoot: string, maxResults: number) => Promise<SmartFileMatches[]>;
+  searchRegex?: (pattern: string, searchRoot: string, maxResults: number) => Promise<SmartFileMatches[]>;
+}): Promise<{ direct: string[]; candidateBarrels: string[] }> {
+  const { targetAbs, relTarget, cwd, searchRoot, resolver, searchText, searchRegex } = params;
+
+  const extractFromGraph = (graph: {
+    inEdges: Map<string, string[]>;
+    barrels: Set<string>;
+  }): { direct: string[]; candidateBarrels: string[] } => {
+    const incoming = graph.inEdges.get(relTarget) ?? [];
+    const direct = [
+      ...new Set(
+        incoming.filter(
+          (f) =>
+            f !== relTarget &&
+            !isProseDocFile(f) &&
+            isInsideDir(searchRoot, path.resolve(cwd, f)),
+        ),
+      ),
+    ].sort();
+    const verifiedBarrels = direct.filter((f) => graph.barrels.has(f));
+    const indexBarrels = direct.filter((f) => {
+      if (graph.barrels.has(f)) return false;
+      const ext = path.posix.extname(f).toLowerCase();
+      return JS_TS_EXTS.has(ext) && path.posix.basename(f, ext).toLowerCase() === "index";
+    });
+    return { direct, candidateBarrels: [...verifiedBarrels, ...indexBarrels] };
+  };
+
   const stem = path.posix.basename(relTarget, path.posix.extname(relTarget));
   const parent = path.posix.basename(path.posix.dirname(relTarget));
-  const needle = (stem === "index" || stem === "__init__") && parent && parent !== "." ? parent : stem;
-  if (!needle) return [];
-  const files = await searchText(needle, searchRoot, 200).catch(() => [] as SmartFileMatches[]);
-  const segRe = new RegExp(`(?:^|[./:'"\\\\\\s(])${escapeRegExp(needle)}(?:$|[./:'"\\\\\\s;,)])`);
+  const isIndexFile = stem === "index" || stem === "__init__";
+  const aliasSpecs = getReverseAliasSpecifiers(relTarget, resolver);
+  const stemNeedle = isIndexFile
+    ? parent && parent !== "."
+      ? parent
+      : stem
+    : stem;
+
+  const needles = new Set<string>();
+  const localIndexNeedles = new Set<string>();
+  if (isIndexFile) {
+    if (parent && parent !== "." && !GENERIC_CONTAINER_DIRS.has(parent.toLowerCase())) {
+      needles.add(parent);
+    } else if (parent && parent !== ".") {
+      // Generic container (e.g. `packages/core/src/index.ts`): probe relative `./index` and `../src`
+      // strictly inside the owning package/parent scope so global `src` noise does not blow up scan caps.
+      localIndexNeedles.add("index");
+      localIndexNeedles.add(parent);
+    } else {
+      // Root `index.ts`: search for explicit `index` relative imports.
+      needles.add("index");
+    }
+  } else if (stemNeedle) {
+    needles.add(stemNeedle);
+  }
+  for (const spec of aliasSpecs.slice(0, 6)) {
+    needles.add(spec);
+  }
+  if (needles.size === 0 && localIndexNeedles.size === 0) {
+    return { direct: [], candidateBarrels: [] };
+  }
+
+  const targetExt = path.posix.extname(relTarget).toLowerCase();
+  const isQuotedImportTarget =
+    JS_TS_EXTS.has(targetExt) ||
+    targetExt === ".json" ||
+    targetExt === ".css" ||
+    targetExt === ".scss" ||
+    targetExt === ".vue" ||
+    targetExt === ".svelte" ||
+    targetExt === ".astro";
+
+  // Linear-time quoted-specifier regex (no leading `[^\n]*`, avoiding O(N^2) backtracking in Node fallback).
+  const buildQuotedImportRegex = (terms: Iterable<string>): string => {
+    const alt = [...terms].map(escapeRegExp).join("|");
+    return `['"][^'"\\n]{0,200}(?:${alt})[^'"\\n]{0,80}['"]`;
+  };
+
+  const searchBatches: Array<{ files: SmartFileMatches[] }> = [];
+  let totalRawMatchLines = 0;
+  if (needles.size > 0) {
+    if (isQuotedImportTarget && searchRegex) {
+      const files = await searchRegex(buildQuotedImportRegex(needles), searchRoot, 200).catch(
+        () => [] as SmartFileMatches[],
+      );
+      for (const fm of files) {
+        for (const l of fm.lines) if (l.isMatch) totalRawMatchLines += 1;
+      }
+      searchBatches.push({ files });
+    } else {
+      const batches = await Promise.all(
+        [...needles].map((needle) =>
+          searchText(needle, searchRoot, 200)
+            .then((files) => ({ files }))
+            .catch(() => ({ files: [] as SmartFileMatches[] })),
+        ),
+      );
+      searchBatches.push(...batches);
+    }
+  }
+
+  // Also scan locally inside the owning package/parent for relative `./index` / `../src` imports
+  // when `packages/core/src/index.ts` also has a workspace package alias.
+  if (localIndexNeedles.size > 0 && isQuotedImportTarget) {
+    const localScopeDir = path.dirname(path.dirname(targetAbs));
+    const scopedLocalRoot =
+      isInsideDir(searchRoot, localScopeDir) ? localScopeDir : searchRoot;
+    if (searchRegex) {
+      const files = await searchRegex(
+        buildQuotedImportRegex(localIndexNeedles),
+        scopedLocalRoot,
+        200,
+      ).catch(() => [] as SmartFileMatches[]);
+      searchBatches.push({ files });
+    } else {
+      const batches = await Promise.all(
+        [...localIndexNeedles].map((needle) =>
+          searchText(needle, scopedLocalRoot, 200)
+            .then((files) => ({ files }))
+            .catch(() => ({ files: [] as SmartFileMatches[] })),
+        ),
+      );
+      searchBatches.push(...batches);
+    }
+  }
+
+  if (isQuotedImportTarget && totalRawMatchLines >= 180) {
+    const fullGraph = await getOrBuildWorkspaceImportGraph(cwd, searchRoot, {
+      timeoutMs: 3_500,
+    }).catch(() => null);
+    if (fullGraph && !fullGraph.truncated && !fullGraph.timedOut) {
+      const fromGraph = extractFromGraph(fullGraph);
+      if (fromGraph.direct.length > 0) return fromGraph;
+    }
+  }
+
+  const mergedByFile = new Map<string, SmartSearchLine[]>();
+  for (const batch of searchBatches) {
+    for (const fm of batch.files) {
+      if (fm.file === relTarget) continue;
+      let lines = mergedByFile.get(fm.file);
+      if (!lines) {
+        lines = [];
+        mergedByFile.set(fm.file, lines);
+      }
+      lines.push(...fm.lines);
+    }
+  }
+
+  const segRe = stemNeedle
+    ? new RegExp(`(?:^|[./:'"\\\\\\s(])${escapeRegExp(stemNeedle)}(?:$|[./:'"\\\\\\s;,)])`)
+    : null;
   const importers = new Set<string>();
-  await runWithConcurrency(files, 16, async (fm) => {
-    if (fm.file === relTarget) return;
-    const fromDir = path.dirname(path.resolve(cwd, fm.file));
-    for (const line of fm.lines) {
-      if (!line.isMatch) continue;
-      const t = line.text.trim();
-      if (!t || isCommentLine(t, fm.file) || !IMPORT_LINE_RE.test(t)) continue;
-      const relSpecs = [...t.matchAll(/['"](\.[^'"]+)['"]/g)].map((m) => m[1]!);
-      if (relSpecs.length) {
-        for (const sp of relSpecs) if ((await resolveLocalImport(sp, fromDir, cwd)) === targetAbs) { importers.add(fm.file); return; }
-        continue;
+  const verifiedSeedBarrels = new Set<string>();
+  const reExportBarrels = new Set<string>();
+  const indexBarrels = new Set<string>();
+
+  const seedBarrels = new Set<string>();
+  const relDir = path.posix.dirname(relTarget);
+  const parentDir = relDir && relDir !== "." ? path.posix.dirname(relDir) : "";
+  for (const dir of [relDir, parentDir]) {
+    if (!dir) continue;
+    for (const idx of ["index.ts", "index.tsx", "index.js", "index.mjs"]) {
+      const candRel = dir === "." ? idx : `${dir}/${idx}`;
+      if (candRel !== relTarget) seedBarrels.add(candRel);
+    }
+  }
+  for (const pkg of resolver.packages.values()) {
+    if (!isInsideDir(pkg.dirAbs, targetAbs)) continue;
+    if (pkg.mainRel && pkg.mainRel !== relTarget) seedBarrels.add(pkg.mainRel);
+    for (const exp of pkg.exports) {
+      if (!exp.hasWildcard) {
+        const expAbs = path.resolve(pkg.dirAbs, exp.targetTemplate);
+        if (isInsideDir(cwd, expAbs)) {
+          const expRel = toPosixPath(path.relative(cwd, expAbs));
+          if (expRel !== relTarget) seedBarrels.add(expRel);
+        }
       }
-      if (/^from\s+\.+[A-Za-z0-9_.]*\s+import\s+/.test(t)) {
-        for (const sp of extractRelativeSpecifiers(t, ".py")) if ((await resolveLocalImport(sp, fromDir, cwd)) === targetAbs) { importers.add(fm.file); return; }
-        continue;
-      }
-      const quoted = [...t.matchAll(/['"]([^'"]+)['"]/g)].map((m) => m[1]!);
-      if (quoted.length) { if (quoted.some((q) => segRe.test(q))) { importers.add(fm.file); return; } continue; }
-      if (segRe.test(t)) { importers.add(fm.file); return; }
+    }
+  }
+  await runWithConcurrency([...seedBarrels], 6, async (barrelRel) => {
+    const barrelAbs = path.resolve(cwd, barrelRel);
+    if (await checkBarrelReExport(barrelAbs, targetAbs, resolver)) {
+      importers.add(barrelRel);
+      verifiedSeedBarrels.add(barrelRel);
     }
   });
-  return [...importers].sort();
+
+  await runWithConcurrency([...mergedByFile.entries()], 16, async ([relFile, lines]) => {
+    if (isProseDocFile(relFile)) return;
+    const fmAbs = path.resolve(cwd, relFile);
+    const fromDir = path.dirname(fmAbs);
+    const fmExt = path.posix.extname(relFile).toLowerCase();
+    const isJsTs = JS_TS_EXTS.has(fmExt);
+    let matchedImporter = false;
+    let sawReExport = false;
+
+    for (const line of lines) {
+      if (!line.isMatch) continue;
+      const t = line.text.trim();
+      if (!t || isCommentLine(t, relFile) || !IMPORT_LINE_RE.test(t)) continue;
+
+      const quotedSpecs = [...t.matchAll(/['"]([^'"]+)['"]/g)].map((m) => m[1]!);
+      if (quotedSpecs.length > 0) {
+        let resolvedHit = false;
+        const unresolvedSpecs: string[] = [];
+        for (const sp of quotedSpecs) {
+          const resolved = await resolveModuleSpecifier(sp, fromDir, resolver);
+          if (resolved) {
+            if (normPathEq(resolved, targetAbs)) {
+              resolvedHit = true;
+              break;
+            }
+            // Specifier already resolved cleanly to a different existing file (e.g. a package barrel):
+            // do NOT fall through to stem-matching on it.
+          } else {
+            unresolvedSpecs.push(sp);
+          }
+        }
+        if (resolvedHit) {
+          matchedImporter = true;
+          if (REEXPORT_LINE_RE.test(t)) sawReExport = true;
+          continue;
+        }
+        // Preserve fallback matching for non-root JS/TS aliases (Vite `@/`, SvelteKit `$lib/`,
+        // package-local `apps/*/tsconfig.json`) strictly for unresolved specifiers that do not
+        // belong to a different known workspace package and cleanly match the target's non-generic stem.
+        const isDifferentKnownPkg = (sp: string): boolean =>
+          resolver.packageNamesLongestFirst.some(
+            (pkgName) =>
+              (sp === pkgName || sp.startsWith(`${pkgName}/`)) &&
+              !isInsideDir(resolver.packages.get(pkgName)!.dirAbs, targetAbs),
+          );
+        const allowAliasSegFallback =
+          !isIndexFile || (Boolean(parent) && parent !== "." && !GENERIC_CONTAINER_DIRS.has(parent.toLowerCase()));
+        if (
+          segRe &&
+          allowAliasSegFallback &&
+          unresolvedSpecs.some(
+            (q) => !q.startsWith(".") && !isDifferentKnownPkg(q) && segRe.test(q),
+          )
+        ) {
+          matchedImporter = true;
+          if (REEXPORT_LINE_RE.test(t)) sawReExport = true;
+        }
+        continue;
+      }
+
+      if (/^from\s+\.+[A-Za-z0-9_.]*\s+import\s+/.test(t)) {
+        for (const ref of extractModuleImportRefs(t, ".py")) {
+          const resolved = await resolveModuleSpecifier(ref.spec, fromDir, resolver);
+          if (resolved && normPathEq(resolved, targetAbs)) {
+            matchedImporter = true;
+            break;
+          }
+        }
+        continue;
+      }
+
+      if (!isJsTs && segRe && segRe.test(t)) {
+        matchedImporter = true;
+      }
+    }
+
+    if (matchedImporter) {
+      importers.add(relFile);
+      if (sawReExport) {
+        reExportBarrels.add(relFile);
+      } else if (isJsTs && path.posix.basename(relFile, fmExt).toLowerCase() === "index") {
+        indexBarrels.add(relFile);
+      }
+    }
+  });
+
+  const prioritizedBarrels = [
+    ...[...verifiedSeedBarrels].sort(),
+    ...[...reExportBarrels].filter((b) => !verifiedSeedBarrels.has(b)).sort(),
+    ...[...indexBarrels].filter((b) => !verifiedSeedBarrels.has(b) && !reExportBarrels.has(b)).sort(),
+  ];
+
+  return {
+    direct: [...importers].sort(),
+    candidateBarrels: prioritizedBarrels,
+  };
 }
 
-async function findMatchingTests(relTarget: string, cwd: string): Promise<string[]> {
+export async function findReverseImporterDetails(params: {
+  targetAbs: string;
+  relTarget: string;
+  cwd: string;
+  searchRoot: string;
+  resolver?: WorkspaceModuleResolver;
+  symbolNames?: readonly string[];
+  maxBarrelHops?: number;
+  searchText: (needle: string, searchRoot: string, maxResults: number) => Promise<SmartFileMatches[]>;
+  searchRegex?: (pattern: string, searchRoot: string, maxResults: number) => Promise<SmartFileMatches[]>;
+}): Promise<ReverseImporterResult> {
+  const {
+    targetAbs,
+    relTarget,
+    cwd,
+    searchRoot,
+    symbolNames,
+    maxBarrelHops = 2,
+    searchText,
+    searchRegex,
+  } = params;
+  const resolver = params.resolver ?? (await getWorkspaceModuleResolver(cwd));
+
+  const hop1 = await findDirectReverseImporters({
+    targetAbs,
+    relTarget,
+    cwd,
+    searchRoot,
+    resolver,
+    searchText,
+    searchRegex,
+  });
+
+  const directSet = new Set(hop1.direct);
+  const confirmedBarrels: string[] = [];
+  const viaMap = new Map<string, string>();
+  const visitedBarrels = new Set<string>([relTarget]);
+
+  let frontier = hop1.candidateBarrels.slice(0, 12);
+  for (let hop = 0; hop < maxBarrelHops && frontier.length > 0; hop++) {
+    const verifiedBarrels: string[] = [];
+    const expectedTargetAbs = hop === 0 ? targetAbs : null;
+    await runWithConcurrency(frontier, 6, async (barrelRel) => {
+      if (visitedBarrels.has(barrelRel)) return;
+      const barrelAbs = path.resolve(cwd, barrelRel);
+      const isReExporter = expectedTargetAbs
+        ? await checkBarrelReExport(barrelAbs, expectedTargetAbs, resolver, symbolNames)
+        : true;
+      if (isReExporter) {
+        visitedBarrels.add(barrelRel);
+        verifiedBarrels.push(barrelRel);
+      }
+    });
+
+    if (verifiedBarrels.length === 0) break;
+    confirmedBarrels.push(...verifiedBarrels);
+
+    const nextFrontier = new Set<string>();
+    await runWithConcurrency(verifiedBarrels.slice(0, 4), 4, async (barrelRel) => {
+      const barrelAbs = path.resolve(cwd, barrelRel);
+      const barrelImporters = await findDirectReverseImporters({
+        targetAbs: barrelAbs,
+        relTarget: barrelRel,
+        cwd,
+        searchRoot,
+        resolver,
+        searchText,
+        searchRegex,
+      });
+      for (const imp of barrelImporters.direct) {
+        if (imp === relTarget || directSet.has(imp) || viaMap.has(imp)) continue;
+        viaMap.set(imp, barrelRel);
+      }
+      for (const nextCand of barrelImporters.candidateBarrels) {
+        if (!visitedBarrels.has(nextCand) && nextFrontier.size < 4) {
+          const isChainBarrel = await checkBarrelReExport(
+            path.resolve(cwd, nextCand),
+            barrelAbs,
+            resolver,
+            symbolNames,
+          );
+          if (isChainBarrel) nextFrontier.add(nextCand);
+        }
+      }
+    });
+    frontier = [...nextFrontier];
+  }
+
+  const direct = hop1.direct;
+  const viaBarrels: ReverseImporterEntry[] = [...viaMap.entries()]
+    .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
+    .map(([file, viaBarrel]) => ({ file, viaBarrel }));
+
+  return {
+    direct,
+    barrels: [...new Set(confirmedBarrels)].sort(),
+    viaBarrels,
+    all: [...direct.map((file) => ({ file })), ...viaBarrels],
+  };
+}
+
+export async function findMatchingTests(relTarget: string, cwd: string): Promise<string[]> {
   const dirRaw = path.posix.dirname(relTarget);
   const dir = dirRaw === "." ? "" : dirRaw;
   const stem = path.posix.basename(relTarget, path.posix.extname(relTarget));
@@ -1345,11 +1498,18 @@ async function findMatchingTests(relTarget: string, cwd: string): Promise<string
   const add = (d: string, re: RegExp) => { const c = d.replace(/^\/+|\/+$/g, ""); if (!dirs.has(c)) dirs.set(c, re); };
   add(dir, stdRe);
   add(dir ? `${dir}/__tests__` : "__tests__", dunderRe);
+  const pkgSrcMatch = /^((?:packages|apps|libs|modules)\/[^/]+)\/(?:src|lib)(?:\/(.*))?$/.exec(dir);
+  const pkgRootPrefix = pkgSrcMatch?.[1];
+  const pkgSubDir = pkgSrcMatch?.[2] ?? "";
   for (const root of ["test", "tests", "__tests__", "spec", "specs"]) {
     const re = root === "__tests__" ? dunderRe : stdRe;
     add(root, re);
     if (stripped && stripped !== dir) add(`${root}/${stripped}`, re);
     if (dir) add(`${root}/${dir}`, re);
+    if (pkgRootPrefix) {
+      add(`${pkgRootPrefix}/${root}`, re);
+      if (pkgSubDir) add(`${pkgRootPrefix}/${root}/${pkgSubDir}`, re);
+    }
   }
   const found = new Set<string>();
   const scan = async (relDir: string, re: RegExp): Promise<string[]> => {
@@ -1402,7 +1562,7 @@ function isIgnoredCoChangePath(
   return false;
 }
 
-async function findGitCoChanges(relTarget: string, cwd: string, remainingMs: number): Promise<string[]> {
+export async function findGitCoChanges(relTarget: string, cwd: string, remainingMs: number): Promise<string[]> {
   const res = await execBinaryAsync(
     "git",
     ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.quotePath=false", "-c", "diff.external=", "-c", "gpg.program=false", "--no-pager", "log", "--no-ext-diff", "--no-textconv", "--relative", "--full-diff", "-n", "50", "--name-only", "--format=%x1e", "--", relTarget],
@@ -1446,8 +1606,9 @@ export async function runRelatedQuery(params: {
   searchRoot: string;
   remainingMs: number;
   searchText: (needle: string, searchRoot: string, maxResults: number) => Promise<SmartFileMatches[]>;
+  searchRegex?: (pattern: string, searchRoot: string, maxResults: number) => Promise<SmartFileMatches[]>;
 }): Promise<RenderedSmartSection> {
-  const { header, pattern, baseCwd, searchRoot, remainingMs, searchText } = params;
+  const { header, pattern, baseCwd, searchRoot, remainingMs, searchText, searchRegex } = params;
   const trimmed = pattern.trim();
   if (!trimmed) throw new Error("Related query 'pattern' must be a non-empty file path");
 
@@ -1474,12 +1635,25 @@ export async function runRelatedQuery(params: {
   if (!stat.isFile()) throw new Error(`Target path is a directory, expected a file: ${trimmed}`);
 
   const relTarget = toPosixPath(path.relative(cwd, targetAbs));
-  const [imports, importedBy, tests, coChanges] = await Promise.all([
-    findLocalImports(targetAbs, cwd),
-    findReverseImporters(targetAbs, relTarget, cwd, searchRoot, searchText),
+  const resolver = await getWorkspaceModuleResolver(cwd);
+  const [imports, impDetails, tests, coChanges] = await Promise.all([
+    findLocalImports(targetAbs, cwd, resolver),
+    findReverseImporterDetails({
+      targetAbs,
+      relTarget,
+      cwd,
+      searchRoot,
+      resolver,
+      searchText,
+      searchRegex,
+    }),
     findMatchingTests(relTarget, cwd),
     findGitCoChanges(relTarget, cwd, remainingMs),
   ]);
+  const importedBy = [
+    ...impDetails.direct,
+    ...impDetails.viaBarrels.map((entry) => `${entry.file} (via ${entry.viaBarrel})`),
+  ];
   const secs = [
     { label: "Imports:", items: imports },
     { label: "Imported by:", items: importedBy },

@@ -445,7 +445,7 @@ describe("MCP Stdio Server end-to-end", () => {
       assert.deepEqual(batchQueryProps?.enclosing, { type: "boolean" });
       assert.deepEqual(
         (batchQueryProps?.type as { enum?: string[] } | undefined)?.enum,
-        ["text", "regex", "glob", "fuzzy", "git", "symbol", "related"],
+        ["text", "regex", "glob", "fuzzy", "git", "symbol", "related", "impact", "map"],
       );
     }
   });
@@ -1667,7 +1667,7 @@ describe("MCP Stdio Server end-to-end", () => {
     assert.deepEqual(queryItemProps.enclosing, { type: "boolean" });
     assert.deepEqual(
       (queryItemProps.type as { enum?: string[] }).enum,
-      ["text", "regex", "glob", "fuzzy", "git", "symbol", "related"],
+      ["text", "regex", "glob", "fuzzy", "git", "symbol", "related", "impact", "map"],
     );
 
     // Runtime validation remains intact even when minItems/minimum are stripped from schema
