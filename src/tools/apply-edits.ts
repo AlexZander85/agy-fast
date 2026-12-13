@@ -9,6 +9,7 @@ import {
   withValidationExample,
   type CorruptedItem,
 } from "../utils/arg-validation.js";
+import { computeCompactEditImpact } from "../utils/edit-impact.js";
 import { hydrateErrorContext } from "../utils/error-hydrate.js";
 import {
   MCP_CALL_BUDGET_SEC,
@@ -2228,6 +2229,16 @@ function packCompactDiffsWithinBudget(diffBlocks: string[], maxBytes: number): s
   return truncated ? `${kept.join("\n")}${footer}` : kept.join("\n");
 }
 
+function appendEditImpactFooter(
+  baseText: string,
+  impactFooter: string | null,
+  maxBytes: number,
+): string {
+  if (!impactFooter) return baseText;
+  const candidate = `${baseText}\n${impactFooter}`;
+  return Buffer.byteLength(candidate, "utf8") <= maxBytes ? candidate : baseText;
+}
+
 export async function runApplyEdits(
   input: ApplyEditsInput,
 ): Promise<{ text: string; isError: boolean }> {
@@ -2829,6 +2840,11 @@ export async function runApplyEdits(
       ? `Applied edits to ${writtenCount} file(s) (${noOpCount} unchanged):`
       : `Applied edits to ${plans.length} file(s):`;
   const appliedFull = `${header}\n${summaryLines.join("\n")}`;
+  const impactCandidatePaths = !input.dryRun
+    ? plans
+        .filter((p) => !p.isNoOp && !p.created)
+        .map((p) => p.relPath)
+    : [];
 
   // Phase 3: optional inline verify
   if (!input.dryRun && validatedVerify) {
@@ -3058,31 +3074,53 @@ export async function runApplyEdits(
       }
     }
 
+    if (impactCandidatePaths.length > 0) {
+      const spillBytes = Buffer.byteLength(spillFooter, "utf8");
+      const remainingBytes = DEFAULT_INLINE_MAX_BYTES - spillBytes;
+      if (remainingBytes - Buffer.byteLength(finalText, "utf8") > 24) {
+        const impactFooter = await computeCompactEditImpact(baseCwd, impactCandidatePaths);
+        finalText = appendEditImpactFooter(finalText, impactFooter, remainingBytes);
+      }
+    }
+
     return {
       text: spillFooter ? `${finalText}${spillFooter}` : finalText,
       isError: false,
     };
   }
 
+  const appliedBytes = Buffer.byteLength(appliedFull, "utf8");
+  const impactFooter =
+    impactCandidatePaths.length > 0 && appliedBytes <= DEFAULT_INLINE_MAX_BYTES - 24
+      ? await computeCompactEditImpact(baseCwd, impactCandidatePaths)
+      : null;
+
   if (includeDiff) {
     const diffBlocks = plans
       .map((p) => p.diffText)
       .filter((d): d is string => Boolean(d));
-    const appliedBytes = Buffer.byteLength(appliedFull, "utf8");
     if (diffBlocks.length > 0 && appliedBytes <= DEFAULT_INLINE_MAX_BYTES) {
       const remaining = DEFAULT_INLINE_MAX_BYTES - appliedBytes - 2;
       const packedDiff = packCompactDiffsWithinBudget(diffBlocks, remaining);
       if (packedDiff) {
         return {
-          text: `${appliedFull}\n\n${packedDiff}`,
+          text: appendEditImpactFooter(
+            `${appliedFull}\n\n${packedDiff}`,
+            impactFooter,
+            DEFAULT_INLINE_MAX_BYTES,
+          ),
           isError: false,
         };
       }
     }
   }
 
+  const baseOutput = truncateWithByteNotice(appliedFull, DEFAULT_INLINE_MAX_BYTES);
   return {
-    text: truncateWithByteNotice(appliedFull, DEFAULT_INLINE_MAX_BYTES),
+    text:
+      baseOutput === appliedFull
+        ? appendEditImpactFooter(baseOutput, impactFooter, DEFAULT_INLINE_MAX_BYTES)
+        : baseOutput,
     isError: false,
   };
 }
