@@ -6,6 +6,7 @@ import { DEFAULT_IGNORE_DIRS, isLikelyBinary, resolvePath, toPosixPath } from ".
 import {
   C_EXTS,
   JS_TS_EXTS,
+  MAX_COCHANGE_FILES_PER_COMMIT,
   checkBarrelReExport,
   extractModuleImportRefs,
   getOrBuildWorkspaceImportGraph,
@@ -14,8 +15,11 @@ import {
   isInsideDir,
   resolveModuleSpecifier,
   stripCommentsPreservingStrings,
+  warmNearestTsConfig,
   type WorkspaceModuleResolver,
 } from "./module-graph.js";
+
+export { MAX_COCHANGE_FILES_PER_COMMIT };
 import { sliceSafeChars } from "./output-filter.js";
 import { formatDidYouMeanSuffix, isEnoentError } from "./path-suggest.js";
 
@@ -1072,10 +1076,11 @@ export async function findLocalImports(
     const buf = await fs.readFile(targetAbs);
     if (isLikelyBinary(buf)) return [];
     const effResolver = resolver ?? (await getWorkspaceModuleResolver(cwd));
-    const refs = extractModuleImportRefs(buf.toString("utf8"), path.extname(targetAbs).toLowerCase());
+    const targetExt = path.extname(targetAbs).toLowerCase();
+    const refs = extractModuleImportRefs(buf.toString("utf8"), targetExt);
     const fromDir = path.dirname(targetAbs);
     const resolved = await Promise.all(
-      refs.map((r) => resolveModuleSpecifier(r.spec, fromDir, effResolver)),
+      refs.map((r) => resolveModuleSpecifier(r.spec, fromDir, effResolver, undefined, undefined, targetExt)),
     );
     return [
       ...new Set(
@@ -1129,6 +1134,7 @@ async function findDirectReverseImporters(params: {
   const stem = path.posix.basename(relTarget, path.posix.extname(relTarget));
   const parent = path.posix.basename(path.posix.dirname(relTarget));
   const isIndexFile = stem === "index" || stem === "__init__";
+  await warmNearestTsConfig(path.dirname(targetAbs), resolver);
   const aliasSpecs = getReverseAliasSpecifiers(relTarget, resolver);
   const stemNeedle = isIndexFile
     ? parent && parent !== "."
@@ -1260,7 +1266,7 @@ async function findDirectReverseImporters(params: {
   const parentDir = relDir && relDir !== "." ? path.posix.dirname(relDir) : "";
   for (const dir of [relDir, parentDir]) {
     if (!dir) continue;
-    for (const idx of ["index.ts", "index.tsx", "index.js", "index.mjs"]) {
+    for (const idx of ["index.ts", "index.tsx", "index.mts", "index.cts", "index.js", "index.mjs"]) {
       const candRel = dir === "." ? idx : `${dir}/${idx}`;
       if (candRel !== relTarget) seedBarrels.add(candRel);
     }
@@ -1305,7 +1311,7 @@ async function findDirectReverseImporters(params: {
         let resolvedHit = false;
         const unresolvedSpecs: string[] = [];
         for (const sp of quotedSpecs) {
-          const resolved = await resolveModuleSpecifier(sp, fromDir, resolver);
+          const resolved = await resolveModuleSpecifier(sp, fromDir, resolver, undefined, undefined, fmExt);
           if (resolved) {
             if (normPathEq(resolved, targetAbs)) {
               resolvedHit = true;
@@ -1346,15 +1352,29 @@ async function findDirectReverseImporters(params: {
         continue;
       }
 
-      if (/^from\s+\.+[A-Za-z0-9_.]*\s+import\s+/.test(t)) {
-        for (const ref of extractModuleImportRefs(t, ".py")) {
-          const resolved = await resolveModuleSpecifier(ref.spec, fromDir, resolver);
-          if (resolved && normPathEq(resolved, targetAbs)) {
-            matchedImporter = true;
-            break;
+      if (
+        (fmExt === ".py" || fmExt === ".pyi") &&
+        /^(?:from\s+\.?[A-Za-z0-9_.]*\s+import\s+|import\s+)/.test(t)
+      ) {
+        let resolvedAny = false;
+        for (const ref of extractModuleImportRefs(t, fmExt)) {
+          const resolved = await resolveModuleSpecifier(
+            ref.spec,
+            fromDir,
+            resolver,
+            undefined,
+            undefined,
+            fmExt,
+          );
+          if (resolved) {
+            resolvedAny = true;
+            if (normPathEq(resolved, targetAbs)) {
+              matchedImporter = true;
+              break;
+            }
           }
         }
-        continue;
+        if (matchedImporter || resolvedAny) continue;
       }
 
       if (!isJsTs && segRe && segRe.test(t)) {
@@ -1565,7 +1585,7 @@ function isIgnoredCoChangePath(
 export async function findGitCoChanges(relTarget: string, cwd: string, remainingMs: number): Promise<string[]> {
   const res = await execBinaryAsync(
     "git",
-    ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.quotePath=false", "-c", "diff.external=", "-c", "gpg.program=false", "--no-pager", "log", "--no-ext-diff", "--no-textconv", "--relative", "--full-diff", "-n", "50", "--name-only", "--format=%x1e", "--", relTarget],
+    ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.quotePath=false", "-c", "diff.external=", "-c", "gpg.program=false", "--no-pager", "log", "--no-merges", "--no-ext-diff", "--no-textconv", "--relative", "--full-diff", "-n", "50", "--name-only", "--format=%x1e", "--", relTarget],
     { cwd, timeoutMs: Math.min(1_500, Math.max(250, remainingMs)), maxOutputBytes: 512 * 1024, env: withNonInteractiveGitEnv() },
   );
   if (res.error || res.timedOut || res.exitCode !== 0 || !res.stdout) return [];
@@ -1580,13 +1600,19 @@ export async function findGitCoChanges(relTarget: string, cwd: string, remaining
       .filter((s) => DEFAULT_IGNORE_DIRS.has(s)),
   );
   const counts = new Map<string, number>();
+  let validCommits = 0;
   for (const chunk of chunks) {
-    const seen = new Set<string>();
+    const commitFiles = new Set<string>();
     for (const raw of chunk.split("\n")) {
       const f = raw.replace(/\r$/, "");
-      if (!f || f === relTarget || seen.has(f)) continue;
-      if (isIgnoredCoChangePath(f, targetIgnoredDirs, targetIsLockfile)) continue;
-      seen.add(f);
+      if (!f || commitFiles.has(f)) continue;
+      if (f !== relTarget && isIgnoredCoChangePath(f, targetIgnoredDirs, targetIsLockfile)) continue;
+      commitFiles.add(f);
+    }
+    if (commitFiles.size === 0 || commitFiles.size > MAX_COCHANGE_FILES_PER_COMMIT) continue;
+    validCommits += 1;
+    for (const f of commitFiles) {
+      if (f === relTarget) continue;
       counts.set(f, (counts.get(f) ?? 0) + 1);
     }
   }
@@ -1594,7 +1620,7 @@ export async function findGitCoChanges(relTarget: string, cwd: string, remaining
   for (const [f, cnt] of [...counts.entries()].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))) {
     if (out.length >= 5) break;
     const abs = path.resolve(cwd, f);
-    if (isInsideDir(cwd, abs) && (await isRegFile(abs))) out.push(`${f} (${cnt}/${chunks.length})`);
+    if (isInsideDir(cwd, abs) && (await isRegFile(abs))) out.push(`${f} (${cnt}/${validCommits})`);
   }
   return out;
 }

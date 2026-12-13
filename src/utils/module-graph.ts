@@ -22,6 +22,8 @@ export const EXT_CANDS = [
 export const IDX_CANDS = [
   "index.ts",
   "index.tsx",
+  "index.mts",
+  "index.cts",
   "index.js",
   "index.jsx",
   "index.mjs",
@@ -112,8 +114,13 @@ const IMPORT_GRAPH_CACHE_MAX = 6;
 const HEADER_READ_BYTES = 4_096;
 const BARREL_HEADER_READ_BYTES = 16_384;
 const SFC_HEADER_READ_BYTES = 32_768;
+export const MAX_COCHANGE_FILES_PER_COMMIT = 20;
+
 const MAX_WORKSPACE_PACKAGES = 128;
 const MAX_TSCONFIG_EXTENDS_DEPTH = 16;
+const MAX_LOCAL_TSCONFIG_EXTENDS_DEPTH = 5;
+const MAX_DIR_CONFIG_CACHE_ENTRIES = 512;
+const MAX_PY_MARKER_CACHE_ENTRIES = 1_024;
 const MAX_CONFIG_FILE_BYTES = 512 * 1024;
 
 export interface ParsedImportRef {
@@ -152,6 +159,17 @@ export interface TsPathMapping {
   baseDirAbs: string;
 }
 
+export interface DirTsConfig {
+  configDirAbs: string;
+  baseUrls: string[];
+  tsPaths: TsPathMapping[];
+}
+
+export interface PyDirMarkers {
+  hasProjectFile: boolean;
+  hasSrcDir: boolean;
+}
+
 export interface WorkspaceModuleResolver {
   cwd: string;
   realCwd: string;
@@ -165,6 +183,11 @@ export interface WorkspaceModuleResolver {
   fileExistsCache: Map<string, boolean>;
   /** Module path from root `go.mod` (e.g. `github.com/acme/proj`) for internal Go package resolution. */
   goModulePath?: string | null;
+  /** Per-directory nearest tsconfig.json / jsconfig.json cache (parsed at most once per dir). */
+  dirConfigCache: Map<string, Promise<DirTsConfig | null>>;
+  dirConfigResolved: Map<string, DirTsConfig | null>;
+  /** Per-directory Python project marker cache (`pyproject.toml`, `setup.py`, `src/`). */
+  pyMarkerCache: Map<string, Promise<PyDirMarkers>>;
 }
 
 interface CachedImportHeader {
@@ -227,6 +250,8 @@ function isModuleConfigBasename(baseLower: string): boolean {
     baseLower === "pnpm-workspace.yaml" ||
     baseLower === "go.mod" ||
     baseLower === "cargo.toml" ||
+    baseLower === "pyproject.toml" ||
+    baseLower === "setup.py" ||
     /^tsconfig(?:\.[^.]+)?\.json$/.test(baseLower) ||
     /^jsconfig(?:\.[^.]+)?\.json$/.test(baseLower)
   );
@@ -268,6 +293,7 @@ export function invalidateModuleGraphCaches(
       resolverCache.delete(resKey);
     } else if (createdAny) {
       res.fileExistsCache.clear();
+      res.pyMarkerCache.clear();
     } else {
       res.fileExistsCache.delete(key);
     }
@@ -552,15 +578,50 @@ function buildFileCandidates(baseAbs: string): string[] {
   const cands = [baseAbs];
   const ext = path.extname(baseAbs).toLowerCase();
   if (ESM_MAP[ext]) {
+    const stem = baseAbs.slice(0, -ext.length);
     for (const alt of ESM_MAP[ext]!) {
-      cands.push(`${baseAbs.slice(0, -ext.length)}${alt}`);
+      cands.push(`${stem}${alt}`);
     }
+    for (const idx of IDX_CANDS) {
+      if (idx !== "__init__.py") cands.push(path.join(stem, idx));
+    }
+    return cands;
   }
   if (!EXT_CANDS.includes(ext)) {
     for (const s of EXT_CANDS) cands.push(`${baseAbs}${s}`);
   }
   for (const idx of IDX_CANDS) cands.push(path.join(baseAbs, idx));
   return cands;
+}
+
+async function resolvePythonFileFromBase(
+  baseAbs: string,
+  cwd: string,
+  existsCache: Map<string, boolean>,
+  knownPosixFiles?: ReadonlySet<string>,
+  knownCoversRoot?: boolean,
+): Promise<string | null> {
+  if (!isInsideDir(cwd, baseAbs)) return null;
+  const ext = path.extname(baseAbs).toLowerCase();
+  const cands =
+    ext === ".py" || ext === ".pyi"
+      ? [baseAbs]
+      : [
+          `${baseAbs}.py`,
+          `${baseAbs}.pyi`,
+          path.join(baseAbs, "__init__.py"),
+          path.join(baseAbs, "__init__.pyi"),
+        ];
+  for (const cand of cands) {
+    if (!isInsideDir(cwd, cand)) continue;
+    if (knownPosixFiles) {
+      const relPosix = toPosixPath(path.relative(cwd, cand));
+      if (knownPosixFiles.has(relPosix)) return cand;
+      if (knownCoversRoot) continue;
+    }
+    if (await cachedIsRegFile(cand, existsCache)) return cand;
+  }
+  return null;
 }
 
 async function resolveFileFromBase(
@@ -736,39 +797,53 @@ async function loadTsConfigPaths(
   configRel: string,
   visited = new Set<string>(),
   depth = 0,
-): Promise<{ baseUrls: string[]; tsPaths: TsPathMapping[] }> {
-  if (depth > MAX_TSCONFIG_EXTENDS_DEPTH) {
-    return { baseUrls: [], tsPaths: [] };
+  maxDepth = MAX_TSCONFIG_EXTENDS_DEPTH,
+  originConfigDirAbs?: string,
+): Promise<{ found: boolean; baseUrls: string[]; tsPaths: TsPathMapping[] }> {
+  if (depth > maxDepth) {
+    return { found: false, baseUrls: [], tsPaths: [] };
   }
   const abs = path.resolve(cwd, configRel);
   if (!isInsideDir(cwd, abs)) {
-    return { baseUrls: [], tsPaths: [] };
+    return { found: false, baseUrls: [], tsPaths: [] };
   }
   const realAbs = await fs.realpath(abs).catch(() => null);
   if (!realAbs || !isInsideDir(realCwd, realAbs)) {
-    return { baseUrls: [], tsPaths: [] };
+    return { found: false, baseUrls: [], tsPaths: [] };
   }
   const canonicalKey = normKey(realAbs);
   if (visited.has(canonicalKey)) {
-    return { baseUrls: [], tsPaths: [] };
+    return { found: false, baseUrls: [], tsPaths: [] };
   }
   visited.add(canonicalKey);
 
   const raw = await readBoundedConfigFile(realAbs);
-  if (!raw) return { baseUrls: [], tsPaths: [] };
+  if (!raw) return { found: false, baseUrls: [], tsPaths: [] };
   const parsed = parseJsonc(raw);
-  if (!parsed) return { baseUrls: [], tsPaths: [] };
+  if (!parsed) return { found: false, baseUrls: [], tsPaths: [] };
 
   const baseUrls: string[] = [];
   const tsPaths: TsPathMapping[] = [];
   const configDir = path.dirname(realAbs);
+  const leafConfigDir = originConfigDirAbs ?? configDir;
+  const leafConfigDirCwd = isInsideDir(realCwd, leafConfigDir)
+    ? path.resolve(cwd, path.relative(realCwd, leafConfigDir))
+    : cwd;
 
   const co =
     parsed.compilerOptions && typeof parsed.compilerOptions === "object"
       ? (parsed.compilerOptions as Record<string, unknown>)
       : null;
 
-  const baseUrlRaw = typeof co?.baseUrl === "string" ? co.baseUrl.trim() : "";
+  const resolveConfigVar = (rawVal: string, dirForVar: string): string =>
+    rawVal.includes("${configDir}")
+      ? rawVal.replace(/\$\{configDir\}/g, dirForVar)
+      : rawVal;
+
+  const baseUrlRaw =
+    typeof co?.baseUrl === "string"
+      ? resolveConfigVar(co.baseUrl.trim(), leafConfigDir)
+      : "";
   const effectiveBaseDir = baseUrlRaw ? path.resolve(configDir, baseUrlRaw) : configDir;
   if (baseUrlRaw && isInsideDir(realCwd, effectiveBaseDir)) {
     const relFromReal = path.relative(realCwd, effectiveBaseDir);
@@ -790,7 +865,7 @@ async function loadTsConfigPaths(
       if (!Array.isArray(rawTargets)) continue;
       const targets = rawTargets
         .filter((t): t is string => typeof t === "string" && t.trim().length > 0)
-        .map((t) => t.trim());
+        .map((t) => resolveConfigVar(t.trim(), leafConfigDirCwd));
       if (targets.length === 0) continue;
       const wc = parseWildcardPattern(pattern.trim());
       tsPaths.push({
@@ -815,13 +890,30 @@ async function loadTsConfigPaths(
     const parentCand = parentAbs.endsWith(".json") ? parentAbs : `${parentAbs}.json`;
     if (isInsideDir(realCwd, parentCand)) {
       const parentRel = path.relative(realCwd, parentCand);
-      const inherited = await loadTsConfigPaths(cwd, realCwd, parentRel, visited, depth + 1);
+      const inherited = await loadTsConfigPaths(
+        cwd,
+        realCwd,
+        parentRel,
+        visited,
+        depth + 1,
+        maxDepth,
+        leafConfigDir,
+      );
       baseUrls.push(...inherited.baseUrls);
-      tsPaths.push(...inherited.tsPaths);
+      if (baseUrlRaw) {
+        for (const inh of inherited.tsPaths) {
+          if (normKey(inh.baseDirAbs) !== normKey(effectivePathBase)) {
+            tsPaths.push({ ...inh, baseDirAbs: effectivePathBase });
+          }
+          tsPaths.push(inh);
+        }
+      } else {
+        tsPaths.push(...inherited.tsPaths);
+      }
     }
   }
 
-  return { baseUrls, tsPaths };
+  return { found: true, baseUrls: [...new Set(baseUrls)], tsPaths };
 }
 
 function addFileSpecifier(
@@ -1027,6 +1119,9 @@ export async function getWorkspaceModuleResolver(
     fileToSpecifiers,
     fileExistsCache: existsCache,
     goModulePath,
+    dirConfigCache: new Map<string, Promise<DirTsConfig | null>>(),
+    dirConfigResolved: new Map<string, DirTsConfig | null>(),
+    pyMarkerCache: new Map<string, Promise<PyDirMarkers>>(),
   };
 
   if (startGen === moduleGraphGeneration) {
@@ -1099,6 +1194,18 @@ export function extractModuleImportRefs(
   if (ext === ".py" || ext === ".pyi") {
     // Strip `# ...` comments outside quotes for reliable multiline `from ... import (...)` parsing
     const pyClean = content.replace(/#[^\n]*/g, "");
+    const addPyFromSubmodules = (modPath: string, rawNames: string) => {
+      let added = 0;
+      for (const part of rawNames.split(",")) {
+        if (added >= 8) break;
+        const clean = part.replace(/[()]/g, "").trim();
+        const id = clean.split(/\s+as\s+/)[0]?.trim();
+        if (id && /^[A-Za-z_][A-Za-z0-9_]*$/.test(id)) {
+          pushRef(`py:${modPath}/${id}`, false);
+          added += 1;
+        }
+      }
+    };
     // 1. Multiline & single-line `from <dots><mod> import (...)` or `from <dots><mod> import ...`
     for (const m of pyClean.matchAll(
       /^[ \t]*from\s+(\.*)([A-Za-z0-9_.]*)\s+import\s+(?:\(([\s\S]*?)\)|([^\n]+))/gm,
@@ -1119,7 +1226,9 @@ export function extractModuleImportRefs(
           }
         }
       } else if (mod) {
-        pushRef(`py:${mod.replace(/\./g, "/")}`, false);
+        const modPath = mod.replace(/\./g, "/");
+        pushRef(`py:${modPath}`, false);
+        addPyFromSubmodules(modPath, importedList);
       }
     }
     // 2. Absolute `import pkg.sub, other.mod as o`
@@ -1209,9 +1318,235 @@ export function extractModuleImportRefs(
   return refs;
 }
 
+function getDirTsConfig(
+  dirAbs: string,
+  resolver: WorkspaceModuleResolver,
+  knownPosixFiles?: ReadonlySet<string>,
+  knownCoversRoot?: boolean,
+): Promise<DirTsConfig | null> {
+  const key = normKey(dirAbs);
+  const cached = resolver.dirConfigCache.get(key);
+  if (cached) return cached;
+
+  const promise = (async (): Promise<DirTsConfig | null> => {
+    for (const cfgName of ["tsconfig.json", "jsconfig.json"]) {
+      const cfgAbs = path.join(dirAbs, cfgName);
+      if (knownPosixFiles && knownCoversRoot) {
+        const relPosix = toPosixPath(path.relative(resolver.cwd, cfgAbs));
+        if (!knownPosixFiles.has(relPosix)) continue;
+      } else {
+        const exists = await cachedIsRegFile(cfgAbs, resolver.fileExistsCache);
+        if (!exists) continue;
+      }
+      const cfgRel = path.relative(resolver.cwd, cfgAbs);
+      const loaded = await loadTsConfigPaths(
+        resolver.cwd,
+        resolver.realCwd,
+        cfgRel,
+        new Set<string>(),
+        0,
+        MAX_LOCAL_TSCONFIG_EXTENDS_DEPTH,
+      );
+      if (loaded.found) {
+        const cfg: DirTsConfig = {
+          configDirAbs: dirAbs,
+          baseUrls: loaded.baseUrls,
+          tsPaths: loaded.tsPaths,
+        };
+        resolver.dirConfigResolved.set(key, cfg);
+        return cfg;
+      }
+    }
+    resolver.dirConfigResolved.set(key, null);
+    return null;
+  })();
+
+  if (resolver.dirConfigCache.size >= MAX_DIR_CONFIG_CACHE_ENTRIES) {
+    const oldest = resolver.dirConfigCache.keys().next().value;
+    if (oldest !== undefined) {
+      resolver.dirConfigCache.delete(oldest);
+      resolver.dirConfigResolved.delete(oldest);
+    }
+  }
+  resolver.dirConfigCache.set(key, promise);
+  return promise;
+}
+
+export async function warmNearestTsConfig(
+  fromDirAbs: string,
+  resolver: WorkspaceModuleResolver,
+): Promise<void> {
+  const rootKey = normKey(resolver.cwd);
+  let dir = path.resolve(fromDirAbs);
+  while (isInsideDir(resolver.cwd, dir) && normKey(dir) !== rootKey) {
+    const cfg = await getDirTsConfig(dir, resolver);
+    if (cfg) return;
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+}
+
+async function matchTsPathsAndBaseUrls(
+  cleaned: string,
+  tsPaths: readonly TsPathMapping[],
+  baseUrls: readonly string[],
+  resolver: WorkspaceModuleResolver,
+  knownPosixFiles?: ReadonlySet<string>,
+  knownCoversRoot?: boolean,
+): Promise<string | null> {
+  for (const mapping of tsPaths) {
+    if (!mapping.hasWildcard) {
+      if (cleaned !== mapping.prefix) continue;
+      for (const target of mapping.targets) {
+        const hit = await resolveFileFromBase(
+          path.resolve(mapping.baseDirAbs, target),
+          resolver.cwd,
+          resolver.fileExistsCache,
+          knownPosixFiles,
+          knownCoversRoot,
+        );
+        if (hit) return hit;
+      }
+    } else if (
+      cleaned.startsWith(mapping.prefix) &&
+      cleaned.endsWith(mapping.suffix) &&
+      cleaned.length >= mapping.prefix.length + mapping.suffix.length
+    ) {
+      const captured = cleaned.slice(
+        mapping.prefix.length,
+        mapping.suffix.length > 0 ? cleaned.length - mapping.suffix.length : undefined,
+      );
+      for (const target of mapping.targets) {
+        const substituted = target.replace("*", captured);
+        const hit = await resolveFileFromBase(
+          path.resolve(mapping.baseDirAbs, substituted),
+          resolver.cwd,
+          resolver.fileExistsCache,
+          knownPosixFiles,
+          knownCoversRoot,
+        );
+        if (hit) return hit;
+      }
+    }
+  }
+
+  for (const baseUrlAbs of baseUrls) {
+    const hit = await resolveFileFromBase(
+      path.resolve(baseUrlAbs, cleaned),
+      resolver.cwd,
+      resolver.fileExistsCache,
+      knownPosixFiles,
+      knownCoversRoot,
+    );
+    if (hit) return hit;
+  }
+
+  return null;
+}
+
+function getPyDirMarkers(
+  dirAbs: string,
+  resolver: WorkspaceModuleResolver,
+  knownPosixFiles?: ReadonlySet<string>,
+  knownCoversRoot?: boolean,
+): Promise<PyDirMarkers> {
+  const key = normKey(dirAbs);
+  const cached = resolver.pyMarkerCache.get(key);
+  if (cached) return cached;
+
+  const promise = (async (): Promise<PyDirMarkers> => {
+    const checkFile = async (name: string): Promise<boolean> => {
+      const cand = path.join(dirAbs, name);
+      if (knownPosixFiles && knownCoversRoot) {
+        return knownPosixFiles.has(toPosixPath(path.relative(resolver.cwd, cand)));
+      }
+      return cachedIsRegFile(cand, resolver.fileExistsCache);
+    };
+    const [hasPyproject, hasSetup, hasSrcDir] = await Promise.all([
+      checkFile("pyproject.toml"),
+      checkFile("setup.py"),
+      fs
+        .stat(path.join(dirAbs, "src"))
+        .then((s) => s.isDirectory(), () => false),
+    ]);
+    return {
+      hasProjectFile: hasPyproject || hasSetup,
+      hasSrcDir,
+    };
+  })();
+
+  if (resolver.pyMarkerCache.size >= MAX_PY_MARKER_CACHE_ENTRIES) {
+    const oldest = resolver.pyMarkerCache.keys().next().value;
+    if (oldest !== undefined) resolver.pyMarkerCache.delete(oldest);
+  }
+  resolver.pyMarkerCache.set(key, promise);
+  return promise;
+}
+
+async function getPythonAncestorRoots(
+  fromDirAbs: string,
+  resolver: WorkspaceModuleResolver,
+  knownPosixFiles?: ReadonlySet<string>,
+  knownCoversRoot?: boolean,
+): Promise<string[]> {
+  const roots: string[] = [];
+  const seen = new Set<string>();
+  const addRoot = (dirAbs: string) => {
+    if (!isInsideDir(resolver.cwd, dirAbs)) return;
+    const k = normKey(dirAbs);
+    if (!seen.has(k)) {
+      seen.add(k);
+      roots.push(dirAbs);
+    }
+  };
+
+  const rootKey = normKey(resolver.cwd);
+  let dir = path.resolve(fromDirAbs);
+  while (isInsideDir(resolver.cwd, dir)) {
+    const isRoot = normKey(dir) === rootKey;
+    if (!isRoot && path.basename(dir).toLowerCase() === "src") {
+      addRoot(dir);
+    }
+    const markers = await getPyDirMarkers(dir, resolver, knownPosixFiles, knownCoversRoot);
+    if (markers.hasProjectFile || isRoot) {
+      if (markers.hasSrcDir) addRoot(path.join(dir, "src"));
+      addRoot(dir);
+    }
+    if (isRoot) break;
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  addRoot(resolver.cwd);
+  return roots;
+}
+
+function normalizePythonModuleSpec(cleaned: string, fromExt?: string): string | null {
+  if (cleaned.startsWith(".") || cleaned.startsWith("@") || cleaned.startsWith("/")) {
+    return null;
+  }
+  if (cleaned.includes("/")) {
+    return /^[A-Za-z_][A-Za-z0-9_]*(?:\/[A-Za-z_][A-Za-z0-9_]*)*(?:\.pyi?)?$/.test(cleaned)
+      ? cleaned
+      : null;
+  }
+  if (cleaned.endsWith(".py") || cleaned.endsWith(".pyi")) {
+    return /^[A-Za-z_][A-Za-z0-9_]*\.pyi?$/.test(cleaned) ? cleaned : null;
+  }
+  const ext = path.extname(cleaned).toLowerCase();
+  if (ext && fromExt !== ".py" && fromExt !== ".pyi" && (JS_TS_EXTS.has(ext) || ext === ".json" || ext === ".css" || ext === ".scss")) {
+    return null;
+  }
+  if (/^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$/.test(cleaned)) {
+    return cleaned.replace(/\./g, "/");
+  }
+  return null;
+}
+
 /**
- * Resolves a module specifier (relative, workspace package, tsconfig path, or baseUrl)
- * to an absolute path strictly inside `resolver.cwd`.
+ * Resolves a module specifier (relative, workspace package, nearest or root tsconfig path/baseUrl,
+ * or Python ancestor-root module) to an absolute path strictly inside `resolver.cwd`.
  */
 export async function resolveModuleSpecifier(
   spec: string,
@@ -1219,25 +1554,29 @@ export async function resolveModuleSpecifier(
   resolver: WorkspaceModuleResolver,
   knownPosixFiles?: ReadonlySet<string>,
   knownCoversRoot?: boolean,
+  fromExt?: string,
 ): Promise<string | null> {
   const cleaned = spec.trim().replace(/[?#].*$/, "");
   if (!cleaned) return null;
 
-  // 0a. Absolute Python local module (`py:pkg/sub`)
+  // 0a. Absolute Python local module (`py:pkg/sub`) via ancestor-root resolution
   if (cleaned.startsWith("py:")) {
     const modRel = cleaned.slice(3);
-    for (const baseRoot of [resolver.cwd, path.join(resolver.cwd, "src")]) {
-      const baseAbs = path.resolve(baseRoot, modRel);
-      if (!isInsideDir(resolver.cwd, baseAbs)) continue;
-      for (const cand of [`${baseAbs}.py`, `${baseAbs}.pyi`, path.join(baseAbs, "__init__.py")]) {
-        if (!isInsideDir(resolver.cwd, cand)) continue;
-        if (knownPosixFiles) {
-          const relPosix = toPosixPath(path.relative(resolver.cwd, cand));
-          if (knownPosixFiles.has(relPosix)) return cand;
-          if (knownCoversRoot) continue;
-        }
-        if (await cachedIsRegFile(cand, resolver.fileExistsCache)) return cand;
-      }
+    const pyRoots = await getPythonAncestorRoots(
+      fromDirAbs,
+      resolver,
+      knownPosixFiles,
+      knownCoversRoot,
+    );
+    for (const pyRoot of pyRoots) {
+      const hit = await resolvePythonFileFromBase(
+        path.resolve(pyRoot, modRel),
+        resolver.cwd,
+        resolver.fileExistsCache,
+        knownPosixFiles,
+        knownCoversRoot,
+      );
+      if (hit) return hit;
     }
     return null;
   }
@@ -1295,7 +1634,6 @@ export async function resolveModuleSpecifier(
       return tryRustBase(path.resolve(fromDirAbs, "..", name));
     }
     const crateRel = cleaned.slice(9);
-    // Walk up from `fromDirAbs` to find nearest `src` directory inside `resolver.cwd`
     let cur = fromDirAbs;
     for (let depth = 0; depth < 8 && isInsideDir(resolver.cwd, cur); depth++) {
       if (path.basename(cur) === "src") {
@@ -1321,131 +1659,141 @@ export async function resolveModuleSpecifier(
     );
   }
 
+  const isPythonFile = fromExt === ".py" || fromExt === ".pyi";
+
   // 2. Workspace package specifier (e.g. @uchitopia/math-core or @uchitopia/math-core/shell)
-  for (const pkgName of resolver.packageNamesLongestFirst) {
-    if (cleaned !== pkgName && !cleaned.startsWith(`${pkgName}/`)) continue;
-    const pkg = resolver.packages.get(pkgName)!;
-    const subpath = cleaned === pkgName ? "." : `./${cleaned.slice(pkgName.length + 1)}`;
+  if (!isPythonFile) {
+    for (const pkgName of resolver.packageNamesLongestFirst) {
+      if (cleaned !== pkgName && !cleaned.startsWith(`${pkgName}/`)) continue;
+      const pkg = resolver.packages.get(pkgName)!;
+      const subpath = cleaned === pkgName ? "." : `./${cleaned.slice(pkgName.length + 1)}`;
 
-    // 2a. Exact export match (try ordered condition targets until one exists on disk)
-    for (const exp of pkg.exports) {
-      if (!exp.hasWildcard && exp.subpath === subpath) {
-        for (const tpl of exp.targetTemplates) {
-          const hit = await resolveFileFromBase(
-            path.resolve(pkg.dirAbs, tpl),
-            resolver.cwd,
-            resolver.fileExistsCache,
-            knownPosixFiles,
-            knownCoversRoot,
-          );
-          if (hit) return hit;
+      // 2a. Exact export match (try ordered condition targets until one exists on disk)
+      for (const exp of pkg.exports) {
+        if (!exp.hasWildcard && exp.subpath === subpath) {
+          for (const tpl of exp.targetTemplates) {
+            const hit = await resolveFileFromBase(
+              path.resolve(pkg.dirAbs, tpl),
+              resolver.cwd,
+              resolver.fileExistsCache,
+              knownPosixFiles,
+              knownCoversRoot,
+            );
+            if (hit) return hit;
+          }
         }
       }
-    }
 
-    // 2b. Wildcard export match (e.g. "./gen/*": "./src/gen/*.ts")
-    for (const exp of pkg.exports) {
-      if (!exp.hasWildcard) continue;
-      if (
-        subpath.startsWith(exp.prefix) &&
-        subpath.endsWith(exp.suffix) &&
-        subpath.length >= exp.prefix.length + exp.suffix.length
-      ) {
-        const captured = subpath.slice(
-          exp.prefix.length,
-          exp.suffix.length > 0 ? subpath.length - exp.suffix.length : undefined,
-        );
-        for (const tpl of exp.targetTemplates) {
-          const wc = parseWildcardPattern(tpl);
-          if (!wc.hasWildcard) continue;
-          const mapped = `${wc.prefix}${captured}${wc.suffix}`;
-          const hit = await resolveFileFromBase(
-            path.resolve(pkg.dirAbs, mapped),
-            resolver.cwd,
-            resolver.fileExistsCache,
-            knownPosixFiles,
-            knownCoversRoot,
+      // 2b. Wildcard export match (e.g. "./gen/*": "./src/gen/*.ts")
+      for (const exp of pkg.exports) {
+        if (!exp.hasWildcard) continue;
+        if (
+          subpath.startsWith(exp.prefix) &&
+          subpath.endsWith(exp.suffix) &&
+          subpath.length >= exp.prefix.length + exp.suffix.length
+        ) {
+          const captured = subpath.slice(
+            exp.prefix.length,
+            exp.suffix.length > 0 ? subpath.length - exp.suffix.length : undefined,
           );
-          if (hit) return hit;
+          for (const tpl of exp.targetTemplates) {
+            const wc = parseWildcardPattern(tpl);
+            if (!wc.hasWildcard) continue;
+            const mapped = `${wc.prefix}${captured}${wc.suffix}`;
+            const hit = await resolveFileFromBase(
+              path.resolve(pkg.dirAbs, mapped),
+              resolver.cwd,
+              resolver.fileExistsCache,
+              knownPosixFiles,
+              knownCoversRoot,
+            );
+            if (hit) return hit;
+          }
         }
       }
-    }
 
-    // 2c. Root package fallback (main/module/src/index)
-    if (subpath === "." && pkg.mainRel) {
-      return path.resolve(resolver.cwd, pkg.mainRel);
-    }
+      // 2c. Root package fallback (main/module/src/index)
+      if (subpath === "." && pkg.mainRel) {
+        return path.resolve(resolver.cwd, pkg.mainRel);
+      }
 
-    // 2d. Direct subpath inside package dir or pkg/src/
-    if (subpath !== ".") {
-      const subRel = subpath.slice(2);
-      const direct = await resolveFileFromBase(
-        path.resolve(pkg.dirAbs, subRel),
-        resolver.cwd,
-        resolver.fileExistsCache,
-        knownPosixFiles,
-        knownCoversRoot,
-      );
-      if (direct) return direct;
-      const inSrc = await resolveFileFromBase(
-        path.resolve(pkg.dirAbs, "src", subRel),
-        resolver.cwd,
-        resolver.fileExistsCache,
-        knownPosixFiles,
-        knownCoversRoot,
-      );
-      if (inSrc) return inSrc;
-    }
-    return null;
-  }
-
-  // 3. tsconfig / jsconfig paths
-  for (const mapping of resolver.tsPaths) {
-    if (!mapping.hasWildcard) {
-      if (cleaned !== mapping.prefix) continue;
-      for (const target of mapping.targets) {
-        const hit = await resolveFileFromBase(
-          path.resolve(mapping.baseDirAbs, target),
+      // 2d. Direct subpath inside package dir or pkg/src/
+      if (subpath !== ".") {
+        const subRel = subpath.slice(2);
+        const direct = await resolveFileFromBase(
+          path.resolve(pkg.dirAbs, subRel),
           resolver.cwd,
           resolver.fileExistsCache,
           knownPosixFiles,
           knownCoversRoot,
         );
-        if (hit) return hit;
-      }
-    } else if (
-      cleaned.startsWith(mapping.prefix) &&
-      cleaned.endsWith(mapping.suffix) &&
-      cleaned.length >= mapping.prefix.length + mapping.suffix.length
-    ) {
-      const captured = cleaned.slice(
-        mapping.prefix.length,
-        mapping.suffix.length > 0 ? cleaned.length - mapping.suffix.length : undefined,
-      );
-      for (const target of mapping.targets) {
-        const substituted = target.replace("*", captured);
-        const hit = await resolveFileFromBase(
-          path.resolve(mapping.baseDirAbs, substituted),
+        if (direct) return direct;
+        const inSrc = await resolveFileFromBase(
+          path.resolve(pkg.dirAbs, "src", subRel),
           resolver.cwd,
           resolver.fileExistsCache,
           knownPosixFiles,
           knownCoversRoot,
         );
-        if (hit) return hit;
+        if (inSrc) return inSrc;
       }
+      return null;
     }
-  }
 
-  // 4. tsconfig baseUrl
-  for (const baseUrlAbs of resolver.baseUrls) {
-    const hit = await resolveFileFromBase(
-      path.resolve(baseUrlAbs, cleaned),
-      resolver.cwd,
-      resolver.fileExistsCache,
+    // 3. Nearest-config walk-up (package-level tsconfig.json / jsconfig.json strictly below cwd)
+    const rootKey = normKey(resolver.cwd);
+    let dir = path.resolve(fromDirAbs);
+    while (isInsideDir(resolver.cwd, dir) && normKey(dir) !== rootKey) {
+      const dirCfg = await getDirTsConfig(dir, resolver, knownPosixFiles, knownCoversRoot);
+      if (dirCfg) {
+        const localHit = await matchTsPathsAndBaseUrls(
+          cleaned,
+          dirCfg.tsPaths,
+          dirCfg.baseUrls,
+          resolver,
+          knownPosixFiles,
+          knownCoversRoot,
+        );
+        if (localHit) return localHit;
+      }
+      const parent = path.dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+
+    // 4. Root tsconfig / jsconfig paths & baseUrl fallback
+    const rootHit = await matchTsPathsAndBaseUrls(
+      cleaned,
+      resolver.tsPaths,
+      resolver.baseUrls,
+      resolver,
       knownPosixFiles,
       knownCoversRoot,
     );
-    if (hit) return hit;
+    if (rootHit) return rootHit;
+  }
+
+  // 5. Python ancestor-root resolution (src/, pyproject.toml, setup.py, repo root)
+  if (isPythonFile || fromExt === undefined) {
+    const pyRel = normalizePythonModuleSpec(cleaned, fromExt);
+    if (pyRel) {
+      const pyRoots = await getPythonAncestorRoots(
+        fromDirAbs,
+        resolver,
+        knownPosixFiles,
+        knownCoversRoot,
+      );
+      for (const pyRoot of pyRoots) {
+        const hit = await resolvePythonFileFromBase(
+          path.resolve(pyRoot, pyRel),
+          resolver.cwd,
+          resolver.fileExistsCache,
+          knownPosixFiles,
+          knownCoversRoot,
+        );
+        if (hit) return hit;
+      }
+    }
   }
 
   return null;
@@ -1490,11 +1838,39 @@ export function getReverseAliasSpecifiers(
     }
   }
 
-  // Check wildcard tsconfig paths (e.g. "@app/*": ["src/*"])
-  for (const mapping of resolver.tsPaths) {
-    if (!mapping.hasWildcard) continue;
+  // Collect tsconfig paths from any cached ancestor package config plus root config
+  const allTsPaths: TsPathMapping[] = [];
+  const rootKey = normKey(resolver.cwd);
+  let ancDir = path.dirname(targetAbs);
+  while (isInsideDir(resolver.cwd, ancDir) && normKey(ancDir) !== rootKey) {
+    const dirCfg = resolver.dirConfigResolved.get(normKey(ancDir));
+    if (dirCfg) allTsPaths.push(...dirCfg.tsPaths);
+    const parent = path.dirname(ancDir);
+    if (parent === ancDir) break;
+    ancDir = parent;
+  }
+  allTsPaths.push(...resolver.tsPaths);
+
+  // Check exact & wildcard tsconfig paths (e.g. "@app/*": ["src/*"])
+  for (const mapping of allTsPaths) {
     if (!isInsideDir(mapping.baseDirAbs, targetAbs)) continue;
     const relFromBase = toPosixPath(path.relative(mapping.baseDirAbs, targetAbs));
+    const noExt = relFromBase.replace(/\.[^/.]+$/, "");
+    if (!mapping.hasWildcard) {
+      if (!mapping.prefix) continue;
+      for (const target of mapping.targets) {
+        const normTgt = target.replace(/^\.\//, "").replace(/\.[^/.]+$/, "");
+        if (
+          normTgt === noExt ||
+          normTgt === relFromBase ||
+          (noExt.endsWith("/index") && normTgt === noExt.slice(0, -"/index".length))
+        ) {
+          out.add(mapping.prefix);
+          break;
+        }
+      }
+      continue;
+    }
     for (const target of mapping.targets) {
       const tgtWc = parseWildcardPattern(target.replace(/^\.\//, ""));
       if (!tgtWc.hasWildcard) continue;
@@ -1511,7 +1887,6 @@ export function getReverseAliasSpecifiers(
           out.add(`${mapping.prefix}${mid}${mapping.suffix}`);
         }
       };
-      const noExt = relFromBase.replace(/\.[^/.]+$/, "");
       tryCandidate(noExt);
       if (noExt.endsWith("/index")) {
         tryCandidate(noExt.slice(0, -"/index".length));
@@ -1764,6 +2139,7 @@ export async function getOrBuildWorkspaceImportGraph(
           if (header.refs.length === 0) continue;
 
           const fromDir = path.dirname(absFile);
+          const fromExt = path.extname(relFile).toLowerCase();
           const targets = new Set<string>();
           for (const ref of header.refs) {
             const targetAbs = await resolveModuleSpecifier(
@@ -1772,6 +2148,7 @@ export async function getOrBuildWorkspaceImportGraph(
               resolver,
               knownPosixFiles,
               coversFullWorkspace,
+              fromExt,
             );
             if (!targetAbs) continue;
             const targetRel = toPosixPath(path.relative(resolvedCwd, targetAbs));
