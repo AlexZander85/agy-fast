@@ -2079,7 +2079,7 @@ export async function getOrBuildWorkspaceImportGraph(
   }
 
   const buildPromise = (async (): Promise<WorkspaceImportGraph> => {
-    const timeoutMs = Math.max(300, options.timeoutMs ?? 5_500);
+    const timeoutMs = Math.max(25, options.timeoutMs ?? 5_500);
     const deadline = Date.now() + timeoutMs;
     const maxFiles = Math.min(options.maxFiles ?? 25_000, 30_000);
 
@@ -2088,7 +2088,7 @@ export async function getOrBuildWorkspaceImportGraph(
       walkFiles(resolvedRoot, {
         maxFiles,
         maxDirs: 20_000,
-        timeoutMs: Math.max(250, Math.floor(timeoutMs * 0.45)),
+        timeoutMs: Math.min(timeoutMs, Math.max(25, Math.floor(timeoutMs * 0.45))),
         dirCache: options.dirCache,
         respectGitignore: true,
         ignoreBoundaryRoot: resolvedCwd,
