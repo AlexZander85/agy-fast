@@ -2,6 +2,7 @@ import { promises as fs, type Stats } from "node:fs";
 import path from "node:path";
 import type { SymbolEntry } from "../tools/outliners/types.js";
 import { walkFiles, type TextFileEncoding } from "./fs-utils.js";
+import { isTsAstDisabled } from "./ts-ast-loader.js";
 
 export const OUTLINE_CACHE_MAX_ENTRIES = 256;
 export const FILE_INDEX_CACHE_MAX_WORKSPACES = 4;
@@ -18,6 +19,7 @@ export interface CachedOutlineEntry {
   lineCount: number;
   encoding: TextFileEncoding;
   symbols: SymbolEntry[];
+  tsAstDisabled?: boolean;
 }
 
 export interface CachedFileIndex {
@@ -66,6 +68,7 @@ function statMatchesOutline(stat: Stats, entry: CachedOutlineEntry): boolean {
   }
   if (entry.ino !== 0 && stat.ino !== entry.ino) return false;
   if (entry.dev !== 0 && stat.dev !== entry.dev) return false;
+  if ((entry.tsAstDisabled ?? false) !== isTsAstDisabled()) return false;
   return true;
 }
 
@@ -121,6 +124,7 @@ export function setCachedOutline(
     lineCount: data.lineCount,
     encoding: data.encoding,
     symbols: data.symbols,
+    tsAstDisabled: isTsAstDisabled(),
   });
 }
 

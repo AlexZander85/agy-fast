@@ -1,5 +1,29 @@
+import path from "node:path";
+import type * as ts from "typescript";
+import {
+  isTsAstDisabled,
+  loadWorkspaceTypeScript,
+  type TypeScriptModule,
+} from "../../utils/ts-ast-loader.js";
 import { findBraceBlockEnd, scanBracesOnLine } from "./brace-scanner.js";
 import type { ScanState, SymbolEntry } from "./types.js";
+
+export interface TsJsOutlineOptions {
+  filePath?: string;
+  workspaceRoot?: string;
+}
+
+const TS_AST_EXTS = new Set([".ts", ".tsx", ".mts", ".cts"]);
+const MAX_TS_AST_CHARS = 512_000;
+const TS_AST_COMPONENT_WRAPPER_RE =
+  /^(?:(?:React\.)?(?:memo|forwardRef|lazy)|defineComponent|defineAsyncComponent|observer)$/;
+const TS_AST_STATE_CONFIG_WRAPPER_RE =
+  /^(?:(?:React\.)?createContext|defineStore|createStore|defineConfig|createSlice|createAsyncThunk)$/;
+const TS_AST_ROUTE_RECEIVERS = new Set(["app", "router", "server", "fastify"]);
+const TS_AST_ROUTE_METHODS = new Set(["get", "post", "put", "patch", "delete", "all", "route"]);
+const TS_AST_SUITE_NAMES = new Set(["describe", "suite"]);
+const TS_AST_TEST_NAMES = new Set(["it", "test"]);
+const TS_AST_TEST_MODIFIERS = new Set(["only", "skip"]);
 
 function skipBalancedTypeParams(
   lines: string[],
@@ -286,7 +310,402 @@ function hasArrowOrBraceWithin(
   return { hasArrow, hasBrace: false };
 }
 
-export function extractTsJsSymbols(lines: string[]): SymbolEntry[] {
+function linesCharLength(lines: string[]): number {
+  let total = Math.max(0, lines.length - 1);
+  for (let i = 0; i < lines.length; i++) {
+    total += lines[i]!.length;
+  }
+  return total;
+}
+
+function hasModifierKind(node: ts.Node, kind: ts.SyntaxKind): boolean {
+  const mods = (node as { modifiers?: readonly ts.ModifierLike[] }).modifiers;
+  return Array.isArray(mods) && mods.some((m) => m.kind === kind);
+}
+
+function unwrapTsExpression(tsMod: TypeScriptModule, expr: ts.Expression): ts.Expression {
+  const SK = tsMod.SyntaxKind;
+  let cur: ts.Expression = expr;
+  for (let guard = 0; guard < 8; guard++) {
+    if (cur.kind === SK.ParenthesizedExpression) {
+      cur = (cur as ts.ParenthesizedExpression).expression;
+    } else if (cur.kind === SK.AsExpression) {
+      cur = (cur as ts.AsExpression).expression;
+    } else if (
+      SK.SatisfiesExpression !== undefined &&
+      cur.kind === SK.SatisfiesExpression
+    ) {
+      cur = (cur as ts.SatisfiesExpression).expression;
+    } else if (cur.kind === SK.TypeAssertionExpression) {
+      cur = (cur as ts.TypeAssertion).expression;
+    } else if (cur.kind === SK.NonNullExpression) {
+      cur = (cur as ts.NonNullExpression).expression;
+    } else {
+      break;
+    }
+  }
+  return cur;
+}
+
+function getTsPropertyNameText(
+  tsMod: TypeScriptModule,
+  name: ts.PropertyName,
+  sf: ts.SourceFile,
+): string | null {
+  const SK = tsMod.SyntaxKind;
+  if (
+    name.kind === SK.Identifier ||
+    name.kind === SK.PrivateIdentifier ||
+    name.kind === SK.StringLiteral ||
+    name.kind === SK.NumericLiteral ||
+    name.kind === SK.NoSubstitutionTemplateLiteral
+  ) {
+    return (name as ts.Identifier | ts.PrivateIdentifier | ts.StringLiteral | ts.NumericLiteral).text;
+  }
+  if (name.kind === SK.ComputedPropertyName) {
+    const raw = (name as ts.ComputedPropertyName).expression
+      .getText(sf)
+      .replace(/\s+/g, " ")
+      .trim();
+    return raw ? `[${raw.slice(0, 60)}]` : null;
+  }
+  return null;
+}
+
+function getTsCalleeName(tsMod: TypeScriptModule, expr: ts.Expression, depth = 0): string | null {
+  if (depth > 4) return null;
+  const SK = tsMod.SyntaxKind;
+  if (expr.kind === SK.Identifier) {
+    return (expr as ts.Identifier).text;
+  }
+  if (expr.kind === SK.PropertyAccessExpression) {
+    const prop = expr as ts.PropertyAccessExpression;
+    const left = getTsCalleeName(tsMod, prop.expression, depth + 1);
+    return left ? `${left}.${prop.name.text}` : null;
+  }
+  return null;
+}
+
+function getTsStringArg(tsMod: TypeScriptModule, expr: ts.Expression | undefined): string | null {
+  if (!expr) return null;
+  const SK = tsMod.SyntaxKind;
+  if (expr.kind === SK.StringLiteral || expr.kind === SK.NoSubstitutionTemplateLiteral) {
+    return (expr as ts.StringLiteral).text;
+  }
+  return null;
+}
+
+function matchTestCallKind(
+  callee: string | null,
+): "suite" | "test" | null {
+  if (!callee) return null;
+  const dot = callee.indexOf(".");
+  if (dot === -1) {
+    if (TS_AST_SUITE_NAMES.has(callee)) return "suite";
+    if (TS_AST_TEST_NAMES.has(callee)) return "test";
+    return null;
+  }
+  const head = callee.slice(0, dot);
+  const tail = callee.slice(dot + 1);
+  if (!TS_AST_TEST_MODIFIERS.has(tail)) return null;
+  if (TS_AST_SUITE_NAMES.has(head)) return "suite";
+  if (TS_AST_TEST_NAMES.has(head)) return "test";
+  return null;
+}
+
+function extractTsAstSymbols(
+  tsMod: TypeScriptModule,
+  filePath: string,
+  ext: string,
+  lines: string[],
+): SymbolEntry[] | null {
+  const content = lines.join("\n");
+  const scriptKind = ext === ".tsx" ? tsMod.ScriptKind.TSX : tsMod.ScriptKind.TS;
+
+  let sf: ts.SourceFile;
+  try {
+    sf = tsMod.createSourceFile(filePath, content, tsMod.ScriptTarget.Latest, true, scriptKind);
+  } catch {
+    return null;
+  }
+
+  const SK = tsMod.SyntaxKind;
+  const symbols: SymbolEntry[] = [];
+
+  const getSpan = (node: ts.Node): { startLine: number; endLine: number } => {
+    const startPos = node.getStart(sf);
+    const endPos = node.getEnd();
+    const effectiveEnd = endPos > startPos ? endPos - 1 : startPos;
+    const startLine = sf.getLineAndCharacterOfPosition(startPos).line + 1;
+    const endLine = sf.getLineAndCharacterOfPosition(effectiveEnd).line + 1;
+    return { startLine, endLine: Math.max(startLine, endLine) };
+  };
+
+  const extractClassMembers = (members: ts.NodeArray<ts.ClassElement>, depth: number): void => {
+    for (const member of members) {
+      if (member.kind === SK.MethodDeclaration) {
+        const m = member as ts.MethodDeclaration;
+        const name = getTsPropertyNameText(tsMod, m.name, sf);
+        if (name) {
+          symbols.push({ kind: "method", name, ...getSpan(m), depth });
+        }
+      } else if (member.kind === SK.Constructor) {
+        symbols.push({ kind: "method", name: "constructor", ...getSpan(member), depth });
+      } else if (member.kind === SK.GetAccessor) {
+        const g = member as ts.GetAccessorDeclaration;
+        const name = getTsPropertyNameText(tsMod, g.name, sf);
+        if (name) {
+          symbols.push({ kind: "getter", name, ...getSpan(g), depth });
+        }
+      } else if (member.kind === SK.SetAccessor) {
+        const s = member as ts.SetAccessorDeclaration;
+        const name = getTsPropertyNameText(tsMod, s.name, sf);
+        if (name) {
+          symbols.push({ kind: "setter", name, ...getSpan(s), depth });
+        }
+      } else if (member.kind === SK.PropertyDeclaration) {
+        const prop = member as ts.PropertyDeclaration;
+        if (!prop.initializer) continue;
+        const init = unwrapTsExpression(tsMod, prop.initializer);
+        if (init.kind === SK.ArrowFunction || init.kind === SK.FunctionExpression) {
+          const name = getTsPropertyNameText(tsMod, prop.name, sf);
+          if (name) {
+            symbols.push({ kind: "method", name, ...getSpan(prop), depth });
+          }
+        }
+      }
+    }
+  };
+
+  const extractRoutesFromBlock = (body: ts.Block, depth: number): void => {
+    for (const stmt of body.statements) {
+      if (stmt.kind !== SK.ExpressionStatement) continue;
+      const expr = (stmt as ts.ExpressionStatement).expression;
+      if (expr.kind !== SK.CallExpression) continue;
+      const call = expr as ts.CallExpression;
+      if (call.expression.kind !== SK.PropertyAccessExpression) continue;
+      const prop = call.expression as ts.PropertyAccessExpression;
+      if (prop.expression.kind !== SK.Identifier) continue;
+      const recv = (prop.expression as ts.Identifier).text;
+      const method = prop.name.text;
+      if (!TS_AST_ROUTE_RECEIVERS.has(recv) || !TS_AST_ROUTE_METHODS.has(method)) continue;
+      const routePath = getTsStringArg(tsMod, call.arguments[0]);
+      if (!routePath) continue;
+      symbols.push({
+        kind: "route",
+        name: `${method.toUpperCase()} ${routePath}`,
+        ...getSpan(stmt),
+        depth,
+      });
+    }
+  };
+
+  const extractSuiteChildren = (call: ts.CallExpression, depth: number): void => {
+    if (depth > 3) return;
+    for (let idx = call.arguments.length - 1; idx >= 1; idx--) {
+      const arg = call.arguments[idx];
+      if (!arg) continue;
+      if (arg.kind === SK.ArrowFunction || arg.kind === SK.FunctionExpression) {
+        const fn = arg as ts.ArrowFunction | ts.FunctionExpression;
+        if (fn.body.kind !== SK.Block) break;
+        const block = fn.body as ts.Block;
+        for (const inner of block.statements) {
+          if (inner.kind !== SK.ExpressionStatement) continue;
+          const expr = (inner as ts.ExpressionStatement).expression;
+          if (expr.kind !== SK.CallExpression) continue;
+          const innerCall = expr as ts.CallExpression;
+          const callee = getTsCalleeName(tsMod, innerCall.expression);
+          const testKind = matchTestCallKind(callee);
+          if (!testKind) continue;
+          const title = getTsStringArg(tsMod, innerCall.arguments[0]);
+          if (!title) continue;
+          symbols.push({
+            kind: testKind,
+            name: title.slice(0, 64),
+            ...getSpan(inner),
+            depth,
+          });
+          if (testKind === "suite") {
+            extractSuiteChildren(innerCall, depth + 1);
+          }
+        }
+        break;
+      }
+    }
+  };
+
+  const visitStatements = (statements: ts.NodeArray<ts.Statement>, depth: number): void => {
+    for (const stmt of statements) {
+      if (stmt.kind === SK.ClassDeclaration) {
+        const cls = stmt as ts.ClassDeclaration;
+        const name =
+          cls.name?.text ?? (hasModifierKind(cls, SK.DefaultKeyword) ? "default" : null);
+        if (name) {
+          symbols.push({ kind: "class", name, ...getSpan(cls), depth });
+          extractClassMembers(cls.members, depth + 1);
+        }
+      } else if (stmt.kind === SK.InterfaceDeclaration) {
+        const iface = stmt as ts.InterfaceDeclaration;
+        symbols.push({ kind: "interface", name: iface.name.text, ...getSpan(iface), depth });
+      } else if (stmt.kind === SK.TypeAliasDeclaration) {
+        const ta = stmt as ts.TypeAliasDeclaration;
+        symbols.push({ kind: "type", name: ta.name.text, ...getSpan(ta), depth });
+      } else if (stmt.kind === SK.EnumDeclaration) {
+        const en = stmt as ts.EnumDeclaration;
+        symbols.push({ kind: "enum", name: en.name.text, ...getSpan(en), depth });
+      } else if (stmt.kind === SK.FunctionDeclaration) {
+        const fn = stmt as ts.FunctionDeclaration;
+        const name =
+          fn.name?.text ?? (hasModifierKind(fn, SK.DefaultKeyword) ? "default" : null);
+        if (name) {
+          const span = getSpan(fn);
+          symbols.push({ kind: "function", name, ...span, depth });
+          if (depth === 0 && fn.body && span.endLine - span.startLine >= 40) {
+            extractRoutesFromBlock(fn.body, depth + 1);
+          }
+        }
+      } else if (stmt.kind === SK.ModuleDeclaration) {
+        let cur = stmt as ts.ModuleDeclaration;
+        const parts: string[] = [];
+        while (true) {
+          parts.push(cur.name.text);
+          if (cur.body && cur.body.kind === SK.ModuleDeclaration) {
+            cur = cur.body as ts.ModuleDeclaration;
+          } else {
+            break;
+          }
+        }
+        const span = getSpan(stmt);
+        symbols.push({ kind: "namespace", name: parts.join("."), ...span, depth });
+        if (cur.body && cur.body.kind === SK.ModuleBlock) {
+          visitStatements((cur.body as ts.ModuleBlock).statements, depth + 1);
+        }
+      } else if (stmt.kind === SK.VariableStatement) {
+        const vs = stmt as ts.VariableStatement;
+        const decls = vs.declarationList.declarations;
+        const stmtSpan = getSpan(vs);
+        for (const decl of decls) {
+          if (decl.name.kind !== SK.Identifier || !decl.initializer) continue;
+          const name = (decl.name as ts.Identifier).text;
+          const init = unwrapTsExpression(tsMod, decl.initializer);
+          const span = decls.length === 1 ? stmtSpan : getSpan(decl);
+          if (init.kind === SK.ArrowFunction || init.kind === SK.FunctionExpression) {
+            symbols.push({ kind: "function", name, ...span, depth });
+            const fnBody = (init as ts.ArrowFunction | ts.FunctionExpression).body;
+            if (depth === 0 && span.endLine - span.startLine >= 40 && fnBody.kind === SK.Block) {
+              extractRoutesFromBlock(fnBody as ts.Block, depth + 1);
+            }
+          } else if (init.kind === SK.CallExpression) {
+            const callee = getTsCalleeName(tsMod, (init as ts.CallExpression).expression);
+            if (callee && TS_AST_COMPONENT_WRAPPER_RE.test(callee)) {
+              symbols.push({ kind: "component", name, ...span, depth });
+            } else if (callee && TS_AST_STATE_CONFIG_WRAPPER_RE.test(callee)) {
+              symbols.push({ kind: "const", name, ...span, depth });
+            }
+          } else if (init.kind === SK.ClassExpression) {
+            const clsExpr = init as ts.ClassExpression;
+            symbols.push({ kind: "class", name, ...span, depth });
+            extractClassMembers(clsExpr.members, depth + 1);
+          }
+        }
+      } else if (stmt.kind === SK.ExportAssignment) {
+        const ea = stmt as ts.ExportAssignment;
+        if (ea.isExportEquals) continue;
+        const expr = unwrapTsExpression(tsMod, ea.expression);
+        const span = getSpan(ea);
+        if (expr.kind === SK.ArrowFunction || expr.kind === SK.FunctionExpression) {
+          symbols.push({ kind: "function", name: "default", ...span, depth });
+        } else if (expr.kind === SK.ClassExpression) {
+          const clsExpr = expr as ts.ClassExpression;
+          symbols.push({ kind: "class", name: "default", ...span, depth });
+          extractClassMembers(clsExpr.members, depth + 1);
+        } else if (expr.kind === SK.CallExpression) {
+          const callee = getTsCalleeName(tsMod, (expr as ts.CallExpression).expression);
+          if (callee && TS_AST_COMPONENT_WRAPPER_RE.test(callee)) {
+            symbols.push({ kind: "component", name: "default", ...span, depth });
+          } else {
+            symbols.push({ kind: "export", name: "default", ...span, depth });
+          }
+        } else if (
+          expr.kind === SK.ObjectLiteralExpression ||
+          expr.kind === SK.ArrayLiteralExpression
+        ) {
+          symbols.push({ kind: "export", name: "default", ...span, depth });
+        }
+      } else if (stmt.kind === SK.ExpressionStatement) {
+        const expr = (stmt as ts.ExpressionStatement).expression;
+        if (expr.kind !== SK.CallExpression) continue;
+        const call = expr as ts.CallExpression;
+        const callee = getTsCalleeName(tsMod, call.expression);
+        const testKind = matchTestCallKind(callee);
+        if (!testKind) continue;
+        const title = getTsStringArg(tsMod, call.arguments[0]);
+        if (!title) continue;
+        symbols.push({
+          kind: testKind,
+          name: title.slice(0, 64),
+          ...getSpan(stmt),
+          depth,
+        });
+        if (testKind === "suite") {
+          extractSuiteChildren(call, depth + 1);
+        }
+      }
+    }
+  };
+
+  try {
+    visitStatements(sf.statements, 0);
+  } catch {
+    return null;
+  }
+
+  if (symbols.length === 0 && content.trim().length > 0) {
+    const parseDiags = (sf as unknown as { parseDiagnostics?: unknown[] }).parseDiagnostics;
+    const hasSyntaxErrors = Array.isArray(parseDiags) ? parseDiags.length > 0 : true;
+    if (hasSyntaxErrors) {
+      return null;
+    }
+  }
+
+  return symbols;
+}
+
+function tryExtractTsAst(
+  lines: string[],
+  options?: TsJsOutlineOptions,
+): SymbolEntry[] | null {
+  if (!options?.filePath || isTsAstDisabled()) return null;
+  const ext = path.extname(options.filePath).toLowerCase();
+  if (!TS_AST_EXTS.has(ext)) return null;
+  if (linesCharLength(lines) > MAX_TS_AST_CHARS) return null;
+
+  let tsMod: TypeScriptModule | null = null;
+  if (options.workspaceRoot) {
+    tsMod = loadWorkspaceTypeScript(options.workspaceRoot);
+    if (!tsMod && path.isAbsolute(options.filePath)) {
+      tsMod = loadWorkspaceTypeScript(path.dirname(options.filePath));
+    }
+  } else {
+    const dir = path.isAbsolute(options.filePath)
+      ? path.dirname(options.filePath)
+      : process.cwd();
+    tsMod = loadWorkspaceTypeScript(dir);
+  }
+  if (!tsMod) return null;
+
+  return extractTsAstSymbols(tsMod, options.filePath, ext, lines);
+}
+
+export function extractTsJsSymbols(
+  lines: string[],
+  options?: TsJsOutlineOptions,
+): SymbolEntry[] {
+  const astSymbols = tryExtractTsAst(lines, options);
+  if (astSymbols !== null) {
+    return astSymbols;
+  }
+
   const symbols: SymbolEntry[] = [];
   const patterns: Array<{ re: RegExp; kind: string; nameGroup: number }> = [
     {
