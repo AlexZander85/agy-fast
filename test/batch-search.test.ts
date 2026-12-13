@@ -1365,7 +1365,9 @@ describe("batch_search", () => {
         ].join("\n");
         await fs.writeFile(path.join(manyFilesDir, file), `${content}\n`, "utf8");
       }
-      const manyQuery = [{ type: "text" as const, pattern: "MANY_FILE_TOKEN", maxResults: 200 }];
+      const manyQuery = [
+        { type: "text" as const, pattern: "MANY_FILE_TOKEN", outputMode: "content" as const, maxResults: 200 },
+      ];
       const rgManyTight = await runBatchSearch({ cwd: manyFilesDir, maxChars: 1400, queries: manyQuery });
       const nodeManyTight = await runBatchSearch(
         { cwd: manyFilesDir, maxChars: 1400, queries: manyQuery },

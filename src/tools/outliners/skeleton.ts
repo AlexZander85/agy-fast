@@ -22,7 +22,15 @@ export interface SkeletonBlock {
 
 export type BuiltSkeletonSection =
   | { kind: "skeleton"; header: string; blocks: SkeletonBlock[]; fullText: string }
-  | { kind: "outline"; header: string; symbols: SymbolEntry[]; fullText: string }
+  | {
+      kind: "outline";
+      header: string;
+      relPath: string;
+      lineCount: number;
+      headerSuffix: string;
+      symbols: SymbolEntry[];
+      fullText: string;
+    }
   | { kind: "static"; fullText: string };
 
 const SKELETON_EXT_MAP: Record<string, SkeletonLang> = {
@@ -88,7 +96,15 @@ export function formatStandardOutlineSection(
   symbols: SymbolEntry[],
   headerSuffix = "",
 ):
-  | { kind: "outline"; header: string; symbols: SymbolEntry[]; fullText: string }
+  | {
+      kind: "outline";
+      header: string;
+      relPath: string;
+      lineCount: number;
+      headerSuffix: string;
+      symbols: SymbolEntry[];
+      fullText: string;
+    }
   | { kind: "static"; fullText: string } {
   const lineCount = typeof lines === "number" ? lines : lines.length;
   const header = `## Outline: ${relPath} (${lineCount} lines)${headerSuffix}`;
@@ -101,6 +117,9 @@ export function formatStandardOutlineSection(
   return {
     kind: "outline",
     header,
+    relPath,
+    lineCount,
+    headerSuffix,
     symbols,
     fullText: `${header}\n${symbols.map(formatSymbolLine).join("\n")}`,
   };

@@ -8802,6 +8802,8 @@ var MAX_FILE_BYTES = 2 * 1024 * 1024;
 var SYMBOL_SCAN_CAP = 200;
 var SYMBOL_CAP_NO_DEFS_NOTE = "[note: 200-match cap reached with 0 definitions found \u2014 narrow path/glob to locate definitions]";
 var TEST_PATH_RE = /(?:^|\/)(?:test|tests|__tests__|spec|specs)\/|\.(?:test|spec)\.[^.]+$|(?:^|\/)test_[^/]+\.py$|_test\.go$/i;
+var DOC_PATH_RE = /(?:^|\/)(?:docs?|documentation)\/|\.(?:md|mdx|rst|txt|adoc|org)$/i;
+var BARE_IDENTIFIER_RE = /^[A-Za-z_$][\w$]{2,63}$/;
 var C_EXTS = /* @__PURE__ */ new Set([".java", ".kt", ".kts", ".cs", ".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".m", ".mm", ".swift"]);
 var JS_TS_EXTS = /* @__PURE__ */ new Set([".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"]);
 var STMT_KW_RE = /^(?:return|throw|await|yield|new|delete|typeof|case|else|raise|assert|del|go|defer|package|import|from|export|if|for|while|switch|catch|with)\b/;
@@ -8810,6 +8812,38 @@ var bLen = (s) => Buffer.byteLength(s, "utf8");
 var escapeRegExp = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 var buildSymbolRegexPattern = (sym) => `${/^[A-Za-z0-9_]/.test(sym) ? "\\b" : ""}${escapeRegExp(sym)}${/[A-Za-z0-9_]$/.test(sym) ? "\\b" : ""}`;
 var isTestFilePath = (rel) => TEST_PATH_RE.test(rel);
+var isDocFilePath = (rel) => DOC_PATH_RE.test(rel);
+var isBareIdentifier = (pattern) => BARE_IDENTIFIER_RE.test(pattern);
+function bubbleDefinitionMatches(files, pattern, caseSensitive = true) {
+  if (files.length < 3) return files;
+  const classify = createSymbolClassifier(pattern, caseSensitive);
+  const defFiles = [];
+  const otherFiles = [];
+  let anyChanged = false;
+  for (const fm of files) {
+    const defLines = [];
+    const restLines = [];
+    for (const line of fm.lines) {
+      if (line.isMatch && classify(fm.file, line.text) === "definitions") {
+        defLines.push(line);
+      } else {
+        restLines.push(line);
+      }
+    }
+    if (defLines.length > 0) {
+      if (otherFiles.length > 0 || restLines.length > 0 && fm.lines[0] !== defLines[0]) {
+        anyChanged = true;
+      }
+      defFiles.push(
+        restLines.length > 0 ? { ...fm, lines: [...defLines, ...restLines] } : fm
+      );
+    } else {
+      otherFiles.push(fm);
+    }
+  }
+  if (defFiles.length === 0 || !anyChanged) return files;
+  return [...defFiles, ...otherFiles];
+}
 var C_PREPROCESSOR_LINE_RE = /^#\s*(?:include|include_next|define|undef|if|ifdef|ifndef|elif|else|endif|pragma|error|warning|line)\b/;
 var PREPROCESSOR_EXTS = /* @__PURE__ */ new Set([
   ".c",
@@ -9022,12 +9056,14 @@ function buildSymbolSection(params) {
   const buckets = { definitions: [], "exports/imports": [], usages: [], "tests/comments": [] };
   let rawMatchCount = 0;
   for (const fm of files) {
+    const displayFile = fm.sizeHint ? `${fm.file} ${fm.sizeHint}` : fm.file;
     for (const line of fm.lines) {
       if (!line.isMatch) continue;
       rawMatchCount += 1;
       const bucket = classify(fm.file, line.text);
       const prefix = `  ${line.lineNumber}: `;
-      buckets[bucket].push({ bucket, file: fm.file, body: `${prefix}${formatSnippet2(line)}`, shrinkPrefix: prefix, shrinkText: line.text, hitCount: 1 });
+      const hintSuffix = line.symbolHint ? ` ${line.symbolHint}` : "";
+      buckets[bucket].push({ bucket, file: displayFile, body: `${prefix}${formatSnippet2(line)}${hintSuffix}`, shrinkPrefix: prefix, shrinkText: line.text, hitCount: 1 });
     }
   }
   const ordered = SYMBOL_BUCKETS.flatMap((b) => buckets[b]);
@@ -14579,6 +14615,9 @@ function formatStandardOutlineSection(relPath, lines, symbols, headerSuffix = ""
   return {
     kind: "outline",
     header,
+    relPath,
+    lineCount,
+    headerSuffix,
     symbols,
     fullText: `${header}
 ${symbols.map(formatSymbolLine).join("\n")}`
@@ -16486,6 +16525,12 @@ var MAX_CONTEXT_LINES = 20;
 var DEFAULT_BATCH_SEARCH_CALL_TIMEOUT_MS = 6e4;
 var DEFAULT_WALK_TIMEOUT_MS = 12e3;
 var DEFAULT_WALK_MAX_DIRS = 2e4;
+var LARGE_FILE_HINT_BYTES = 32 * 1024;
+var MAX_FILE_HINT_STATS = 40;
+var MAX_SYMBOL_HINT_CHARS = 35;
+var AUTO_COMPACT_MIN_FILES = 12;
+var AUTO_COMPACT_OVERFLOW_RATIO = 1.5;
+var AUTO_COMPACT_TOP_HITS = 5;
 function getRemainingMs(deadline) {
   return Math.max(0, deadline - Date.now());
 }
@@ -17019,7 +17064,46 @@ function fileTypeMatcher(fileType) {
   return (file) => matchers.length === 0 || matchers.some((matcher) => matcher.test(path11.basename(file)));
 }
 function formatMatchedFileHeader(fm) {
-  return fm.encoding === "gb18030" ? `${fm.file} [encoding: gb18030 (read-only)]` : fm.file;
+  let header = fm.encoding === "gb18030" ? `${fm.file} [encoding: gb18030 (read-only)]` : fm.file;
+  if (fm.sizeHint) {
+    header += ` ${fm.sizeHint}`;
+  }
+  return header;
+}
+function getCachedStat(absPath, budget) {
+  const cache = budget.statCache;
+  if (!cache) return fs9.stat(absPath).catch(() => null);
+  const existing = cache.get(absPath);
+  if (existing) return existing;
+  const pending = fs9.stat(absPath).catch(() => null);
+  cache.set(absPath, pending);
+  return pending;
+}
+async function annotateMatchedFilesWithHints(files, baseCwd, budget) {
+  if (files.length === 0) return;
+  const targets = files.slice(0, MAX_FILE_HINT_STATS);
+  await Promise.all(
+    targets.map(async (fm) => {
+      const absPath = resolvePath(fm.file, baseCwd);
+      const stat = await getCachedStat(absPath, budget);
+      if (!stat || !stat.isFile()) return;
+      const cachedOutline = getCachedOutline(absPath, stat);
+      if (stat.size > LARGE_FILE_HINT_BYTES) {
+        fm.sizeHint = cachedOutline ? `[${cachedOutline.lineCount}L -> quick_outline]` : `[~${Math.round(stat.size / 40)}L -> quick_outline]`;
+      }
+      if (cachedOutline && cachedOutline.symbols.length > 0) {
+        for (const line of fm.lines) {
+          if (!line.isMatch) continue;
+          const sym = findInnermostSymbol(cachedOutline.symbols, line.lineNumber);
+          if (!sym) continue;
+          const tag = `[in ${sym.name} L${sym.startLine}-${sym.endLine}]`;
+          if (tag.length <= MAX_SYMBOL_HINT_CHARS) {
+            line.symbolHint = tag;
+          }
+        }
+      }
+    })
+  );
 }
 var ALWAYS_SAFE_RG_IDENTITY_ESCAPE_CHARS = /* @__PURE__ */ new Set([
   "/",
@@ -17928,6 +18012,9 @@ async function runTextOrRegexWithNode(query, searchRoot, baseCwd, budget) {
       batch.map(async ({ abs: absFile, rel: relFile }) => {
         try {
           const st = await fs9.stat(absFile);
+          if (budget.statCache && !budget.statCache.has(absFile)) {
+            budget.statCache.set(absFile, Promise.resolve(st));
+          }
           if (st.size > 2 * 1024 * 1024) return null;
           const buf = await fs9.readFile(absFile);
           if (isLikelyBinary(buf)) return null;
@@ -18421,22 +18508,172 @@ function formatLineSnippet(line, maxChars = MAX_SEARCH_LINE_CHARS) {
   const trailEllipsis = winEnd < len ? "..." : "";
   return `${leadEllipsis}${text.slice(winStart, winEnd)}${trailEllipsis}`;
 }
+function formatRenderedLine(l) {
+  const sep = l.isMatch ? ":" : "-";
+  const hint = l.isMatch && l.symbolHint ? ` ${l.symbolHint}` : "";
+  return `  ${l.lineNumber}${sep} ${formatLineSnippet(l)}${hint}`;
+}
 function formatFileMatches(files, totalMatches, truncated) {
   if (files.length === 0) {
     return "(no matches)";
   }
   const blocks = [];
   for (const fm of files) {
-    const lines = fm.lines.map((l) => {
-      const sep = l.isMatch ? ":" : "-";
-      return `  ${l.lineNumber}${sep} ${formatLineSnippet(l)}`;
-    });
+    const lines = fm.lines.map(formatRenderedLine);
     blocks.push(`${formatMatchedFileHeader(fm)}
 ${lines.join("\n")}`);
   }
   const footer = truncated ? `
 ... [truncated at ${totalMatches} matches]` : "";
   return `${blocks.join("\n")}${footer}`;
+}
+function formatAutoCompactedSection(params) {
+  const {
+    header,
+    files,
+    totalMatches,
+    pattern,
+    caseSensitive,
+    permNote,
+    charBudget,
+    byteBudget
+  } = params;
+  if (files.length === 0) return null;
+  const fileHitCounts = files.map((fm) => ({
+    fm,
+    hits: fm.lines.reduce((acc, l) => acc + (l.isMatch ? 1 : 0), 0),
+    isSource: !isTestFilePath(fm.file) && !isDocFilePath(fm.file)
+  }));
+  const effectiveMatches = fileHitCounts.reduce((acc, item) => acc + item.hits, 0);
+  const actualTotalMatches = Math.max(totalMatches, effectiveMatches);
+  const sourceEntries = fileHitCounts.filter((item) => item.isSource && item.hits > 0);
+  const previewPool = sourceEntries.length > 0 ? sourceEntries : fileHitCounts.filter((item) => item.hits > 0);
+  const classify = isBareIdentifier(pattern) ? createSymbolClassifier(pattern, caseSensitive) : null;
+  const bucketRank = (bucket) => bucket === "definitions" ? 0 : bucket === "exports/imports" ? 1 : bucket === "usages" ? 2 : 3;
+  const candidates = [];
+  let seq = 0;
+  for (const entry of previewPool) {
+    for (const line of entry.fm.lines) {
+      if (!line.isMatch) continue;
+      const tier = classify ? bucketRank(classify(entry.fm.file, line.text)) : 0;
+      candidates.push({ fm: entry.fm, line, tier, seq: seq++ });
+    }
+  }
+  const picked = [];
+  const pickedSeq = /* @__PURE__ */ new Set();
+  const tiers = [...new Set(candidates.map((c) => c.tier))].sort((a, b) => a - b);
+  for (const tier of tiers) {
+    if (picked.length >= AUTO_COMPACT_TOP_HITS) break;
+    const inTier = candidates.filter((c) => c.tier === tier);
+    const seenFiles = /* @__PURE__ */ new Set();
+    for (const cand of inTier) {
+      if (picked.length >= AUTO_COMPACT_TOP_HITS) break;
+      if (seenFiles.has(cand.fm.file)) continue;
+      seenFiles.add(cand.fm.file);
+      picked.push(cand);
+      pickedSeq.add(cand.seq);
+    }
+    for (const cand of inTier) {
+      if (picked.length >= AUTO_COMPACT_TOP_HITS) break;
+      if (pickedSeq.has(cand.seq)) continue;
+      picked.push(cand);
+      pickedSeq.add(cand.seq);
+    }
+  }
+  const orderedFiles = [...fileHitCounts].sort((a, b) => {
+    if (a.isSource !== b.isSource) return a.isSource ? -1 : 1;
+    if (a.hits !== b.hits) return b.hits - a.hits;
+    return a.fm.file < b.fm.file ? -1 : a.fm.file > b.fm.file ? 1 : 0;
+  });
+  const fileItems = orderedFiles.map((item) => `${item.fm.file} (${item.hits})`);
+  const noteLine = `
+[auto-compacted: ${files.length} files / ${actualTotalMatches} hits; pass outputMode:"content" or narrow path/glob for full lines]`;
+  const bounded = Number.isFinite(charBudget) || Number.isFinite(byteBudget);
+  const fits = (s) => !bounded || s.length <= charBudget && Buffer.byteLength(s, "utf8") <= byteBudget;
+  const footerWithPerm = `${noteLine}${permNote}`;
+  const fullFooter = fits(`${header}${footerWithPerm}`) ? footerWithPerm : noteLine;
+  const footerCost = measureCost(fullFooter);
+  const headerCost = measureCost(header);
+  if (bounded && (headerCost.chars + footerCost.chars > charBudget || headerCost.bytes + footerCost.bytes > byteBudget)) {
+    return null;
+  }
+  const minFilesSummary = fileItems.length > 1 ? `
+Files: ${fileItems[0]}, +${fileItems.length - 1} more` : `
+Files: ${fileItems[0] ?? ""}`;
+  const minFilesCost = measureCost(minFilesSummary);
+  const reserveFiles = !bounded || headerCost.chars + footerCost.chars + minFilesCost.chars + 40 <= charBudget && headerCost.bytes + footerCost.bytes + minFilesCost.bytes + 40 <= byteBudget;
+  const filesReserveChars = reserveFiles ? minFilesCost.chars : 0;
+  const filesReserveBytes = reserveFiles ? minFilesCost.bytes : 0;
+  const hitParts = [header];
+  let usedChars = headerCost.chars;
+  let usedBytes = headerCost.bytes;
+  let shownHits = 0;
+  let lastHeader = "";
+  for (const cand of picked) {
+    const fileHeader = formatMatchedFileHeader(cand.fm);
+    const needFileHeader = fileHeader !== lastHeader;
+    const hdrChunk = needFileHeader ? `
+${fileHeader}` : "";
+    const lineChunk = `
+${formatRenderedLine(cand.line)}`;
+    const addChars = hdrChunk.length + lineChunk.length;
+    const addBytes = Buffer.byteLength(hdrChunk, "utf8") + Buffer.byteLength(lineChunk, "utf8");
+    if (!bounded || usedChars + addChars + filesReserveChars + footerCost.chars <= charBudget && usedBytes + addBytes + filesReserveBytes + footerCost.bytes <= byteBudget) {
+      if (hdrChunk) hitParts.push(hdrChunk);
+      hitParts.push(lineChunk);
+      usedChars += addChars;
+      usedBytes += addBytes;
+      shownHits += 1;
+      lastHeader = fileHeader;
+    } else if (shownHits === 0) {
+      const hdrBytes = Buffer.byteLength(hdrChunk, "utf8");
+      const availLineChars = charBudget - usedChars - hdrChunk.length - filesReserveChars - footerCost.chars - 1;
+      const availLineBytes = byteBudget - usedBytes - hdrBytes - filesReserveBytes - footerCost.bytes - 1;
+      const shrunk = fitShrunkMatchLine(cand.line, availLineChars, availLineBytes);
+      if (shrunk) {
+        const sChunk = `
+${shrunk}`;
+        if (hdrChunk) hitParts.push(hdrChunk);
+        hitParts.push(sChunk);
+        usedChars += hdrChunk.length + sChunk.length;
+        usedBytes += hdrBytes + Buffer.byteLength(sChunk, "utf8");
+        shownHits += 1;
+        lastHeader = fileHeader;
+      }
+      break;
+    } else {
+      break;
+    }
+  }
+  const hitsText = hitParts.join("");
+  const remChars = bounded ? charBudget - usedChars - footerCost.chars : Infinity;
+  const remBytes = bounded ? byteBudget - usedBytes - footerCost.bytes : Infinity;
+  let filesLine = "";
+  const fullFilesLine = `
+Files: ${fileItems.join(", ")}`;
+  if (!bounded || fullFilesLine.length <= remChars && Buffer.byteLength(fullFilesLine, "utf8") <= remBytes) {
+    filesLine = fullFilesLine;
+  } else {
+    const named = [];
+    let bestLine = "";
+    for (let i = 0; i < fileItems.length; i++) {
+      const item = fileItems[i];
+      const leftAfter = fileItems.length - (i + 1);
+      const list = named.length === 0 ? item : `${named.join(", ")}, ${item}`;
+      const suffix = leftAfter > 0 ? `, +${leftAfter} more` : "";
+      const candidate = `
+Files: ${list}${suffix}`;
+      if (candidate.length <= remChars && Buffer.byteLength(candidate, "utf8") <= remBytes) {
+        named.push(item);
+        bestLine = candidate;
+      } else {
+        break;
+      }
+    }
+    filesLine = bestLine;
+  }
+  const out = `${hitsText}${filesLine}${fullFooter}`;
+  return fits(out) ? out : null;
 }
 function measureCost(text) {
   return { chars: text.length, bytes: Buffer.byteLength(text, "utf8") };
@@ -18504,8 +18741,7 @@ function formatBudgetedContentSection(params) {
     const contextEntries = [];
     let firstMatchLine;
     for (const l of fm.lines) {
-      const sep = l.isMatch ? ":" : "-";
-      const formatted = `  ${l.lineNumber}${sep} ${formatLineSnippet(l)}`;
+      const formatted = formatRenderedLine(l);
       const entry = {
         lineNumber: l.lineNumber,
         isMatch: l.isMatch,
@@ -18527,6 +18763,7 @@ function formatBudgetedContentSection(params) {
     const displayFile = formatMatchedFileHeader(fm);
     states.push({
       file: displayFile,
+      rawFile: fm.file,
       headerCost: {
         chars: 1 + displayFile.length,
         bytes: 1 + Buffer.byteLength(displayFile, "utf8")
@@ -18842,10 +19079,10 @@ function formatBudgetedContentSection(params) {
     const st = states[f];
     parts.push(`
 ${st.file}`);
-    const chosenLines = [
+    const chosenLines = st.selectedContexts.length > 0 ? [
       ...st.matchEntries.slice(0, st.shownMatches),
       ...st.selectedContexts
-    ].sort((a, b) => a.lineNumber - b.lineNumber);
+    ].sort((a, b) => a.lineNumber - b.lineNumber) : st.matchEntries.slice(0, st.shownMatches);
     for (const line of chosenLines) {
       parts.push(`
 ${line.formatted}`);
@@ -18872,7 +19109,7 @@ ${line.formatted}`);
     const remChars = charBudget - bodySoFar.length - truncCost.chars;
     const remBytes = byteBudget - Buffer.byteLength(bodySoFar, "utf8") - truncCost.bytes;
     const unshown = states.slice(shownFiles);
-    const allItems = unshown.map((st) => `${st.file} (${st.matchEntries.length})`);
+    const allItems = unshown.map((st) => `${st.rawFile} (${st.matchEntries.length})`);
     const allLine = `
 ... [more files: ${allItems.join(", ")}]`;
     if (allLine.length <= remChars && Buffer.byteLength(allLine, "utf8") <= remBytes) {
@@ -19162,6 +19399,7 @@ ${body}${footer}${permNote}` };
         };
       }
       if (isSymbol) {
+        await annotateMatchedFilesWithHints(res.files, baseCwd, budget);
         const sec = buildSymbolSection({
           header,
           files: res.files,
@@ -19178,17 +19416,23 @@ ${body}${footer}${permNote}` };
           customFit: wrapCustomFitWithPermNote(sec.customFit, permNote)
         };
       }
-      const formattedBody = res.files.length === 0 && res.budgetExceeded ? "(no matches before scan budget reached \u2014 narrow 'path' or 'glob')" : formatFileMatches(res.files, res.totalMatches, res.truncated) + (res.budgetExceeded && res.files.length > 0 ? "\n... [scan budget reached \u2014 narrow 'path' or 'glob']" : "");
+      const effectiveContextLines = clampInt(query.contextLines, 0, MAX_CONTEXT_LINES, 0);
+      const orderedFiles = query.type === "text" && isBareIdentifier(query.pattern) && effectiveContextLines === 0 && !query.multiline && res.files.length >= 3 ? bubbleDefinitionMatches(res.files, query.pattern, query.caseSensitive !== false) : res.files;
+      await annotateMatchedFilesWithHints(orderedFiles, baseCwd, budget);
+      const formattedBody = orderedFiles.length === 0 && res.budgetExceeded ? "(no matches before scan budget reached \u2014 narrow 'path' or 'glob')" : formatFileMatches(orderedFiles, res.totalMatches, res.truncated) + (res.budgetExceeded && orderedFiles.length > 0 ? "\n... [scan budget reached \u2014 narrow 'path' or 'glob']" : "");
       const text = `${header}
 ${formattedBody}${permNote}`;
       return {
         header,
         text,
-        contentResult: res.files.length > 0 ? {
-          files: res.files,
+        contentResult: orderedFiles.length > 0 ? {
+          files: orderedFiles,
           totalMatches: res.totalMatches,
           truncated: res.truncated,
-          contextLines: clampInt(query.contextLines, 0, MAX_CONTEXT_LINES, 0),
+          contextLines: effectiveContextLines,
+          outputModeOmitted: query.outputMode === void 0,
+          pattern: query.pattern,
+          caseSensitive: query.caseSensitive !== false,
           ...res.permissionDenied ? { permissionDenied: true } : {}
         } : void 0
       };
@@ -19310,17 +19554,54 @@ async function runBatchSearch(input, options = {}) {
     callDeadline: Date.now() + callTimeoutMs,
     walkTimeoutMs,
     walkMaxDirs,
-    ...walkQueryCount >= 2 || hasGlobFallbackCandidate ? { dirCache: /* @__PURE__ */ new Map() } : {}
+    ...walkQueryCount >= 2 || hasGlobFallbackCandidate ? { dirCache: /* @__PURE__ */ new Map() } : {},
+    ...needsTextSearch ? { statCache: /* @__PURE__ */ new Map() } : {}
   };
-  const executed = await Promise.all(
+  const rawExecuted = await Promise.all(
     queries.map((q, idx) => executeSingleQuery(q, idx, baseCwd, useRg, budget))
   );
   const separator = "\n\n";
+  const sepChars = separator.length * Math.max(0, rawExecuted.length - 1);
+  const sepBytes = Buffer.byteLength(separator, "utf8") * Math.max(0, rawExecuted.length - 1);
+  const preCharLens = rawExecuted.map((e) => e.text.length);
+  const preByteLens = rawExecuted.map((e) => Buffer.byteLength(e.text, "utf8"));
+  const preJoinedChars = preCharLens.reduce((acc, n) => acc + n, 0) + sepChars;
+  const preJoinedBytes = preByteLens.reduce((acc, n) => acc + n, 0) + sepBytes;
+  const preByteBudgets = preJoinedBytes > maxBytes ? computeWaterFillBudgets(preByteLens, Math.max(0, maxBytes - sepBytes)) : preByteLens.map(() => maxBytes);
+  const preCharBudgets = preJoinedChars > maxChars ? computeWaterFillBudgets(preCharLens, Math.max(0, maxChars - sepChars)) : preCharLens.map(() => maxChars);
+  const executed = rawExecuted.map((ex, idx) => {
+    const cr = ex.contentResult;
+    if (!cr || !cr.outputModeOmitted || cr.files.length < AUTO_COMPACT_MIN_FILES) {
+      return ex;
+    }
+    const qCharBudget = preCharBudgets[idx] ?? maxChars;
+    const qByteBudget = preByteBudgets[idx] ?? maxBytes;
+    const hitsBroadOverflow = cr.truncated || preCharLens[idx] > qCharBudget * AUTO_COMPACT_OVERFLOW_RATIO || preByteLens[idx] > qByteBudget * AUTO_COMPACT_OVERFLOW_RATIO;
+    if (!hitsBroadOverflow) {
+      return ex;
+    }
+    const permNote = cr.permissionDenied ? PERMISSION_DENIED_WARNING : "";
+    const renderCompact = (cb, bb) => formatAutoCompactedSection({
+      header: ex.header,
+      files: cr.files,
+      totalMatches: cr.totalMatches,
+      pattern: cr.pattern,
+      caseSensitive: cr.caseSensitive,
+      permNote,
+      charBudget: cb,
+      byteBudget: bb
+    });
+    const compactText = renderCompact(Infinity, Infinity);
+    if (!compactText) return ex;
+    return {
+      header: ex.header,
+      text: compactText,
+      customFit: renderCompact
+    };
+  });
   const rawSections = executed.map((e) => e.text);
   const joined = rawSections.join(separator);
   const joinedBytes = Buffer.byteLength(joined, "utf8");
-  const sepChars = separator.length * Math.max(0, rawSections.length - 1);
-  const sepBytes = Buffer.byteLength(separator, "utf8") * Math.max(0, rawSections.length - 1);
   const rawCharLens = rawSections.map((s) => s.length);
   const rawByteLens = rawSections.map((s) => Buffer.byteLength(s, "utf8"));
   const broadScanTip = '\n... [tip: for broad scans, use outputMode: "files_with_matches" or "count"]';
@@ -19538,7 +19819,17 @@ function pickTopLevelOmissionFooter(omittedTop, minStart, maxEnd, hasOmittedNest
   }
   return null;
 }
-function packOutlineToBudget(header, symbols, charBudget, byteBudget) {
+function buildTruncatedOutlineHeader(header, symbolCount, meta) {
+  if (meta) {
+    return `[${meta.relPath}: ${meta.lineCount} lines; ${symbolCount} symbols]${meta.headerSuffix ?? ""}`;
+  }
+  const m = /^## Outline: (.+?) \((\d+) lines\)(.*)$/.exec(header);
+  if (m) {
+    return `[${m[1]}: ${m[2]} lines; ${symbolCount} symbols]${m[3] ?? ""}`;
+  }
+  return header;
+}
+function packOutlineToBudget(header, symbols, charBudget, byteBudget, meta) {
   const items = symbols.map((sym) => {
     const line = formatSymbolLine(sym);
     return {
@@ -19548,10 +19839,10 @@ function packOutlineToBudget(header, symbols, charBudget, byteBudget) {
       bytes: Buffer.byteLength(line, "utf8") + 1
     };
   });
-  const headerChars = header.length;
-  const headerBytes = Buffer.byteLength(header, "utf8");
-  let fullChars = headerChars;
-  let fullBytes = headerBytes;
+  const fullHeaderChars = header.length;
+  const fullHeaderBytes = Buffer.byteLength(header, "utf8");
+  let fullChars = fullHeaderChars;
+  let fullBytes = fullHeaderBytes;
   for (const item of items) {
     fullChars += item.chars;
     fullBytes += item.bytes;
@@ -19563,6 +19854,9 @@ ${items.map((it) => it.line).join("\n")}`,
       truncated: false
     };
   }
+  const compactHeader = buildTruncatedOutlineHeader(header, symbols.length, meta);
+  const headerChars = compactHeader.length;
+  const headerBytes = Buffer.byteLength(compactHeader, "utf8");
   const byDepth = /* @__PURE__ */ new Map();
   for (let idx = 0; idx < symbols.length; idx++) {
     const d = symbols[idx].depth;
@@ -19617,10 +19911,10 @@ ${items.map((it) => it.line).join("\n")}`,
       const ordered = [...selected].sort((a, b) => a - b);
       const footer = omittedNested > 0 ? formatNestedOmissionFooter(omittedNested, useCompact) : "";
       if (ordered.length === 0) {
-        return { text: `${header}${footer}`, truncated: omittedNested > 0 };
+        return { text: `${compactHeader}${footer}`, truncated: omittedNested > 0 };
       }
       return {
-        text: `${header}
+        text: `${compactHeader}
 ${ordered.map((idx) => items[idx].line).join("\n")}${footer}`,
         truncated: omittedNested > 0
       };
@@ -19687,7 +19981,7 @@ ${ordered.map((idx) => items[idx].line).join("\n")}${footer}`,
   if (packed.pickedCount > 0) {
     const pickedLines = topIndices.slice(0, packed.pickedCount).map((idx) => items[idx].line);
     return {
-      text: `${header}
+      text: `${compactHeader}
 ${pickedLines.join("\n")}${packed.footer}`,
       truncated: packed.pickedCount < m || nestedTotalCount > 0
     };
@@ -19701,7 +19995,7 @@ ${pickedLines.join("\n")}${packed.footer}`,
     byteBudget - headerBytes
   ) : null;
   return {
-    text: fallbackFooter ? `${header}${fallbackFooter}` : header,
+    text: fallbackFooter ? `${compactHeader}${fallbackFooter}` : compactHeader,
     truncated: true
   };
 }
@@ -20410,7 +20704,12 @@ ERROR: ${err instanceof Error ? err.message : String(err)}${hint}`
         entry.header,
         entry.symbols,
         charBudgets[idx],
-        byteBudgets[idx]
+        byteBudgets[idx],
+        {
+          relPath: entry.relPath,
+          lineCount: entry.lineCount,
+          headerSuffix: entry.headerSuffix
+        }
       );
       if (isOutlineSection && (packed.truncated || packed.text.length > charBudgets[idx] || Buffer.byteLength(packed.text, "utf8") > byteBudgets[idx])) {
         truncatedOutlineCount++;

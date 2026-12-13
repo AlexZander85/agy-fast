@@ -113,11 +113,27 @@ function pickTopLevelOmissionFooter(
   return null;
 }
 
+function buildTruncatedOutlineHeader(
+  header: string,
+  symbolCount: number,
+  meta?: { relPath: string; lineCount: number; headerSuffix?: string },
+): string {
+  if (meta) {
+    return `[${meta.relPath}: ${meta.lineCount} lines; ${symbolCount} symbols]${meta.headerSuffix ?? ""}`;
+  }
+  const m = /^## Outline: (.+?) \((\d+) lines\)(.*)$/.exec(header);
+  if (m) {
+    return `[${m[1]}: ${m[2]} lines; ${symbolCount} symbols]${m[3] ?? ""}`;
+  }
+  return header;
+}
+
 function packOutlineToBudget(
   header: string,
   symbols: SymbolEntry[],
   charBudget: number,
   byteBudget: number,
+  meta?: { relPath: string; lineCount: number; headerSuffix?: string },
 ): { text: string; truncated: boolean } {
   const items = symbols.map((sym) => {
     const line = formatSymbolLine(sym);
@@ -128,10 +144,10 @@ function packOutlineToBudget(
     };
   });
 
-  const headerChars = header.length;
-  const headerBytes = Buffer.byteLength(header, "utf8");
-  let fullChars = headerChars;
-  let fullBytes = headerBytes;
+  const fullHeaderChars = header.length;
+  const fullHeaderBytes = Buffer.byteLength(header, "utf8");
+  let fullChars = fullHeaderChars;
+  let fullBytes = fullHeaderBytes;
   for (const item of items) {
     fullChars += item.chars;
     fullBytes += item.bytes;
@@ -143,6 +159,11 @@ function packOutlineToBudget(
       truncated: false,
     };
   }
+
+  // Truncated outlines keep a clean 1-line [file: N lines; M symbols] header
+  const compactHeader = buildTruncatedOutlineHeader(header, symbols.length, meta);
+  const headerChars = compactHeader.length;
+  const headerBytes = Buffer.byteLength(compactHeader, "utf8");
 
   const byDepth = new Map<number, number[]>();
   for (let idx = 0; idx < symbols.length; idx++) {
@@ -216,10 +237,10 @@ function packOutlineToBudget(
       const footer =
         omittedNested > 0 ? formatNestedOmissionFooter(omittedNested, useCompact) : "";
       if (ordered.length === 0) {
-        return { text: `${header}${footer}`, truncated: omittedNested > 0 };
+        return { text: `${compactHeader}${footer}`, truncated: omittedNested > 0 };
       }
       return {
-        text: `${header}\n${ordered.map((idx) => items[idx]!.line).join("\n")}${footer}`,
+        text: `${compactHeader}\n${ordered.map((idx) => items[idx]!.line).join("\n")}${footer}`,
         truncated: omittedNested > 0,
       };
     }
@@ -305,7 +326,7 @@ function packOutlineToBudget(
       .slice(0, packed.pickedCount)
       .map((idx) => items[idx]!.line);
     return {
-      text: `${header}\n${pickedLines.join("\n")}${packed.footer}`,
+      text: `${compactHeader}\n${pickedLines.join("\n")}${packed.footer}`,
       truncated: packed.pickedCount < m || nestedTotalCount > 0,
     };
   }
@@ -323,7 +344,7 @@ function packOutlineToBudget(
         )
       : null;
   return {
-    text: fallbackFooter ? `${header}${fallbackFooter}` : header,
+    text: fallbackFooter ? `${compactHeader}${fallbackFooter}` : compactHeader,
     truncated: true,
   };
 }
@@ -778,7 +799,15 @@ export async function runReadSlices(
     encoding === "gb18030" ? " [encoding: gb18030 (read-only)]" : "";
 
   type RenderedSection =
-    | { kind: "outline"; header: string; symbols: SymbolEntry[]; fullText: string }
+    | {
+        kind: "outline";
+        header: string;
+        relPath: string;
+        lineCount: number;
+        headerSuffix: string;
+        symbols: SymbolEntry[];
+        fullText: string;
+      }
     | { kind: "skeleton"; header: string; blocks: SkeletonBlock[]; fullText: string }
     | { kind: "static"; fullText: string };
 
@@ -1174,6 +1203,11 @@ export async function runReadSlices(
         entry.symbols,
         charBudgets[idx]!,
         byteBudgets[idx]!,
+        {
+          relPath: entry.relPath,
+          lineCount: entry.lineCount,
+          headerSuffix: entry.headerSuffix,
+        },
       );
       if (
         isOutlineSection &&

@@ -12,10 +12,12 @@ export interface SmartSearchLine {
   isMatch: boolean;
   matchStart?: number;
   matchEnd?: number;
+  symbolHint?: string;
 }
 export interface SmartFileMatches {
   file: string;
   lines: SmartSearchLine[];
+  sizeHint?: string;
 }
 export type SymbolBucket = "definitions" | "exports/imports" | "usages" | "tests/comments";
 export type SymbolExtractor = (filePath: string, content: string) => SymbolEntry[];
@@ -34,6 +36,8 @@ const SYMBOL_SCAN_CAP = 200;
 const SYMBOL_CAP_NO_DEFS_NOTE =
   "[note: 200-match cap reached with 0 definitions found — narrow path/glob to locate definitions]";
 const TEST_PATH_RE = /(?:^|\/)(?:test|tests|__tests__|spec|specs)\/|\.(?:test|spec)\.[^.]+$|(?:^|\/)test_[^/]+\.py$|_test\.go$/i;
+const DOC_PATH_RE = /(?:^|\/)(?:docs?|documentation)\/|\.(?:md|mdx|rst|txt|adoc|org)$/i;
+export const BARE_IDENTIFIER_RE = /^[A-Za-z_$][\w$]{2,63}$/;
 const C_EXTS = new Set([".java", ".kt", ".kts", ".cs", ".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".m", ".mm", ".swift"]);
 const JS_TS_EXTS = new Set([".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"]);
 const STMT_KW_RE = /^(?:return|throw|await|yield|new|delete|typeof|case|else|raise|assert|del|go|defer|package|import|from|export|if|for|while|switch|catch|with)\b/;
@@ -44,6 +48,50 @@ export const escapeRegExp = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]
 export const buildSymbolRegexPattern = (sym: string): string =>
   `${/^[A-Za-z0-9_]/.test(sym) ? "\\b" : ""}${escapeRegExp(sym)}${/[A-Za-z0-9_]$/.test(sym) ? "\\b" : ""}`;
 export const isTestFilePath = (rel: string): boolean => TEST_PATH_RE.test(rel);
+export const isDocFilePath = (rel: string): boolean => DOC_PATH_RE.test(rel);
+export const isBareIdentifier = (pattern: string): boolean => BARE_IDENTIFIER_RE.test(pattern);
+
+/**
+ * Bubbles files/lines matching symbol definition patterns to the front of a
+ * plain `type: "text"` match list while preserving every exact matched line
+ * and keeping every file entry unique.
+ */
+export function bubbleDefinitionMatches<T extends SmartFileMatches>(
+  files: T[],
+  pattern: string,
+  caseSensitive = true,
+): T[] {
+  if (files.length < 3) return files;
+  const classify = createSymbolClassifier(pattern, caseSensitive);
+  const defFiles: T[] = [];
+  const otherFiles: T[] = [];
+  let anyChanged = false;
+
+  for (const fm of files) {
+    const defLines: SmartSearchLine[] = [];
+    const restLines: SmartSearchLine[] = [];
+    for (const line of fm.lines) {
+      if (line.isMatch && classify(fm.file, line.text) === "definitions") {
+        defLines.push(line);
+      } else {
+        restLines.push(line);
+      }
+    }
+    if (defLines.length > 0) {
+      if (otherFiles.length > 0 || (restLines.length > 0 && fm.lines[0] !== defLines[0])) {
+        anyChanged = true;
+      }
+      defFiles.push(
+        restLines.length > 0 ? { ...fm, lines: [...defLines, ...restLines] } : fm,
+      );
+    } else {
+      otherFiles.push(fm);
+    }
+  }
+
+  if (defFiles.length === 0 || !anyChanged) return files;
+  return [...defFiles, ...otherFiles];
+}
 const C_PREPROCESSOR_LINE_RE =
   /^#\s*(?:include|include_next|define|undef|if|ifdef|ifndef|elif|else|endif|pragma|error|warning|line)\b/;
 const PREPROCESSOR_EXTS = new Set([
@@ -275,12 +323,14 @@ export function buildSymbolSection(params: {
   const buckets: Record<SymbolBucket, RenderItem[]> = { definitions: [], "exports/imports": [], usages: [], "tests/comments": [] };
   let rawMatchCount = 0;
   for (const fm of files) {
+    const displayFile = fm.sizeHint ? `${fm.file} ${fm.sizeHint}` : fm.file;
     for (const line of fm.lines) {
       if (!line.isMatch) continue;
       rawMatchCount += 1;
       const bucket = classify(fm.file, line.text);
       const prefix = `  ${line.lineNumber}: `;
-      buckets[bucket].push({ bucket, file: fm.file, body: `${prefix}${formatSnippet(line)}`, shrinkPrefix: prefix, shrinkText: line.text, hitCount: 1 });
+      const hintSuffix = line.symbolHint ? ` ${line.symbolHint}` : "";
+      buckets[bucket].push({ bucket, file: displayFile, body: `${prefix}${formatSnippet(line)}${hintSuffix}`, shrinkPrefix: prefix, shrinkText: line.text, hitCount: 1 });
     }
   }
   const ordered = SYMBOL_BUCKETS.flatMap((b) => buckets[b]);
@@ -294,7 +344,7 @@ export function buildSymbolSection(params: {
   return createBudgetedRenderer(header, kept, true, "hits", omNonTest, omTest, scanTruncated, budgetExceeded, leadNote);
 }
 
-function findInnermostSymbol(symbols: SymbolEntry[], ln: number): SymbolEntry | null {
+export function findInnermostSymbol(symbols: SymbolEntry[], ln: number): SymbolEntry | null {
   let best: SymbolEntry | null = null;
   let bestSpan = Infinity;
   for (const s of symbols) {
