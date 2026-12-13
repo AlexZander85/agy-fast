@@ -4,6 +4,7 @@
 
 // src/cli-runner.ts
 import { promises as fs12 } from "node:fs";
+import path13 from "node:path";
 
 // src/tools/apply-edits.ts
 import { isUtf8 } from "node:buffer";
@@ -21595,13 +21596,13 @@ function formatCliUsage() {
     "  node <plugin>/dist/mcp-server.mjs --cli <command> [options] [args...]",
     "",
     "Commands (aliases):",
-    "  outline | quick_outline <file...> [--skeleton] [--mode outline|skeleton] [--cwd <dir>] [--max-chars <N>]",
+    "  outline | quick_outline <file...> [--skeleton] [--mode outline|skeleton] [--abs] [--cwd <dir>] [--max-chars <N>]",
     "  slice   | read_slices   <path:start-end | path::sym1,sym2...> [--outline <file>] [--symbol <path::sym>] [--cwd <dir>] (positional path:s-e, not --lineRanges)",
     "  search  | batch_search  [--text <p>] [--regex <p>] [--symbol <id>] [--related <file>] [--glob <p>] [--fuzzy <p>] [--git <cmd>]",
     "                          [--pattern|--query <p>] [--type text|regex|symbol|related|glob|fuzzy|git]",
     "                          [--path|--paths <dir>] [--file-type <t>] [--glob-filter <g>] [--enclosing]",
     "                          [--output-mode content|files_with_matches|count] [--sort-by path|mtime]",
-    "                          [--context <0..20>] [--max-results <N>] [-i|--ignore-case] [--multiline]",
+    "                          [--context <0..20>] [--max-results <N>] [-i|--ignore-case] [--multiline] [--abs]",
     "                          (modifiers before a query scope only to that query; trailing modifiers apply to all; one --path per query scope)",
     "  check   | run_checks    <cmd...> [--compact|--full] [--output-mode compact|full] [--fail-fast] [--concurrency <N>] [--timeout <sec>] (defaults to --compact)",
     "  edit    | apply_edits   [--best-effort] [--dry-run] [--diff] [--verify <cmd>]",
@@ -21616,6 +21617,7 @@ function formatCliUsage() {
     "  --file|--from-file <p>  Read tool arguments JSON from a UTF-8 file",
     "  --stdin                 Read tool arguments JSON from stdin (or pipe/heredoc with no positional args)",
     "  --cwd <dir>             Override working directory (defaults to shell CWD)",
+    "  --abs|--absolute-paths  Emit Root: header and absolute file paths (search, outline)",
     "  --max-chars <N>         Override output character cap (hard UTF-8 ceiling <= 8800 bytes)"
   ].join("\n");
 }
@@ -21857,6 +21859,8 @@ var BATCH_SEARCH_BOOL_LONG_FLAGS = /* @__PURE__ */ new Set([
   "--ignore-case",
   "--multiline",
   "--enclosing",
+  "--abs",
+  "--absolute-paths",
   "--stdin"
 ]);
 function isKnownBatchSearchFlagToken(token) {
@@ -21919,8 +21923,8 @@ function getMisusedFlagHint(tool, flag) {
   return hint ? ` ${hint}` : "";
 }
 var VALID_FLAGS_HINT = {
-  batch_search: "--cwd --text -t --regex -r --symbol -s --related --glob -g --fuzzy -f --git --pattern --query -q --type --path --paths -p --file-type --glob-filter --output-mode --sort-by --context -C --max-results -i --ignore-case --multiline --enclosing --max-chars --json --json-b64 --file --from-file --stdin",
-  quick_outline: "--cwd --skeleton --mode --max-chars --json --json-b64 --file --from-file --stdin",
+  batch_search: "--cwd --text -t --regex -r --symbol -s --related --glob -g --fuzzy -f --git --pattern --query -q --type --path --paths -p --file-type --glob-filter --output-mode --sort-by --context -C --max-results -i --ignore-case --multiline --enclosing --abs --absolute-paths --max-chars --json --json-b64 --file --from-file --stdin",
+  quick_outline: "--cwd --skeleton --mode --abs --absolute-paths --max-chars --json --json-b64 --file --from-file --stdin",
   read_slices: "--cwd --outline -o --symbol -s --max-chars --json --json-b64 --file --from-file --stdin",
   apply_edits: "--cwd --path --old --new --replace-all --start-line --end-line --best-effort --dry-run --diff --verify --verify-timeout --max-verify-chars --max-chars --json --json-b64 --file --from-file --stdin",
   run_checks: "--cwd --compact --full --output-mode --fail-fast --concurrency --timeout --max-chars --json --json-b64 --file --from-file --stdin"
@@ -22195,9 +22199,17 @@ function parseToolFlags(tool, rawArgs) {
         pendingMods.enclosing = true;
         continue;
       }
+      if (arg === "--abs" || arg === "--absolute-paths") {
+        opts.absPaths = true;
+        continue;
+      }
     } else if (tool === "quick_outline") {
       if (arg === "--skeleton") {
         opts.outlineMode = "skeleton";
+        continue;
+      }
+      if (arg === "--abs" || arg === "--absolute-paths") {
+        opts.absPaths = true;
         continue;
       }
       if (arg === "--mode") {
@@ -22648,9 +22660,102 @@ async function runAgyFastCli(argv, io = {}) {
     }
     result = await runChecks(payload);
   }
-  stdout.write(result.text.endsWith("\n") ? result.text : `${result.text}
+  const outputText = opts.absPaths && !result.isError && (tool === "batch_search" || tool === "quick_outline") ? formatCliOutputWithAbsolutePaths(tool, result.text, effectiveCwd) : result.text;
+  stdout.write(outputText.endsWith("\n") ? outputText : `${outputText}
 `);
   return shouldCliExitNonZero(tool, result) ? 1 : 0;
+}
+var OUTLINE_HEADER_RE = /^## (Outline|Skeleton): (.+?)( \(\d+ lines\)(?: \[encoding: [^\]]+\])?)?$/;
+var QUERY_HEADER_RE = /^## Query \d+ \[([a-z]+)\]/;
+var NON_PATH_BRACKET_RE = /^\[(?:note:|warning:|definitions\]|exports\/imports\]|usages\]|tests\/comments\]|Full output saved)/;
+var NON_PATH_PAREN_RE = /^\((?:no matches|no files matched|empty output)\b/;
+var SEARCH_COUNT_LINE_RE = /^(.+?)( \[encoding: [^\]]+\])?(: \d+ (?:matching lines|matches))$/;
+var SEARCH_ENCODING_LINE_RE = /^(.+?)( \[encoding: [^\]]+\])$/;
+var RELATED_SECTION_HEADER_RE = /^(Imports|Imported by|Tests|Git co-change):(?: \(none\))?$/;
+var RELATED_COCHANGE_ITEM_RE = /^  (.+?)( \(\d+\/\d+\))$/;
+function formatCliOutputWithAbsolutePaths(tool, text, effectiveCwd) {
+  const resolvedRoot = path13.resolve(effectiveCwd);
+  const toAbs = (relPath) => path13.resolve(resolvedRoot, relPath);
+  const lines = text.split("\n");
+  const out = [`Root: ${resolvedRoot}`];
+  if (tool === "quick_outline") {
+    for (const line of lines) {
+      const match = OUTLINE_HEADER_RE.exec(line);
+      if (match) {
+        const kind = match[1];
+        const rawPath = match[2];
+        const suffix = match[3] ?? "";
+        const resolved = rawPath.startsWith("(") && rawPath.endsWith(")") ? rawPath : toAbs(rawPath);
+        out.push(`## ${kind}: ${resolved}${suffix}`);
+      } else {
+        out.push(line);
+      }
+    }
+    return out.join("\n");
+  }
+  let activeQueryType = null;
+  let inRelatedCoChange = false;
+  let inQueryError = false;
+  for (const line of lines) {
+    const qMatch = QUERY_HEADER_RE.exec(line);
+    if (qMatch) {
+      activeQueryType = qMatch[1];
+      inRelatedCoChange = false;
+      inQueryError = false;
+      out.push(line);
+      continue;
+    }
+    if (!activeQueryType || activeQueryType === "git") {
+      out.push(line);
+      continue;
+    }
+    if (line.startsWith("ERROR: ")) {
+      inQueryError = true;
+      out.push(line);
+      continue;
+    }
+    if (inQueryError) {
+      out.push(line);
+      continue;
+    }
+    if (activeQueryType === "related") {
+      const relHdr = RELATED_SECTION_HEADER_RE.exec(line);
+      if (relHdr) {
+        inRelatedCoChange = relHdr[1] === "Git co-change" && !line.endsWith("(none)");
+        out.push(line);
+        continue;
+      }
+      if (line.startsWith("  ") && !line.startsWith("  ...")) {
+        if (inRelatedCoChange) {
+          const coMatch = RELATED_COCHANGE_ITEM_RE.exec(line);
+          if (coMatch) {
+            out.push(`  ${toAbs(coMatch[1])}${coMatch[2]}`);
+            continue;
+          }
+        }
+        out.push(`  ${toAbs(line.slice(2))}`);
+        continue;
+      }
+      out.push(line);
+      continue;
+    }
+    if (!line || line.startsWith(" ") || line.startsWith("	") || line.startsWith("> ") || line.startsWith("...") || NON_PATH_BRACKET_RE.test(line) || NON_PATH_PAREN_RE.test(line)) {
+      out.push(line);
+      continue;
+    }
+    const countMatch = SEARCH_COUNT_LINE_RE.exec(line);
+    if (countMatch) {
+      out.push(`${toAbs(countMatch[1])}${countMatch[2] ?? ""}${countMatch[3]}`);
+      continue;
+    }
+    const encMatch = SEARCH_ENCODING_LINE_RE.exec(line);
+    if (encMatch) {
+      out.push(`${toAbs(encMatch[1])}${encMatch[2]}`);
+      continue;
+    }
+    out.push(toAbs(line));
+  }
+  return out.join("\n");
 }
 var GIT_QUERY_ERROR_LINE_RE = /^## Query \d+ \[git\] [^\n]*\nERROR: (?:Path does not exist:|Query 'pattern' must be |multiline must be |enclosing must be |Invalid |Unsupported |Unterminated quote in git query|Empty git query\.|Git (?:query must start with |subcommand ')|Shell operator '|Flag '|Expected commit ref |Positional (?:branch|tag) argument|Mutating |Remote target '|git (?:query timed out|execution error:|exited with code )|fatal:|error:|usage: git |致命错误：|错误：|用法：git )/;
 var SLICE_VALID_BLOCK_RE = /\n--- L\d+-L\d+ \((?:of \d+|out of bounds; file has \d+ lines)\) ---/;
@@ -22691,7 +22796,7 @@ function shouldCliExitNonZero(tool, result) {
 
 // src/mcp-server-core.ts
 import fs16 from "node:fs";
-import path16 from "node:path";
+import path17 from "node:path";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
 
 // src/protocol/mcp.ts
@@ -23335,11 +23440,11 @@ ${serialized}`);
 // src/utils/mcp-cwd.ts
 import fs14 from "node:fs";
 import os4 from "node:os";
-import path14 from "node:path";
+import path15 from "node:path";
 
 // src/utils/session-workspace.ts
 import fs13 from "node:fs";
-import path13 from "node:path";
+import path14 from "node:path";
 
 // src/utils/snapshot.ts
 var SNAPSHOT_COLLAPSE_DIRS = /* @__PURE__ */ new Set([
@@ -23378,7 +23483,7 @@ var MANIFEST_SKIP_SUBDIRS_LOWER = new Set(
 
 // src/utils/session-workspace.ts
 function canonicalizeDirSync(dirPath) {
-  const resolved = path13.resolve(dirPath);
+  const resolved = path14.resolve(dirPath);
   try {
     return typeof fs13.realpathSync.native === "function" ? fs13.realpathSync.native(resolved) : fs13.realpathSync(resolved);
   } catch {
@@ -23389,8 +23494,8 @@ function isSameOrSubdir(candidate, root) {
   const caseInsensitive = process.platform === "win32" || process.platform === "darwin";
   const normCandidate = caseInsensitive ? candidate.toLowerCase() : candidate;
   const normRoot = caseInsensitive ? root.toLowerCase() : root;
-  const rel = path13.relative(normRoot, normCandidate);
-  return rel === "" || rel !== ".." && !rel.startsWith(`..${path13.sep}`) && !path13.isAbsolute(rel);
+  const rel = path14.relative(normRoot, normCandidate);
+  return rel === "" || rel !== ".." && !rel.startsWith(`..${path14.sep}`) && !path14.isAbsolute(rel);
 }
 function isInstalledPluginPath(dirPath) {
   const posix = dirPath.replace(/\\/g, "/");
@@ -23400,19 +23505,19 @@ function isInstalledPluginPath(dirPath) {
 }
 function detectPluginInstallDir(candidateDir, scriptPluginRoot, env = process.env, options = {}) {
   const allowLinkedDevCheckout = options.allowLinkedDevCheckout === true;
-  const resolvedCandidate = path13.resolve(candidateDir);
+  const resolvedCandidate = path14.resolve(candidateDir);
   const canonCandidate = canonicalizeDirSync(resolvedCandidate);
   for (const envRoot of [env.PLUGIN_ROOT, env.AGY_PLUGIN_ROOT]) {
     if (typeof envRoot === "string" && envRoot.trim()) {
       const trimmedEnvRoot = envRoot.trim();
-      const resolvedEnvRoot = path13.resolve(trimmedEnvRoot);
+      const resolvedEnvRoot = path14.resolve(trimmedEnvRoot);
       const canonEnvRoot = canonicalizeDirSync(resolvedEnvRoot);
       if (isSameOrSubdir(canonCandidate, canonEnvRoot)) {
         if (!allowLinkedDevCheckout) {
           return trimmedEnvRoot;
         }
         const isDevCheckout = fs13.existsSync(
-          path13.join(canonEnvRoot, "src", "mcp-server.ts")
+          path14.join(canonEnvRoot, "src", "mcp-server.ts")
         );
         if (!isDevCheckout || isSameOrSubdir(resolvedCandidate, resolvedEnvRoot) || isInstalledPluginPath(resolvedCandidate)) {
           return trimmedEnvRoot;
@@ -23420,10 +23525,10 @@ function detectPluginInstallDir(candidateDir, scriptPluginRoot, env = process.en
       }
     }
   }
-  const resolvedScriptRoot = path13.resolve(scriptPluginRoot);
+  const resolvedScriptRoot = path14.resolve(scriptPluginRoot);
   const canonScriptRoot = canonicalizeDirSync(resolvedScriptRoot);
   if (isSameOrSubdir(canonCandidate, canonScriptRoot)) {
-    const isRuntimeOnlyInstall = fs13.existsSync(path13.join(canonScriptRoot, "plugin.json")) && !fs13.existsSync(path13.join(canonScriptRoot, "src", "mcp-server.ts"));
+    const isRuntimeOnlyInstall = fs13.existsSync(path14.join(canonScriptRoot, "plugin.json")) && !fs13.existsSync(path14.join(canonScriptRoot, "src", "mcp-server.ts"));
     if (isInstalledPluginPath(resolvedCandidate) || isInstalledPluginPath(canonScriptRoot) || isRuntimeOnlyInstall) {
       return scriptPluginRoot;
     }
@@ -23437,7 +23542,7 @@ function isExplicitAbsolutePath(trimmed, platform = process.platform) {
   if (platform === "win32") {
     return /^[A-Za-z]:[\\/]/.test(trimmed) || /^\\\\[^\\/]+\\[^\\/]+/.test(trimmed);
   }
-  return path14.posix.isAbsolute(trimmed);
+  return path15.posix.isAbsolute(trimmed);
 }
 function isExplicitAbsoluteOrHomePath(raw, platform = process.platform) {
   if (typeof raw !== "string") return false;
@@ -23453,7 +23558,7 @@ function isSameDir(a, b, platform = process.platform) {
   return caseInsensitive ? a.toLowerCase() === b.toLowerCase() : a === b;
 }
 function isSameOrWithinDir(targetPath, containerDir, platform = process.platform) {
-  const pathMod = platform === "win32" ? path14.win32 : path14.posix;
+  const pathMod = platform === "win32" ? path15.win32 : path15.posix;
   const caseInsensitive = platform === "win32" || platform === "darwin";
   const normTarget = caseInsensitive ? targetPath.toLowerCase() : targetPath;
   const normContainer = caseInsensitive ? containerDir.toLowerCase() : containerDir;
@@ -23461,7 +23566,7 @@ function isSameOrWithinDir(targetPath, containerDir, platform = process.platform
   return rel === "" || rel !== ".." && !rel.startsWith(`..${pathMod.sep}`) && !pathMod.isAbsolute(rel);
 }
 function detectNonWorkspaceCwd(env, currentCwd, platform = process.platform) {
-  const pathMod = platform === "win32" ? path14.win32 : path14.posix;
+  const pathMod = platform === "win32" ? path15.win32 : path15.posix;
   const canonCwd = platform === process.platform ? canonicalizeDirSync(currentCwd) : pathMod.resolve(currentCwd);
   if (pathMod.parse(canonCwd).root === canonCwd) {
     return { dir: canonCwd, place: "the filesystem root" };
@@ -23488,7 +23593,7 @@ function detectNonWorkspaceCwd(env, currentCwd, platform = process.platform) {
   return null;
 }
 function expandHomeIfNeeded(rawPath, env = process.env, platform = process.platform) {
-  const pathMod = platform === "win32" ? path14.win32 : path14.posix;
+  const pathMod = platform === "win32" ? path15.win32 : path15.posix;
   const trimmed = rawPath.trim();
   if (trimmed === "~" || trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
     const driveHome = platform === "win32" && typeof env.HOMEDRIVE === "string" && typeof env.HOMEPATH === "string" && env.HOMEDRIVE.trim() && env.HOMEPATH.trim() ? `${env.HOMEDRIVE.trim()}${env.HOMEPATH.trim()}` : "";
@@ -23533,7 +23638,7 @@ function parseArrayOrJsonString(raw, allowBareString = false) {
   return null;
 }
 function nearestExistingDirSync(targetPath, platform = process.platform) {
-  const pathMod = platform === "win32" ? path14.win32 : path14.posix;
+  const pathMod = platform === "win32" ? path15.win32 : path15.posix;
   let cur = pathMod.resolve(targetPath);
   for (let depth = 0; depth < 64; depth++) {
     try {
@@ -23549,7 +23654,7 @@ function nearestExistingDirSync(targetPath, platform = process.platform) {
 }
 function commonAncestorPath(dirs, platform) {
   if (dirs.length === 0) return null;
-  const pathMod = platform === "win32" ? path14.win32 : path14.posix;
+  const pathMod = platform === "win32" ? path15.win32 : path15.posix;
   const caseInsensitive = platform === "win32" || platform === "darwin";
   const splitSegments = (dir) => {
     const resolved = pathMod.resolve(dir);
@@ -23597,7 +23702,7 @@ var PROJECT_ROOT_MANIFESTS = [
   ".svn"
 ];
 function inferProjectRootSync(targetPath, env, platform) {
-  const pathMod = platform === "win32" ? path14.win32 : path14.posix;
+  const pathMod = platform === "win32" ? path15.win32 : path15.posix;
   const startDir = nearestExistingDirSync(targetPath, platform);
   if (!startDir || detectNonWorkspaceCwd(env, startDir, platform) !== null) return null;
   let cur = startDir;
@@ -23764,7 +23869,7 @@ function inferCwdFromAllAbsoluteToolArgs(toolName, args, platform = process.plat
 // src/utils/host-compat.ts
 import fs15 from "node:fs";
 import os5 from "node:os";
-import path15 from "node:path";
+import path16 from "node:path";
 var HOST_COMPAT_RULES = [
   {
     id: "agy-cli-1.5-call-mcp-tool-empty-edits",
@@ -24034,8 +24139,8 @@ function resolveHostCompat(signals = {}, rules = HOST_COMPAT_RULES) {
 function getConfigPath(env = process.env) {
   const custom = env.AGY_FAST_CACHE_DIR?.trim();
   const home = process.platform === "win32" ? env.USERPROFILE || env.HOME || os5.homedir() : env.HOME || env.USERPROFILE || os5.homedir();
-  const cacheDir = custom ? path15.resolve(custom) : path15.join(home, ".gemini", "cache", "agy-fast");
-  return path15.join(cacheDir, "config.json");
+  const cacheDir = custom ? path16.resolve(custom) : path16.join(home, ".gemini", "cache", "agy-fast");
+  return path16.join(cacheDir, "config.json");
 }
 function readSavedEditsFormatSync(env = process.env) {
   try {
@@ -24049,8 +24154,8 @@ function readSavedEditsFormatSync(env = process.env) {
 
 // src/mcp-server-core.ts
 var SERVER_VERSION = "0.3.5";
-var DEFAULT_PLUGIN_ROOT = path16.resolve(
-  path16.dirname(fileURLToPath2(import.meta.url)),
+var DEFAULT_PLUGIN_ROOT = path17.resolve(
+  path17.dirname(fileURLToPath2(import.meta.url)),
   ".."
 );
 var ALL_MCP_TOOLS = [
@@ -24388,7 +24493,7 @@ function createAgyFastServer(options = {}) {
       if (defaultCwd) {
         return {
           ok: true,
-          value: { ...args, cwd: path16.resolve(defaultCwd, rawCwd) }
+          value: { ...args, cwd: path17.resolve(defaultCwd, rawCwd) }
         };
       }
       const pluginFallbackDir = detectPluginInstallCwd(

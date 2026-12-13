@@ -110,15 +110,16 @@ const OPTIONAL_DOC_FILES = [
   "docs/TERMUX.md",
 ];
 
-function getHomeDir() {
-  if (process.platform === "win32") {
-    const driveHome =
-      process.env.HOMEDRIVE && process.env.HOMEPATH
-        ? `${process.env.HOMEDRIVE}${process.env.HOMEPATH}`
-        : "";
-    return process.env.USERPROFILE || driveHome || process.env.HOME || os.homedir();
+function getHomeDir(env = process.env, platform = process.platform) {
+  if (platform === "win32") {
+    const userProfile = getEnvValueCaseAware(env, "USERPROFILE", platform);
+    const homeDrive = getEnvValueCaseAware(env, "HOMEDRIVE", platform);
+    const homePath = getEnvValueCaseAware(env, "HOMEPATH", platform);
+    const driveHome = homeDrive && homePath ? `${homeDrive}${homePath}` : "";
+    const envHome = getEnvValueCaseAware(env, "HOME", platform);
+    return userProfile || driveHome || envHome || os.homedir();
   }
-  return process.env.HOME || process.env.USERPROFILE || os.homedir();
+  return env.HOME || env.USERPROFILE || os.homedir();
 }
 
 function compareSemverSimple(a, b) {
@@ -1698,23 +1699,51 @@ async function statSafe(p) {
   }
 }
 
-function expandHomePrefix(rawPath) {
+function expandHomePrefix(rawPath, env = process.env, platform = process.platform) {
   const trimmed = String(rawPath || "").trim();
   if (!trimmed) return "";
-  const home = getHomeDir();
+  const home = getHomeDir(env, platform);
+  const pathMod = platform === "win32" ? path.win32 : path.posix;
   if (trimmed === "~") return home;
   if (
     trimmed.startsWith("~/") ||
-    (process.platform === "win32" && trimmed.startsWith("~\\"))
+    (platform === "win32" && trimmed.startsWith("~\\"))
   ) {
-    return path.join(home, trimmed.slice(2));
+    return pathMod.join(home, trimmed.slice(2));
   }
   return trimmed;
 }
 
-function getDefaultBinShimDirs() {
-  const home = getHomeDir();
-  return [path.join(home, ".local", "bin"), path.join(home, "bin")];
+function getDefaultBinShimDirs(env = process.env, platform = process.platform) {
+  const home = getHomeDir(env, platform);
+  const pathMod = platform === "win32" ? path.win32 : path.posix;
+  const primary = [pathMod.join(home, ".local", "bin"), pathMod.join(home, "bin")];
+  if (platform !== "win32") {
+    return primary;
+  }
+  const normalizeWinDir = (dir) => {
+    const norm = pathMod.normalize(dir);
+    return norm.length > 3 ? norm.replace(/[\\/]+$/, "") : norm;
+  };
+  const seen = new Set(primary.map((d) => normalizeWinDir(d).toLowerCase()));
+  const dirs = [...primary];
+  const rawPath = getEnvValueCaseAware(env, "PATH", platform) || "";
+  for (const raw of rawPath.split(";")) {
+    let entry = raw.trim();
+    if (!entry) continue;
+    if (entry.startsWith('"') && entry.endsWith('"') && entry.length >= 2) {
+      entry = entry.slice(1, -1).trim();
+    }
+    entry = expandHomePrefix(entry, env, platform);
+    if (!entry || !pathMod.isAbsolute(entry)) continue;
+    const normalized = normalizeWinDir(entry);
+    const lower = normalized.toLowerCase();
+    if (!lower.endsWith("\\.local\\bin")) continue;
+    if (seen.has(lower)) continue;
+    seen.add(lower);
+    dirs.push(normalized);
+  }
+  return dirs;
 }
 
 async function parsePathEntries() {
@@ -6052,16 +6081,20 @@ function renderSwarmBrief(selectedTools, mcpEntryPosix, platform = process.platf
     platform === "win32" ? mcpEntryPosix : escapePosixDoubleQuoted(mcpEntryPosix);
   const lines = [
     "## Worker CLI Tooling (agy-fast --cli)",
-    "- When MCP tools/rules are not mounted in worker agents, read known ranges in parallel with native file reads and batch multi-op calls via:",
-    `  \`node "${entryRef}" --cli <${cliSubcmds.join("|")}> ...\``,
+    `- Prefer \`agy-fast-mcp --cli\` (on \`PATH\`) or \`node "${entryRef}" --cli <${cliSubcmds.join("|")}> ...\`.`,
+    enabled.has("batch_search")
+      ? "- Always pass absolute paths to native file read/edit tools (prepend worktree root or use `--cli search --abs`)."
+      : "- Always pass absolute paths to native file read/edit tools (prepend worktree root).",
   ];
   if (enabled.has("batch_search")) {
     lines.push(
-      "- `search`: `--cli search --path src --text \"foo\" --git \"status --short\"` (per-query modifiers precede the query)",
+      "- `search`: `--cli search --abs --path src --text \"foo\" --git \"status --short\"` (modifiers precede query)",
     );
   }
   if (enabled.has("quick_outline")) {
-    lines.push("- `outline`: `--cli outline src/a.ts src/b.ts`");
+    lines.push(
+      "- `outline`: `--cli outline --abs src/a.ts src/b.ts` (before slicing >800-line files)",
+    );
   }
   if (enabled.has("read_slices")) {
     lines.push(
@@ -6071,15 +6104,18 @@ function renderSwarmBrief(selectedTools, mcpEntryPosix, platform = process.platf
   if (enabled.has("apply_edits")) {
     const jsonHint =
       platform === "win32"
-        ? "inline `--path f --old a --new b`, or UTF-8 JSON via `--from-file` / `--json-b64`; omit `startLine`/`endLine` on unique blocks"
-        : "inline `--path f --old a --new b`, or UTF-8 JSON via `--from-file` / `--json` / `--json-b64` / `--stdin`; omit `startLine`/`endLine` on unique blocks";
+        ? "inline `--path f --old a --new b`, or `--from-file`/`--json-b64`"
+        : "inline `--path f --old a --new b`, or `--from-file`/`--json`/`--json-b64`/`--stdin`";
     lines.push(`- \`edit\`: \`--cli edit --best-effort --from-file edits.json\` (${jsonHint})`);
   }
   if (enabled.has("run_checks")) {
     lines.push(
-      "- `check`: `--cli check --compact \"cmd1\" \"cmd2\"` (default `--compact`; `--full` only for exit-0 stdout)",
+      "- `check`: `--cli check --compact \"cmd1\" \"cmd2\"` (`--full` only for exit-0 stdout)",
     );
   }
+  lines.push(
+    "- Images: delegate bulk PNG audits (>2 PNGs) in high-context sessions to a fresh helper.",
+  );
   return `${lines.join("\n")}\n`;
 }
 
@@ -6228,6 +6264,7 @@ export {
   parseShimWrapper,
   renderPosixShimWrapper,
   renderSessionStartHookCommand,
+  renderSwarmBrief,
   renderWindowsCmdShim,
   resolveNodeCommandForPlugin,
   writeFileAtomically,
