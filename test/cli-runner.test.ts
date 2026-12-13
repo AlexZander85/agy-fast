@@ -1281,7 +1281,7 @@ describe("agy-fast --cli direct runner", () => {
     assert.equal(helpRes.code, 0, helpRes.stderr);
     assert.match(helpRes.stdout, /slice.*--symbol <path::sym>/);
     assert.match(helpRes.stdout, /search.*--symbol <id>.*--related <file>/);
-    assert.match(helpRes.stdout, /--type text\|regex\|symbol\|related\|impact\|map\|glob\|fuzzy\|git/);
+    assert.match(helpRes.stdout, /--type text\|regex\|symbol\|related\|glob\|fuzzy\|git/);
     assert.match(helpRes.stdout, /--enclosing/);
     assert.match(helpRes.stdout, /--context <0\.\.20>/);
     assert.match(helpRes.stdout, /one --path per query scope/);

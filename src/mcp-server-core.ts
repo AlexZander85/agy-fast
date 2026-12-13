@@ -534,7 +534,7 @@ export function createAgyFastServer(
     applySchemaCompat({
       name: "batch_search",
       description:
-        "Parallel search. type: text|regex|symbol|related|impact|map|fuzzy|glob(*/{a,b},no |)|git(ro). outputMode (not type): content|files_with_matches|count. path(cwd); abs cwd if no roots/list. symbol=def-first; related=imports/tests; impact=blast-radius; map=PageRank; enclosing=fn/class; skips lockfiles,*.min.*,*.map. Defaults: content, ctx=0, maxResults=40, maxChars=8500(8800B).",
+        "Parallel search. type: text|regex|symbol|related|fuzzy|glob(*/{a,b}, no |)|git(read-only). outputMode (not type): content|files_with_matches|count. Per-query dir: path (alias cwd); abs cwd if no roots/list. symbol=def-first; related=imports/tests; enclosing expands fn/class; skips lockfiles, *.min.*, *.map. Defaults: outputMode=content, contextLines=0(<=20), maxResults=40, maxChars=8500 (8800B).",
       inputSchema: {
         type: "object",
         properties: {
@@ -548,7 +548,7 @@ export function createAgyFastServer(
               properties: {
                 type: {
                   type: "string",
-                  enum: ["text", "regex", "glob", "fuzzy", "git", "symbol", "related", "impact", "map"],
+                  enum: ["text", "regex", "glob", "fuzzy", "git", "symbol", "related"],
                 },
                 pattern: { type: "string" },
                 path: { type: "string" },

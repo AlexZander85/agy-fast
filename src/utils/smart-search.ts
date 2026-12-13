@@ -10,7 +10,6 @@ import {
   extractModuleImportRefs,
   getOrBuildWorkspaceImportGraph,
   getReverseAliasSpecifiers,
-  getWarmWorkspaceImportGraph,
   getWorkspaceModuleResolver,
   isInsideDir,
   resolveModuleSpecifier,
@@ -569,7 +568,16 @@ async function findDirectReverseImporters(params: {
     barrels: Set<string>;
   }): { direct: string[]; candidateBarrels: string[] } => {
     const incoming = graph.inEdges.get(relTarget) ?? [];
-    const direct = [...new Set(incoming.filter((f) => f !== relTarget && !isProseDocFile(f)))].sort();
+    const direct = [
+      ...new Set(
+        incoming.filter(
+          (f) =>
+            f !== relTarget &&
+            !isProseDocFile(f) &&
+            isInsideDir(searchRoot, path.resolve(cwd, f)),
+        ),
+      ),
+    ].sort();
     const verifiedBarrels = direct.filter((f) => graph.barrels.has(f));
     const indexBarrels = direct.filter((f) => {
       if (graph.barrels.has(f)) return false;
@@ -579,28 +587,39 @@ async function findDirectReverseImporters(params: {
     return { direct, candidateBarrels: [...verifiedBarrels, ...indexBarrels] };
   };
 
-  const warmGraph = getWarmWorkspaceImportGraph(cwd, searchRoot);
-  if (warmGraph && !warmGraph.truncated && !warmGraph.timedOut) {
-    const fromWarm = extractFromGraph(warmGraph);
-    if (fromWarm.direct.length > 0) return fromWarm;
-  }
-
   const stem = path.posix.basename(relTarget, path.posix.extname(relTarget));
   const parent = path.posix.basename(path.posix.dirname(relTarget));
   const isIndexFile = stem === "index" || stem === "__init__";
   const aliasSpecs = getReverseAliasSpecifiers(relTarget, resolver);
   const stemNeedle = isIndexFile
-    ? parent && parent !== "." && (!GENERIC_CONTAINER_DIRS.has(parent.toLowerCase()) || aliasSpecs.length === 0)
+    ? parent && parent !== "."
       ? parent
-      : ""
+      : stem
     : stem;
 
   const needles = new Set<string>();
-  if (stemNeedle) needles.add(stemNeedle);
+  const localIndexNeedles = new Set<string>();
+  if (isIndexFile) {
+    if (parent && parent !== "." && !GENERIC_CONTAINER_DIRS.has(parent.toLowerCase())) {
+      needles.add(parent);
+    } else if (parent && parent !== ".") {
+      // Generic container (e.g. `packages/core/src/index.ts`): probe relative `./index` and `../src`
+      // strictly inside the owning package/parent scope so global `src` noise does not blow up scan caps.
+      localIndexNeedles.add("index");
+      localIndexNeedles.add(parent);
+    } else {
+      // Root `index.ts`: search for explicit `index` relative imports.
+      needles.add("index");
+    }
+  } else if (stemNeedle) {
+    needles.add(stemNeedle);
+  }
   for (const spec of aliasSpecs.slice(0, 6)) {
     needles.add(spec);
   }
-  if (needles.size === 0) return { direct: [], candidateBarrels: [] };
+  if (needles.size === 0 && localIndexNeedles.size === 0) {
+    return { direct: [], candidateBarrels: [] };
+  }
 
   const targetExt = path.posix.extname(relTarget).toLowerCase();
   const isQuotedImportTarget =
@@ -612,26 +631,58 @@ async function findDirectReverseImporters(params: {
     targetExt === ".svelte" ||
     targetExt === ".astro";
 
-  let searchBatches: Array<{ files: SmartFileMatches[] }>;
+  // Linear-time quoted-specifier regex (no leading `[^\n]*`, avoiding O(N^2) backtracking in Node fallback).
+  const buildQuotedImportRegex = (terms: Iterable<string>): string => {
+    const alt = [...terms].map(escapeRegExp).join("|");
+    return `['"][^'"\\n]{0,200}(?:${alt})[^'"\\n]{0,80}['"]`;
+  };
+
+  const searchBatches: Array<{ files: SmartFileMatches[] }> = [];
   let totalRawMatchLines = 0;
-  if (isQuotedImportTarget && searchRegex) {
-    const alt = [...needles].map(escapeRegExp).join("|");
-    const importLinePattern = `(?:(?:from|import|require|export)\\b|@import)[^\\n]*['"][^'"]*(?:${alt})[^'"]*['"]`;
-    const files = await searchRegex(importLinePattern, searchRoot, 200).catch(
-      () => [] as SmartFileMatches[],
-    );
-    for (const fm of files) {
-      for (const l of fm.lines) if (l.isMatch) totalRawMatchLines += 1;
+  if (needles.size > 0) {
+    if (isQuotedImportTarget && searchRegex) {
+      const files = await searchRegex(buildQuotedImportRegex(needles), searchRoot, 200).catch(
+        () => [] as SmartFileMatches[],
+      );
+      for (const fm of files) {
+        for (const l of fm.lines) if (l.isMatch) totalRawMatchLines += 1;
+      }
+      searchBatches.push({ files });
+    } else {
+      const batches = await Promise.all(
+        [...needles].map((needle) =>
+          searchText(needle, searchRoot, 200)
+            .then((files) => ({ files }))
+            .catch(() => ({ files: [] as SmartFileMatches[] })),
+        ),
+      );
+      searchBatches.push(...batches);
     }
-    searchBatches = [{ files }];
-  } else {
-    searchBatches = await Promise.all(
-      [...needles].map((needle) =>
-        searchText(needle, searchRoot, 200)
-          .then((files) => ({ files }))
-          .catch(() => ({ files: [] as SmartFileMatches[] })),
-      ),
-    );
+  }
+
+  // Also scan locally inside the owning package/parent for relative `./index` / `../src` imports
+  // when `packages/core/src/index.ts` also has a workspace package alias.
+  if (localIndexNeedles.size > 0 && isQuotedImportTarget) {
+    const localScopeDir = path.dirname(path.dirname(targetAbs));
+    const scopedLocalRoot =
+      isInsideDir(searchRoot, localScopeDir) ? localScopeDir : searchRoot;
+    if (searchRegex) {
+      const files = await searchRegex(
+        buildQuotedImportRegex(localIndexNeedles),
+        scopedLocalRoot,
+        200,
+      ).catch(() => [] as SmartFileMatches[]);
+      searchBatches.push({ files });
+    } else {
+      const batches = await Promise.all(
+        [...localIndexNeedles].map((needle) =>
+          searchText(needle, scopedLocalRoot, 200)
+            .then((files) => ({ files }))
+            .catch(() => ({ files: [] as SmartFileMatches[] })),
+        ),
+      );
+      searchBatches.push(...batches);
+    }
   }
 
   if (isQuotedImportTarget && totalRawMatchLines >= 180) {
@@ -725,8 +776,26 @@ async function findDirectReverseImporters(params: {
           if (REEXPORT_LINE_RE.test(t)) sawReExport = true;
           continue;
         }
-        if (!isJsTs && segRe && quotedSpecs.some((q) => !q.startsWith(".") && segRe.test(q))) {
+        // Preserve fallback matching for non-root JS/TS aliases (Vite `@/`, SvelteKit `$lib/`,
+        // package-local `apps/*/tsconfig.json`) when the specifier does not belong to a different
+        // known workspace package and cleanly matches the target's non-generic stem.
+        const isDifferentKnownPkg = (sp: string): boolean =>
+          resolver.packageNamesLongestFirst.some(
+            (pkgName) =>
+              (sp === pkgName || sp.startsWith(`${pkgName}/`)) &&
+              !isInsideDir(resolver.packages.get(pkgName)!.dirAbs, targetAbs),
+          );
+        const allowAliasSegFallback =
+          !isIndexFile || (Boolean(parent) && parent !== "." && !GENERIC_CONTAINER_DIRS.has(parent.toLowerCase()));
+        if (
+          segRe &&
+          allowAliasSegFallback &&
+          quotedSpecs.some(
+            (q) => !q.startsWith(".") && !isDifferentKnownPkg(q) && segRe.test(q),
+          )
+        ) {
           matchedImporter = true;
+          if (REEXPORT_LINE_RE.test(t)) sawReExport = true;
         }
         continue;
       }

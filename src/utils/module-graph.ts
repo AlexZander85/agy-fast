@@ -91,12 +91,12 @@ const REGEX_PREV_KEYWORDS = new Set([
 ]);
 
 const EXPORT_CONDITION_ORDER = [
+  "source",
+  "development",
+  "types",
   "import",
   "module",
   "default",
-  "development",
-  "source",
-  "types",
   "require",
   "node",
   "browser",
@@ -104,12 +104,16 @@ const EXPORT_CONDITION_ORDER = [
 
 const RESOLVER_CACHE_TTL_MS = 10_000;
 const RESOLVER_CACHE_MAX = 8;
+const MAX_FILE_EXISTS_CACHE_ENTRIES = 20_000;
 const IMPORT_HEADER_CACHE_MAX = 8_000;
 const IMPORT_GRAPH_CACHE_TTL_MS = 10_000;
 const IMPORT_GRAPH_CACHE_MAX = 6;
 const HEADER_READ_BYTES = 4_096;
 const BARREL_HEADER_READ_BYTES = 16_384;
+const SFC_HEADER_READ_BYTES = 32_768;
 const MAX_WORKSPACE_PACKAGES = 128;
+const MAX_TSCONFIG_EXTENDS_DEPTH = 16;
+const MAX_CONFIG_FILE_BYTES = 512 * 1024;
 
 export interface ParsedImportRef {
   spec: string;
@@ -123,6 +127,9 @@ export interface WorkspaceExportMapping {
   prefix: string;
   suffix: string;
   hasWildcard: boolean;
+  /** Ordered target templates by `EXPORT_CONDITION_ORDER` so missing `dist/` falls back to `src/`. */
+  targetTemplates: string[];
+  /** Primary target template (first candidate) for convenience/backwards compatibility. */
   targetTemplate: string;
   targetPrefix: string;
   targetSuffix: string;
@@ -146,6 +153,7 @@ export interface TsPathMapping {
 
 export interface WorkspaceModuleResolver {
   cwd: string;
+  realCwd: string;
   createdAtMs: number;
   baseUrls: string[];
   tsPaths: TsPathMapping[];
@@ -158,14 +166,19 @@ export interface WorkspaceModuleResolver {
 
 interface CachedImportHeader {
   mtimeMs: number;
+  ctimeMs: number;
   size: number;
+  ino: number;
+  dev: number;
   refs: ParsedImportRef[];
   isBarrel: boolean;
 }
 
 export interface WorkspaceImportGraph {
   cwd: string;
+  realCwd: string;
   searchRoot: string;
+  realSearchRoot: string;
   createdAtMs: number;
   files: string[];
   outEdges: Map<string, string[]>;
@@ -178,10 +191,25 @@ export interface WorkspaceImportGraph {
 const resolverCache = new Map<string, WorkspaceModuleResolver>();
 const importHeaderCache = new Map<string, CachedImportHeader>();
 const importGraphCache = new Map<string, WorkspaceImportGraph>();
+let moduleGraphGeneration = 0;
 
 function normKey(p: string): string {
   const resolved = path.resolve(p);
   return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+function normInvalidationKey(p: string): string {
+  const resolved = path.resolve(p);
+  return process.platform === "win32" || process.platform === "darwin"
+    ? resolved.toLowerCase()
+    : resolved;
+}
+
+function isPathUnderRoot(normTarget: string, normRoot: string): boolean {
+  return (
+    normTarget === normRoot ||
+    normTarget.startsWith(normRoot.endsWith(path.sep) ? normRoot : `${normRoot}${path.sep}`)
+  );
 }
 
 export function isInsideDir(root: string, cand: string): boolean {
@@ -189,7 +217,20 @@ export function isInsideDir(root: string, cand: string): boolean {
   return rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
 }
 
-export function invalidateModuleGraphCaches(writtenAbsPath?: string): void {
+function isModuleConfigBasename(baseLower: string): boolean {
+  return (
+    baseLower === "package.json" ||
+    baseLower === "pnpm-workspace.yaml" ||
+    /^tsconfig(?:\.[^.]+)?\.json$/.test(baseLower) ||
+    /^jsconfig(?:\.[^.]+)?\.json$/.test(baseLower)
+  );
+}
+
+export function invalidateModuleGraphCaches(
+  writtenAbsPath?: string,
+  createdAny = false,
+): void {
+  moduleGraphGeneration++;
   if (!writtenAbsPath) {
     resolverCache.clear();
     importHeaderCache.clear();
@@ -198,18 +239,40 @@ export function invalidateModuleGraphCaches(writtenAbsPath?: string): void {
   }
   const key = normKey(writtenAbsPath);
   importHeaderCache.delete(key);
-  const base = path.basename(writtenAbsPath).toLowerCase();
-  const isConfigFile =
-    base === "package.json" ||
-    base === "tsconfig.json" ||
-    base === "tsconfig.base.json" ||
-    base === "jsconfig.json" ||
-    base === "pnpm-workspace.yaml";
-  if (isConfigFile) {
-    resolverCache.clear();
+  if (process.platform === "darwin") {
+    const lower = key.toLowerCase();
+    for (const cachedKey of importHeaderCache.keys()) {
+      if (cachedKey.toLowerCase() === lower) {
+        importHeaderCache.delete(cachedKey);
+      }
+    }
   }
+
+  const normTarget = normInvalidationKey(writtenAbsPath);
+  const baseLower = path.basename(writtenAbsPath).toLowerCase();
+  const isConfigFile = isModuleConfigBasename(baseLower);
+
+  for (const [resKey, res] of resolverCache.entries()) {
+    const matchesRoot =
+      isPathUnderRoot(normTarget, normInvalidationKey(res.cwd)) ||
+      isPathUnderRoot(normTarget, normInvalidationKey(res.realCwd));
+    if (!matchesRoot) continue;
+    if (isConfigFile) {
+      resolverCache.delete(resKey);
+    } else if (createdAny) {
+      res.fileExistsCache.clear();
+    } else {
+      res.fileExistsCache.delete(key);
+    }
+  }
+
   for (const [graphKey, g] of importGraphCache.entries()) {
-    if (isInsideDir(g.cwd, writtenAbsPath) || isInsideDir(g.searchRoot, writtenAbsPath)) {
+    if (
+      isPathUnderRoot(normTarget, normInvalidationKey(g.cwd)) ||
+      isPathUnderRoot(normTarget, normInvalidationKey(g.realCwd)) ||
+      isPathUnderRoot(normTarget, normInvalidationKey(g.searchRoot)) ||
+      isPathUnderRoot(normTarget, normInvalidationKey(g.realSearchRoot))
+    ) {
       importGraphCache.delete(graphKey);
     }
   }
@@ -404,15 +467,56 @@ export function stripCommentsPreservingStrings(
 
 export function parseJsonc(raw: string): Record<string, unknown> | null {
   try {
-    const clean = stripCommentsPreservingStrings(raw.replace(/^\uFEFF/, ""), false).replace(
-      /,(\s*[}\]])/g,
-      "$1",
+    const noComments = stripCommentsPreservingStrings(
+      raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw,
+      false,
     );
+    // String-aware trailing comma removal so `,}` / `,]` inside string literals stay intact.
+    let clean = "";
+    for (let i = 0; i < noComments.length; ) {
+      const ch = noComments[i]!;
+      if (ch === '"') {
+        clean += ch;
+        i += 1;
+        while (i < noComments.length) {
+          const c = noComments[i]!;
+          if (c === "\\" && i + 1 < noComments.length) {
+            clean += c + noComments[i + 1]!;
+            i += 2;
+            continue;
+          }
+          clean += c;
+          i += 1;
+          if (c === '"' || c === "\n") break;
+        }
+        continue;
+      }
+      if (ch === ",") {
+        let j = i + 1;
+        while (j < noComments.length && /\s/.test(noComments[j]!)) j += 1;
+        if (noComments[j] === "}" || noComments[j] === "]") {
+          i += 1;
+          continue;
+        }
+      }
+      clean += ch;
+      i += 1;
+    }
     const parsed = JSON.parse(clean);
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
       return parsed as Record<string, unknown>;
     }
     return null;
+  } catch {
+    return null;
+  }
+}
+
+async function readBoundedConfigFile(absPath: string): Promise<string | null> {
+  try {
+    const st = await fs.stat(absPath);
+    if (!st.isFile() || st.size > MAX_CONFIG_FILE_BYTES) return null;
+    return await fs.readFile(absPath, "utf8");
   } catch {
     return null;
   }
@@ -429,6 +533,10 @@ async function cachedIsRegFile(
     (s) => s.isFile(),
     () => false,
   );
+  if (cache.size >= MAX_FILE_EXISTS_CACHE_ENTRIES) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
   cache.set(k, ok);
   return ok;
 }
@@ -469,32 +577,41 @@ async function resolveFileFromBase(
   return null;
 }
 
-function unwrapExportTarget(val: unknown): string | null {
-  if (typeof val === "string") {
-    const trimmed = val.trim();
-    return trimmed ? trimmed : null;
-  }
-  if (Array.isArray(val)) {
-    for (const item of val) {
-      const found = unwrapExportTarget(item);
-      if (found) return found;
+function unwrapExportTargets(val: unknown): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const add = (s: string) => {
+    const t = s.trim();
+    if (t && !seen.has(t)) {
+      seen.add(t);
+      out.push(t);
     }
-    return null;
-  }
-  if (val && typeof val === "object") {
-    const obj = val as Record<string, unknown>;
-    for (const cond of EXPORT_CONDITION_ORDER) {
-      if (Object.hasOwn(obj, cond)) {
-        const found = unwrapExportTarget(obj[cond]);
-        if (found) return found;
+  };
+  const visit = (v: unknown) => {
+    if (typeof v === "string") {
+      add(v);
+      return;
+    }
+    if (Array.isArray(v)) {
+      for (const item of v) visit(item);
+      return;
+    }
+    if (v && typeof v === "object") {
+      const obj = v as Record<string, unknown>;
+      for (const cond of EXPORT_CONDITION_ORDER) {
+        if (Object.hasOwn(obj, cond)) {
+          visit(obj[cond]);
+        }
+      }
+      for (const [k, child] of Object.entries(obj)) {
+        if (!EXPORT_CONDITION_ORDER.includes(k)) {
+          visit(child);
+        }
       }
     }
-    for (const v of Object.values(obj)) {
-      const found = unwrapExportTarget(v);
-      if (found) return found;
-    }
-  }
-  return null;
+  };
+  visit(val);
+  return out;
 }
 
 function parseWildcardPattern(raw: string): {
@@ -515,9 +632,7 @@ function parseWildcardPattern(raw: string): {
 
 async function readWorkspaceGlobs(cwd: string): Promise<string[]> {
   const patterns: string[] = [];
-  const rootPkgRaw = await fs
-    .readFile(path.join(cwd, "package.json"), "utf8")
-    .catch(() => null);
+  const rootPkgRaw = await readBoundedConfigFile(path.join(cwd, "package.json"));
   if (rootPkgRaw) {
     const pkg = parseJsonc(rootPkgRaw);
     const ws = pkg?.workspaces;
@@ -536,27 +651,36 @@ async function readWorkspaceGlobs(cwd: string): Promise<string[]> {
     }
   }
 
-  const pnpmWsRaw = await fs
-    .readFile(path.join(cwd, "pnpm-workspace.yaml"), "utf8")
-    .catch(() => null);
+  const pnpmWsRaw = await readBoundedConfigFile(path.join(cwd, "pnpm-workspace.yaml"));
   if (pnpmWsRaw) {
+    const cleanYaml = pnpmWsRaw.charCodeAt(0) === 0xfeff ? pnpmWsRaw.slice(1) : pnpmWsRaw;
     let inPackages = false;
-    for (const rawLine of pnpmWsRaw.split(/\r?\n/)) {
+    for (const rawLine of cleanYaml.split(/\r?\n/)) {
       const line = rawLine.replace(/#.*$/, "");
-      if (/^\s*packages\s*:/.test(line)) {
+      if (!inPackages) {
+        const topMatch = /^packages\s*:(.*)$/.exec(line);
+        if (!topMatch) continue;
+        const inline = (topMatch[1] ?? "").trim();
+        if (inline.startsWith("[")) {
+          const closeIdx = inline.indexOf("]");
+          const inner = closeIdx === -1 ? inline.slice(1) : inline.slice(1, closeIdx);
+          for (const part of inner.split(",")) {
+            const unq = part.trim().replace(/^(['"])(.*)\1$/, "$2").trim();
+            if (unq && !unq.startsWith("!")) patterns.push(unq);
+          }
+          break;
+        }
         inPackages = true;
         continue;
       }
-      if (inPackages) {
-        if (/^\S/.test(line) && line.trim().length > 0) {
-          inPackages = false;
-          continue;
-        }
-        const m = /^\s*-\s*['"]?([^'"]+)['"]?\s*$/.exec(line);
-        if (m && m[1] && !m[1].startsWith("!")) {
-          patterns.push(m[1].trim());
-        }
+      if (!line.trim()) continue;
+      const m = /^\s*-\s+(.+)$/.exec(line);
+      if (m?.[1]) {
+        const unq = m[1].trim().replace(/^(['"])(.*)\1$/, "$2").trim();
+        if (unq && !unq.startsWith("!")) patterns.push(unq);
+        continue;
       }
+      if (/^\S/.test(line)) break;
     }
   }
 
@@ -570,8 +694,12 @@ async function expandWorkspacePackageDirs(
   const dirs = new Set<string>();
   for (const rawPat of patterns) {
     if (dirs.size >= MAX_WORKSPACE_PACKAGES) break;
-    const clean = rawPat.replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/+$/, "");
-    if (!clean) continue;
+    let clean = rawPat.trim().replace(/\\/g, "/");
+    if (!clean || clean.startsWith("/") || /^[A-Za-z]:/.test(clean)) continue;
+    while (clean.startsWith("./")) clean = clean.slice(2);
+    clean = clean.replace(/\/+$/, "");
+    if (!clean || clean === "." || clean === "..") continue;
+    if (clean.split("/").some((seg) => !seg || seg === "." || seg === "..")) continue;
     if (!clean.includes("*")) {
       const abs = path.resolve(cwd, clean);
       if (isInsideDir(cwd, abs)) dirs.add(abs);
@@ -597,24 +725,36 @@ async function expandWorkspacePackageDirs(
 
 async function loadTsConfigPaths(
   cwd: string,
+  realCwd: string,
   configRel: string,
   visited = new Set<string>(),
+  depth = 0,
 ): Promise<{ baseUrls: string[]; tsPaths: TsPathMapping[] }> {
-  const abs = path.resolve(cwd, configRel);
-  const k = normKey(abs);
-  if (visited.has(k) || !isInsideDir(cwd, abs)) {
+  if (depth > MAX_TSCONFIG_EXTENDS_DEPTH) {
     return { baseUrls: [], tsPaths: [] };
   }
-  visited.add(k);
+  const abs = path.resolve(cwd, configRel);
+  if (!isInsideDir(cwd, abs)) {
+    return { baseUrls: [], tsPaths: [] };
+  }
+  const realAbs = await fs.realpath(abs).catch(() => null);
+  if (!realAbs || !isInsideDir(realCwd, realAbs)) {
+    return { baseUrls: [], tsPaths: [] };
+  }
+  const canonicalKey = normKey(realAbs);
+  if (visited.has(canonicalKey)) {
+    return { baseUrls: [], tsPaths: [] };
+  }
+  visited.add(canonicalKey);
 
-  const raw = await fs.readFile(abs, "utf8").catch(() => null);
+  const raw = await readBoundedConfigFile(realAbs);
   if (!raw) return { baseUrls: [], tsPaths: [] };
   const parsed = parseJsonc(raw);
   if (!parsed) return { baseUrls: [], tsPaths: [] };
 
   const baseUrls: string[] = [];
   const tsPaths: TsPathMapping[] = [];
-  const configDir = path.dirname(abs);
+  const configDir = path.dirname(realAbs);
 
   const co =
     parsed.compilerOptions && typeof parsed.compilerOptions === "object"
@@ -623,9 +763,18 @@ async function loadTsConfigPaths(
 
   const baseUrlRaw = typeof co?.baseUrl === "string" ? co.baseUrl.trim() : "";
   const effectiveBaseDir = baseUrlRaw ? path.resolve(configDir, baseUrlRaw) : configDir;
-  if (baseUrlRaw && isInsideDir(cwd, effectiveBaseDir)) {
-    baseUrls.push(effectiveBaseDir);
+  if (baseUrlRaw && isInsideDir(realCwd, effectiveBaseDir)) {
+    const relFromReal = path.relative(realCwd, effectiveBaseDir);
+    const mappedBase = path.resolve(cwd, relFromReal);
+    if (isInsideDir(cwd, mappedBase)) baseUrls.push(mappedBase);
   }
+
+  const effectivePathBase = (() => {
+    if (!isInsideDir(realCwd, effectiveBaseDir)) return cwd;
+    const relFromReal = path.relative(realCwd, effectiveBaseDir);
+    const mapped = path.resolve(cwd, relFromReal);
+    return isInsideDir(cwd, mapped) ? mapped : cwd;
+  })();
 
   if (co?.paths && typeof co.paths === "object" && !Array.isArray(co.paths)) {
     for (const [pattern, rawTargets] of Object.entries(
@@ -642,16 +791,24 @@ async function loadTsConfigPaths(
         suffix: wc.suffix,
         hasWildcard: wc.hasWildcard,
         targets,
-        baseDirAbs: effectiveBaseDir,
+        baseDirAbs: effectivePathBase,
       });
     }
   }
 
-  if (typeof parsed.extends === "string" && parsed.extends.startsWith(".")) {
-    const parentAbs = path.resolve(configDir, parsed.extends);
+  const extendsList: string[] =
+    typeof parsed.extends === "string"
+      ? [parsed.extends]
+      : Array.isArray(parsed.extends)
+        ? parsed.extends.filter((x): x is string => typeof x === "string")
+        : [];
+  for (const extSpec of extendsList) {
+    if (!extSpec.startsWith(".")) continue;
+    const parentAbs = path.resolve(configDir, extSpec);
     const parentCand = parentAbs.endsWith(".json") ? parentAbs : `${parentAbs}.json`;
-    if (isInsideDir(cwd, parentCand)) {
-      const inherited = await loadTsConfigPaths(cwd, path.relative(cwd, parentCand), visited);
+    if (isInsideDir(realCwd, parentCand)) {
+      const parentRel = path.relative(realCwd, parentCand);
+      const inherited = await loadTsConfigPaths(cwd, realCwd, parentRel, visited, depth + 1);
       baseUrls.push(...inherited.baseUrls);
       tsPaths.push(...inherited.tsPaths);
     }
@@ -683,15 +840,17 @@ export async function getWorkspaceModuleResolver(
     return cached;
   }
 
+  const startGen = moduleGraphGeneration;
+  const realCwd = await fs.realpath(resolvedCwd).catch(() => resolvedCwd);
   const existsCache = new Map<string, boolean>();
   const packages = new Map<string, WorkspacePackageInfo>();
   const fileToSpecifiers = new Map<string, string[]>();
 
   const [wsPatterns, ts1, ts2, js1] = await Promise.all([
     readWorkspaceGlobs(resolvedCwd),
-    loadTsConfigPaths(resolvedCwd, "tsconfig.json"),
-    loadTsConfigPaths(resolvedCwd, "tsconfig.base.json"),
-    loadTsConfigPaths(resolvedCwd, "jsconfig.json"),
+    loadTsConfigPaths(resolvedCwd, realCwd, "tsconfig.json"),
+    loadTsConfigPaths(resolvedCwd, realCwd, "tsconfig.base.json"),
+    loadTsConfigPaths(resolvedCwd, realCwd, "jsconfig.json"),
   ]);
 
   const baseUrls = [...new Set([...ts1.baseUrls, ...ts2.baseUrls, ...js1.baseUrls])];
@@ -742,6 +901,7 @@ export async function getWorkspaceModuleResolver(
             prefix: ".",
             suffix: "",
             hasWildcard: false,
+            targetTemplates: [cleanTarget],
             targetTemplate: cleanTarget,
             targetPrefix: cleanTarget,
             targetSuffix: "",
@@ -752,30 +912,33 @@ export async function getWorkspaceModuleResolver(
         const keys = Object.keys(expObj);
         const hasSubpathKeys = keys.some((k) => k === "." || k.startsWith("./"));
         if (!hasSubpathKeys) {
-          const single = unwrapExportTarget(expObj);
-          if (single) {
+          const targets = unwrapExportTargets(expObj);
+          if (targets.length > 0) {
             exportsList.push({
               subpath: ".",
               prefix: ".",
               suffix: "",
               hasWildcard: false,
-              targetTemplate: single,
-              targetPrefix: single,
+              targetTemplates: targets,
+              targetTemplate: targets[0]!,
+              targetPrefix: targets[0]!,
               targetSuffix: "",
             });
           }
         } else {
           for (const [subpath, rawVal] of Object.entries(expObj)) {
-            const target = unwrapExportTarget(rawVal);
-            if (!target) continue;
+            const targets = unwrapExportTargets(rawVal);
+            if (targets.length === 0) continue;
+            const primary = targets[0]!;
             const subWc = parseWildcardPattern(subpath);
-            const tgtWc = parseWildcardPattern(target);
+            const tgtWc = parseWildcardPattern(primary);
             exportsList.push({
               subpath,
               prefix: subWc.prefix,
               suffix: subWc.suffix,
               hasWildcard: subWc.hasWildcard && tgtWc.hasWildcard,
-              targetTemplate: target,
+              targetTemplates: targets,
+              targetTemplate: primary,
               targetPrefix: tgtWc.prefix,
               targetSuffix: tgtWc.suffix,
             });
@@ -783,21 +946,24 @@ export async function getWorkspaceModuleResolver(
         }
       }
 
-      // Resolve exact export targets for reverse lookup
+      // Resolve exact export targets for reverse lookup (trying ordered conditions until one exists on disk)
       for (const exp of exportsList) {
         if (exp.hasWildcard) continue;
-        const resolved = await resolveFileFromBase(
-          path.resolve(dirAbs, exp.targetTemplate),
-          resolvedCwd,
-          existsCache,
-        );
-        if (resolved) {
-          const relPosix = toPosixPath(path.relative(resolvedCwd, resolved));
-          const fullSpec =
-            exp.subpath === "."
-              ? name
-              : `${name}/${exp.subpath.replace(/^\.\//, "")}`;
-          addFileSpecifier(fileToSpecifiers, relPosix, fullSpec);
+        for (const tpl of exp.targetTemplates) {
+          const resolved = await resolveFileFromBase(
+            path.resolve(dirAbs, tpl),
+            resolvedCwd,
+            existsCache,
+          );
+          if (resolved) {
+            const relPosix = toPosixPath(path.relative(resolvedCwd, resolved));
+            const fullSpec =
+              exp.subpath === "."
+                ? name
+                : `${name}/${exp.subpath.replace(/^\.\//, "")}`;
+            addFileSpecifier(fileToSpecifiers, relPosix, fullSpec);
+            break;
+          }
         }
       }
 
@@ -842,6 +1008,7 @@ export async function getWorkspaceModuleResolver(
 
   const resolver: WorkspaceModuleResolver = {
     cwd: resolvedCwd,
+    realCwd,
     createdAtMs: Date.now(),
     baseUrls,
     tsPaths,
@@ -851,11 +1018,13 @@ export async function getWorkspaceModuleResolver(
     fileExistsCache: existsCache,
   };
 
-  if (resolverCache.size >= RESOLVER_CACHE_MAX) {
-    const oldest = resolverCache.keys().next().value;
-    if (oldest !== undefined) resolverCache.delete(oldest);
+  if (startGen === moduleGraphGeneration) {
+    if (resolverCache.size >= RESOLVER_CACHE_MAX) {
+      const oldest = resolverCache.keys().next().value;
+      if (oldest !== undefined) resolverCache.delete(oldest);
+    }
+    resolverCache.set(cacheKey, resolver);
   }
-  resolverCache.set(cacheKey, resolver);
   return resolver;
 }
 
@@ -1008,17 +1177,19 @@ export async function resolveModuleSpecifier(
     const pkg = resolver.packages.get(pkgName)!;
     const subpath = cleaned === pkgName ? "." : `./${cleaned.slice(pkgName.length + 1)}`;
 
-    // 2a. Exact export match
+    // 2a. Exact export match (try ordered condition targets until one exists on disk)
     for (const exp of pkg.exports) {
       if (!exp.hasWildcard && exp.subpath === subpath) {
-        const hit = await resolveFileFromBase(
-          path.resolve(pkg.dirAbs, exp.targetTemplate),
-          resolver.cwd,
-          resolver.fileExistsCache,
-          knownPosixFiles,
-          knownCoversRoot,
-        );
-        if (hit) return hit;
+        for (const tpl of exp.targetTemplates) {
+          const hit = await resolveFileFromBase(
+            path.resolve(pkg.dirAbs, tpl),
+            resolver.cwd,
+            resolver.fileExistsCache,
+            knownPosixFiles,
+            knownCoversRoot,
+          );
+          if (hit) return hit;
+        }
       }
     }
 
@@ -1034,15 +1205,19 @@ export async function resolveModuleSpecifier(
           exp.prefix.length,
           exp.suffix.length > 0 ? subpath.length - exp.suffix.length : undefined,
         );
-        const mapped = `${exp.targetPrefix}${captured}${exp.targetSuffix}`;
-        const hit = await resolveFileFromBase(
-          path.resolve(pkg.dirAbs, mapped),
-          resolver.cwd,
-          resolver.fileExistsCache,
-          knownPosixFiles,
-          knownCoversRoot,
-        );
-        if (hit) return hit;
+        for (const tpl of exp.targetTemplates) {
+          const wc = parseWildcardPattern(tpl);
+          if (!wc.hasWildcard) continue;
+          const mapped = `${wc.prefix}${captured}${wc.suffix}`;
+          const hit = await resolveFileFromBase(
+            path.resolve(pkg.dirAbs, mapped),
+            resolver.cwd,
+            resolver.fileExistsCache,
+            knownPosixFiles,
+            knownCoversRoot,
+          );
+          if (hit) return hit;
+        }
       }
     }
 
@@ -1270,7 +1445,13 @@ export function extractLocalAliasesForSymbols(
 
 async function readHeaderText(absPath: string, size: number): Promise<string | null> {
   const base = path.basename(absPath).toLowerCase();
-  const limit = base.startsWith("index.") ? BARREL_HEADER_READ_BYTES : HEADER_READ_BYTES;
+  const ext = path.extname(base);
+  const limit =
+    ext === ".vue" || ext === ".svelte" || ext === ".astro"
+      ? SFC_HEADER_READ_BYTES
+      : base.startsWith("index.")
+        ? BARREL_HEADER_READ_BYTES
+        : HEADER_READ_BYTES;
   const bytesToRead = Math.min(size, limit);
   if (bytesToRead <= 0) return "";
   let fh: fs.FileHandle | null = null;
@@ -1295,8 +1476,17 @@ async function getCachedFileImportHeader(
   const st = await fs.stat(absPath).catch(() => null);
   if (!st || !st.isFile()) return null;
 
+  const ino = typeof st.ino === "number" ? st.ino : 0;
+  const dev = typeof st.dev === "number" ? st.dev : 0;
   const existing = importHeaderCache.get(key);
-  if (existing && existing.mtimeMs === st.mtimeMs && existing.size === st.size) {
+  if (
+    existing &&
+    existing.mtimeMs === st.mtimeMs &&
+    existing.ctimeMs === st.ctimeMs &&
+    existing.size === st.size &&
+    (existing.ino === 0 || existing.ino === ino) &&
+    (existing.dev === 0 || existing.dev === dev)
+  ) {
     importHeaderCache.delete(key);
     importHeaderCache.set(key, existing);
     return existing;
@@ -1313,7 +1503,10 @@ async function getCachedFileImportHeader(
 
   const entry: CachedImportHeader = {
     mtimeMs: st.mtimeMs,
+    ctimeMs: st.ctimeMs,
     size: st.size,
+    ino,
+    dev,
     refs,
     isBarrel,
   };
@@ -1350,11 +1543,12 @@ export async function getOrBuildWorkspaceImportGraph(
     return cached;
   }
 
+  const startGen = moduleGraphGeneration;
   const timeoutMs = Math.max(300, options.timeoutMs ?? 5_500);
   const deadline = Date.now() + timeoutMs;
   const maxFiles = Math.min(options.maxFiles ?? 25_000, 30_000);
 
-  const [resolver, walked] = await Promise.all([
+  const [resolver, walked, realSearchRoot] = await Promise.all([
     getWorkspaceModuleResolver(resolvedCwd),
     walkFiles(resolvedRoot, {
       maxFiles,
@@ -1362,6 +1556,7 @@ export async function getOrBuildWorkspaceImportGraph(
       timeoutMs: Math.max(250, Math.floor(timeoutMs * 0.45)),
       dirCache: options.dirCache,
     }),
+    fs.realpath(resolvedRoot).catch(() => resolvedRoot),
   ]);
 
   const rootRelPrefix = toPosixPath(path.relative(resolvedCwd, resolvedRoot));
@@ -1440,7 +1635,9 @@ export async function getOrBuildWorkspaceImportGraph(
 
   const graph: WorkspaceImportGraph = {
     cwd: resolvedCwd,
+    realCwd: resolver.realCwd,
     searchRoot: resolvedRoot,
+    realSearchRoot,
     createdAtMs: Date.now(),
     files: codeFiles,
     outEdges,
@@ -1450,7 +1647,7 @@ export async function getOrBuildWorkspaceImportGraph(
     timedOut,
   };
 
-  if (!timedOut) {
+  if (!timedOut && startGen === moduleGraphGeneration) {
     if (importGraphCache.size >= IMPORT_GRAPH_CACHE_MAX) {
       const oldest = importGraphCache.keys().next().value;
       if (oldest !== undefined) importGraphCache.delete(oldest);
@@ -1458,129 +1655,4 @@ export async function getOrBuildWorkspaceImportGraph(
     importGraphCache.set(cacheKey, graph);
   }
   return graph;
-}
-
-/**
- * Returns the cached import graph if already warm in memory (0 disk I/O), or null.
- */
-export function getWarmWorkspaceImportGraph(
-  cwd: string,
-  searchRoot?: string,
-): WorkspaceImportGraph | null {
-  const resolvedCwd = path.resolve(cwd);
-  const targetRoot = searchRoot ? path.resolve(searchRoot) : resolvedCwd;
-  const direct = importGraphCache.get(`${normKey(resolvedCwd)}\0${normKey(targetRoot)}`);
-  if (direct && Date.now() - direct.createdAtMs <= IMPORT_GRAPH_CACHE_TTL_MS) {
-    return direct;
-  }
-  const full = importGraphCache.get(`${normKey(resolvedCwd)}\0${normKey(resolvedCwd)}`);
-  if (full && Date.now() - full.createdAtMs <= IMPORT_GRAPH_CACHE_TTL_MS) {
-    return full;
-  }
-  return null;
-}
-
-/**
- * Runs 20-iteration Personalized PageRank over the directed import graph (`u -> v` when `u` imports `v`),
- * ranking central modules and modules closely linked to optional `seeds`.
- */
-export function computeImportPageRank(
-  graph: WorkspaceImportGraph,
-  options: {
-    seeds?: ReadonlySet<string>;
-    iterations?: number;
-    damping?: number;
-    excludeTests?: boolean;
-    isTestFile?: (rel: string) => boolean;
-  } = {},
-): Map<string, number> {
-  const damping = options.damping ?? 0.85;
-  const iterations = options.iterations ?? 20;
-  const isTest = options.excludeTests && options.isTestFile ? options.isTestFile : null;
-
-  const nodeSet = new Set<string>();
-  for (const f of graph.files) {
-    if (isTest && isTest(f)) continue;
-    nodeSet.add(f);
-  }
-  for (const targets of graph.outEdges.values()) {
-    for (const t of targets) {
-      if (isTest && isTest(t)) continue;
-      nodeSet.add(t);
-    }
-  }
-  const nodes = [...nodeSet];
-  const n = nodes.length;
-  const scores = new Map<string, number>();
-  if (n === 0) return scores;
-
-  const nodeIndex = new Map<string, number>();
-  for (let i = 0; i < n; i++) nodeIndex.set(nodes[i]!, i);
-
-  // Build compact outgoing adjacency lists over active nodes
-  const outIdx: number[][] = new Array(n);
-  for (let i = 0; i < n; i++) {
-    const raw = graph.outEdges.get(nodes[i]!);
-    if (!raw || raw.length === 0) {
-      outIdx[i] = [];
-      continue;
-    }
-    const list: number[] = [];
-    for (const tgt of raw) {
-      const j = nodeIndex.get(tgt);
-      if (j !== undefined && j !== i) list.push(j);
-    }
-    outIdx[i] = list;
-  }
-
-  // Personalization vector
-  const personal = new Float64Array(n);
-  const validSeeds: number[] = [];
-  if (options.seeds && options.seeds.size > 0) {
-    for (const s of options.seeds) {
-      const idx = nodeIndex.get(s);
-      if (idx !== undefined) validSeeds.push(idx);
-    }
-  }
-  if (validSeeds.length > 0) {
-    const seedWeight = 0.8 / validSeeds.length;
-    const baseWeight = 0.2 / n;
-    for (let i = 0; i < n; i++) personal[i] = baseWeight;
-    for (const idx of validSeeds) personal[idx]! += seedWeight;
-  } else {
-    const u = 1 / n;
-    for (let i = 0; i < n; i++) personal[i] = u;
-  }
-
-  let rank = new Float64Array(n);
-  let next = new Float64Array(n);
-  for (let i = 0; i < n; i++) rank[i] = personal[i]!;
-
-  for (let iter = 0; iter < iterations; iter++) {
-    next.fill(0);
-    let danglingSum = 0;
-    for (let i = 0; i < n; i++) {
-      const outs = outIdx[i]!;
-      if (outs.length === 0) {
-        danglingSum += rank[i]!;
-      } else {
-        const share = (damping * rank[i]!) / outs.length;
-        for (let k = 0; k < outs.length; k++) {
-          next[outs[k]!]! += share;
-        }
-      }
-    }
-    const teleportBase = 1 - damping + damping * danglingSum;
-    for (let i = 0; i < n; i++) {
-      next[i]! += teleportBase * personal[i]!;
-    }
-    const tmp = rank;
-    rank = next;
-    next = tmp;
-  }
-
-  for (let i = 0; i < n; i++) {
-    scores.set(nodes[i]!, rank[i]!);
-  }
-  return scores;
 }

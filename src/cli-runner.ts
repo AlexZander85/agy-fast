@@ -68,8 +68,8 @@ export function formatCliUsage(): string {
     "Commands (aliases):",
     "  outline | quick_outline <file...> [--skeleton] [--mode outline|skeleton] [--cwd <dir>] [--max-chars <N>]",
     "  slice   | read_slices   <path:start-end | path::sym1,sym2...> [--outline <file>] [--symbol <path::sym>] [--cwd <dir>] (positional path:s-e, not --lineRanges)",
-    "  search  | batch_search  [--text <p>] [--regex <p>] [--symbol <id>] [--related <file>] [--impact <ref|file::sym>] [--map <focus|*>] [--glob <p>] [--fuzzy <p>] [--git <cmd>]",
-    "                          [--pattern|--query <p>] [--type text|regex|symbol|related|impact|map|glob|fuzzy|git]",
+    "  search  | batch_search  [--text <p>] [--regex <p>] [--symbol <id>] [--related <file>] [--glob <p>] [--fuzzy <p>] [--git <cmd>]",
+    "                          [--pattern|--query <p>] [--type text|regex|symbol|related|glob|fuzzy|git]",
     "                          [--path|--paths <dir>] [--file-type <t>] [--glob-filter <g>] [--enclosing]",
     "                          [--output-mode content|files_with_matches|count] [--sort-by path|mtime]",
     "                          [--context <0..20>] [--max-results <N>] [-i|--ignore-case] [--multiline]",
@@ -332,8 +332,6 @@ const SEARCH_QUERY_TYPES = new Set<SearchQuery["type"]>([
   "git",
   "symbol",
   "related",
-  "impact",
-  "map",
 ]);
 
 const BATCH_SEARCH_VALUE_LONG_FLAGS = new Set([
@@ -347,8 +345,6 @@ const BATCH_SEARCH_VALUE_LONG_FLAGS = new Set([
   "--regex",
   "--symbol",
   "--related",
-  "--impact",
-  "--map",
   "--glob",
   "--fuzzy",
   "--git",
@@ -469,7 +465,7 @@ function getMisusedFlagHint(tool: CliCanonicalTool, flag: string): string {
 
 const VALID_FLAGS_HINT: Record<CliCanonicalTool, string> = {
   batch_search:
-    "--cwd --text -t --regex -r --symbol -s --related --impact --map --glob -g --fuzzy -f --git --pattern --query -q --type --path --paths -p --file-type --glob-filter --output-mode --sort-by --context -C --max-results -i --ignore-case --multiline --enclosing --max-chars --json --json-b64 --file --from-file --stdin",
+    "--cwd --text -t --regex -r --symbol -s --related --glob -g --fuzzy -f --git --pattern --query -q --type --path --paths -p --file-type --glob-filter --output-mode --sort-by --context -C --max-results -i --ignore-case --multiline --enclosing --max-chars --json --json-b64 --file --from-file --stdin",
   quick_outline:
     "--cwd --skeleton --mode --max-chars --json --json-b64 --file --from-file --stdin",
   read_slices:
@@ -736,14 +732,6 @@ function parseToolFlags(tool: CliCanonicalTool, rawArgs: string[]): ParsedCliOpt
         pushScopedQuery({ type: "related", pattern: consumeSearchPattern("related") }, true);
         continue;
       }
-      if (arg === "--impact") {
-        pushScopedQuery({ type: "impact", pattern: consumeSearchPattern("impact") }, true);
-        continue;
-      }
-      if (arg === "--map") {
-        pushScopedQuery({ type: "map", pattern: consumeSearchPattern("map") }, true);
-        continue;
-      }
       if (arg === "--glob" || arg === "-g") {
         pushScopedQuery({ type: "glob", pattern: consumeSearchPattern("glob") }, true);
         continue;
@@ -760,7 +748,7 @@ function parseToolFlags(tool: CliCanonicalTool, rawArgs: string[]): ParsedCliOpt
         const rawType = consumeValue().trim().toLowerCase();
         if (!SEARCH_QUERY_TYPES.has(rawType as SearchQuery["type"])) {
           throw new Error(
-            `Invalid --type: ${rawType} (expected text, regex, symbol, related, impact, map, glob, fuzzy, or git)`,
+            `Invalid --type: ${rawType} (expected text, regex, symbol, related, glob, fuzzy, or git)`,
           );
         }
         pendingType = rawType as SearchQuery["type"];
@@ -1192,7 +1180,7 @@ export async function runAgyFastCli(
       ].map((q) => applySearchModifiers(q, opts.trailingSearchMods));
       if (queries.length === 0) {
         stderr.write(
-          "Error: 'search' requires at least one query (--text/--regex/--symbol/--related/--impact/--map/--glob/--fuzzy/--git/--pattern, --json, --file, or JSON on stdin).\n",
+          "Error: 'search' requires at least one query (--text/--regex/--symbol/--related/--glob/--fuzzy/--git/--pattern, --json, --file, or JSON on stdin).\n",
         );
         return 1;
       }

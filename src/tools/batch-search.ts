@@ -48,19 +48,9 @@ import {
   buildSymbolSection,
   runRelatedQuery,
 } from "../utils/smart-search.js";
-import { runImpactQuery, runMapQuery } from "../utils/impact-and-map.js";
 import { extractSymbols } from "./outliners/index.js";
 
-export type SearchQueryType =
-  | "text"
-  | "regex"
-  | "glob"
-  | "fuzzy"
-  | "git"
-  | "symbol"
-  | "related"
-  | "impact"
-  | "map";
+export type SearchQueryType = "text" | "regex" | "glob" | "fuzzy" | "git" | "symbol" | "related";
 
 export interface SearchQuery {
   type: SearchQueryType;
@@ -3391,54 +3381,6 @@ async function executeSingleQuery(
       return { header, text: related.text, customFit: related.customFit };
     }
 
-    if (query.type === "impact") {
-      const impact = await runImpactQuery({
-        header,
-        pattern: query.pattern,
-        baseCwd,
-        searchRoot: targetStat.isDirectory() ? searchRoot : baseCwd,
-        remainingMs: getRemainingMs(budget.callDeadline),
-        maxResults: clampInt(query.maxResults, 1, 200, 40),
-        searchText: async (needle, root, maxResults) => {
-          const res = await runContentSearch(
-            { type: "text", pattern: needle, maxResults, contextLines: 0 },
-            root,
-          );
-          return res.files;
-        },
-        searchRegex: async (pat, root, maxResults) => {
-          const res = await runContentSearch(
-            { type: "regex", pattern: pat, maxResults, contextLines: 0 },
-            root,
-          );
-          return res.files;
-        },
-      });
-      return { header, text: impact.text, customFit: impact.customFit };
-    }
-
-    if (query.type === "map") {
-      const allowTests = Boolean(
-        effectivePath && /(?:^|[\\/])(?:test|tests|__tests__|spec|specs)(?:$|[\\/])/i.test(effectivePath),
-      );
-      const allowDocs = Boolean(
-        effectivePath && /(?:^|[\\/])(?:docs?|documentation)(?:$|[\\/])/i.test(effectivePath),
-      );
-      const mapSec = await runMapQuery({
-        header,
-        pattern: query.pattern,
-        baseCwd,
-        searchRoot: targetStat.isDirectory() ? searchRoot : path.dirname(searchRoot),
-        outputMode: query.outputMode,
-        maxResults: query.maxResults !== undefined ? clampInt(query.maxResults, 1, 200, 15) : undefined,
-        allowTests,
-        allowDocs,
-        remainingMs: getRemainingMs(budget.callDeadline),
-        dirCache: budget.dirCache,
-      });
-      return { header, text: mapSec.text, customFit: mapSec.customFit };
-    }
-
     if (query.type === "symbol" || query.type === "text" || query.type === "regex") {
       const isSymbol = query.type === "symbol";
       const symName = isSymbol ? query.pattern.trim() : "";
@@ -3665,8 +3607,7 @@ export async function runBatchSearch(
       q.type === "text" ||
       q.type === "regex" ||
       q.type === "symbol" ||
-      q.type === "related" ||
-      q.type === "impact",
+      q.type === "related",
   );
   const engineMode = parseSearchEngineMode(process.env.AGY_FAST_SEARCH_ENGINE);
   const useRg =
@@ -3694,14 +3635,10 @@ export async function runBatchSearch(
       ? Math.max(1, Math.trunc(options.walkMaxDirs))
       : DEFAULT_WALK_MAX_DIRS;
   const walkQueryCount = queries.reduce((count, q) => {
-    if (q.type === "glob" || q.type === "fuzzy" || q.type === "map") return count + 1;
+    if (q.type === "glob" || q.type === "fuzzy") return count + 1;
     if (
       !useRg &&
-      (q.type === "text" ||
-        q.type === "regex" ||
-        q.type === "symbol" ||
-        q.type === "related" ||
-        q.type === "impact")
+      (q.type === "text" || q.type === "regex" || q.type === "symbol" || q.type === "related")
     ) {
       return count + 1;
     }

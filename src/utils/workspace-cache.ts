@@ -174,7 +174,7 @@ export function invalidateCachesAfterWrite(
 ): void {
   for (const p of writtenAbsPaths) {
     invalidateCachedOutline(p);
-    invalidateModuleGraphCaches(p);
+    invalidateModuleGraphCaches(p, createdAny);
     if (createdAny) {
       invalidateWorkspaceFileIndexForPath(p);
     }
