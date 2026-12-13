@@ -107,6 +107,7 @@ export interface SnapshotOptions {
   gitTimeoutMs?: number;
   scanTimeoutMs?: number;
   gitExec?: typeof execBinaryAsync;
+  omitGit?: boolean;
 }
 
 const HARDENED_GIT_BASE_ARGS = [
@@ -1539,6 +1540,7 @@ export async function buildWorkspaceSnapshot(
       ? Math.max(0, Math.trunc(options.maxBytes))
       : maxChars;
   const gitTimeoutMs = options.gitTimeoutMs ?? 800;
+  const omitGit = options.omitGit === true;
   const scanTimeoutMs =
     typeof options.scanTimeoutMs === "number" && Number.isFinite(options.scanTimeoutMs)
       ? Math.max(1, Math.trunc(options.scanTimeoutMs))
@@ -1548,11 +1550,13 @@ export async function buildWorkspaceSnapshot(
   const statRes = await raceWithDeadline(fs.stat(workspaceDir), scanDeadline);
   if (!statRes.ok || !statRes.value.isDirectory()) return null;
 
-  // Start git summary, home-root detection, and shared root readdir in parallel.
+  // Start git summary (unless omitGit is set), home-root detection, and shared root readdir in parallel.
   // Chain root manifest detection immediately off root readdir (strictly within scanDeadline)
   // so slow realpath() inside isHomeOrSystemRoot cannot starve root Project/Env discovery
   // while keeping total scan strictly bounded by scanTimeoutMs.
-  const gitPromise = getGitSummary(workspaceDir, gitTimeoutMs, options.gitExec);
+  const gitPromise = omitGit
+    ? Promise.resolve(null)
+    : getGitSummary(workspaceDir, gitTimeoutMs, options.gitExec);
   const topResPromise = raceWithDeadline(
     fs.readdir(workspaceDir, { withFileTypes: true }),
     scanDeadline,
@@ -1628,14 +1632,16 @@ export async function buildWorkspaceSnapshot(
   const { treeSummary, rulesSummary } = treeAndRules;
   const { projectSummary, envSummary } = projectAndEnv;
 
+  // Place static/slow-changing workspace structure first and volatile Git state last
+  // so file edits and commits preserve the earliest KV-cache prefix bytes.
   const header = `[agy-fast startup snapshot] Workspace: ${workspaceDir}`;
   const sections = [
     header,
-    gitSummary,
     projectSummary,
     envSummary,
     rulesSummary,
     treeSummary,
+    gitSummary,
   ].filter((s): s is string => Boolean(s));
 
   if (sections.length <= 1) return null;
@@ -1655,22 +1661,23 @@ export async function buildWorkspaceSnapshot(
       : truncateWithByteNotice(charCapped, maxBytes);
   }
 
-  // Allocate per-section UTF-8 byte budgets so a large dirty git status or CJK paths
-  // cannot erase Project, Env, or Layout while keeping total output <= maxBytes and <= maxChars.
+  // Allocate per-section UTF-8 byte budgets for static sections first so a large dirty
+  // git status cannot erase Project, Env, Rules, or Layout — and keep static budgets
+  // independent of gitSummary's volatile byte length so the prefix before Git stays stable.
   const remainingAfterHeader = maxBytes - headerBytes;
   const nonEmptyCount =
-    (gitSummary ? 1 : 0) +
     (projectSummary ? 1 : 0) +
     (envSummary ? 1 : 0) +
     (rulesSummary ? 1 : 0) +
-    (treeSummary ? 1 : 0);
+    (treeSummary ? 1 : 0) +
+    (gitSummary ? 1 : 0);
   const availableForBodies = remainingAfterHeader - nonEmptyCount; // reserve \n separators
 
   let projectPart = "";
   let envPart = "";
   let rulesPart = "";
-  let gitPart = "";
   let treePart = "";
+  let gitPart = "";
   let budgetLeft = availableForBodies;
 
   if (envSummary && budgetLeft > 0) {
@@ -1682,7 +1689,7 @@ export async function buildWorkspaceSnapshot(
   }
 
   if (projectSummary && budgetLeft > 0) {
-    const otherPresent = Boolean(gitSummary || treeSummary);
+    const otherPresent = Boolean(treeSummary || gitSummary);
     const projectBytes = Buffer.byteLength(projectSummary, "utf8");
     const projectCap = otherPresent
       ? Math.min(projectBytes, Math.max(80, Math.floor(availableForBodies * 0.25)))
@@ -1695,34 +1702,36 @@ export async function buildWorkspaceSnapshot(
     budgetLeft -= Buffer.byteLength(projectPart, "utf8");
   }
 
-  if (gitSummary && budgetLeft > 0) {
-    const gitBytes = Buffer.byteLength(gitSummary, "utf8");
-    const gitCap = treeSummary
-      ? Math.min(gitBytes, Math.max(100, Math.floor(budgetLeft * 0.48)))
-      : budgetLeft;
-    gitPart = fitSectionToBytes(
-      gitSummary,
-      Math.min(budgetLeft, gitCap),
-      "  ... [git capped]",
-    );
-    budgetLeft -= Buffer.byteLength(gitPart, "utf8");
-  }
-
   if (rulesSummary && budgetLeft > 0) {
     const rulesBytes = Buffer.byteLength(rulesSummary, "utf8");
-    const minTreeReserve = treeSummary ? 64 : 0;
-    if (rulesBytes + minTreeReserve <= budgetLeft) {
+    const minFollowingReserve = (treeSummary ? 64 : 0) + (gitSummary ? 64 : 0);
+    if (rulesBytes + minFollowingReserve <= budgetLeft) {
       rulesPart = rulesSummary;
       budgetLeft -= rulesBytes;
     }
   }
 
   if (treeSummary && budgetLeft > 0) {
-    treePart = fitSectionToBytes(treeSummary, budgetLeft, suffix);
-    budgetLeft -= Buffer.byteLength(treePart, "utf8");
+    const gitReserve = gitSummary
+      ? Math.min(340, Math.floor(budgetLeft * 0.35))
+      : 0;
+    const treeBudget = Math.max(0, budgetLeft - gitReserve);
+    if (treeBudget > 0) {
+      treePart = fitSectionToBytes(
+        treeSummary,
+        treeBudget,
+        gitSummary ? "  ... [layout capped]" : suffix,
+      );
+      budgetLeft -= Buffer.byteLength(treePart, "utf8");
+    }
   }
 
-  let assembled = [header, gitPart, projectPart, envPart, rulesPart, treePart]
+  if (gitSummary && budgetLeft > 0) {
+    gitPart = fitSectionToBytes(gitSummary, budgetLeft, "  ... [git capped]");
+    budgetLeft -= Buffer.byteLength(gitPart, "utf8");
+  }
+
+  let assembled = [header, projectPart, envPart, rulesPart, treePart, gitPart]
     .filter(Boolean)
     .join("\n");
   if (assembled.length > maxChars) {

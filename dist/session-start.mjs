@@ -1955,11 +1955,12 @@ async function buildWorkspaceSnapshot(workspaceDir, options = {}) {
   const maxChars = typeof options.maxChars === "number" && Number.isFinite(options.maxChars) ? Math.max(0, Math.trunc(options.maxChars)) : 1500;
   const maxBytes = typeof options.maxBytes === "number" && Number.isFinite(options.maxBytes) ? Math.max(0, Math.trunc(options.maxBytes)) : maxChars;
   const gitTimeoutMs = options.gitTimeoutMs ?? 800;
+  const omitGit = options.omitGit === true;
   const scanTimeoutMs = typeof options.scanTimeoutMs === "number" && Number.isFinite(options.scanTimeoutMs) ? Math.max(1, Math.trunc(options.scanTimeoutMs)) : DEFAULT_SCAN_TIMEOUT_MS;
   const scanDeadline = performance.now() + scanTimeoutMs;
   const statRes = await raceWithDeadline(fs2.stat(workspaceDir), scanDeadline);
   if (!statRes.ok || !statRes.value.isDirectory()) return null;
-  const gitPromise = getGitSummary(workspaceDir, gitTimeoutMs, options.gitExec);
+  const gitPromise = omitGit ? Promise.resolve(null) : getGitSummary(workspaceDir, gitTimeoutMs, options.gitExec);
   const topResPromise = raceWithDeadline(
     fs2.readdir(workspaceDir, { withFileTypes: true }),
     scanDeadline
@@ -2031,11 +2032,11 @@ async function buildWorkspaceSnapshot(workspaceDir, options = {}) {
   const header = `[agy-fast startup snapshot] Workspace: ${workspaceDir}`;
   const sections = [
     header,
-    gitSummary,
     projectSummary,
     envSummary,
     rulesSummary,
-    treeSummary
+    treeSummary,
+    gitSummary
   ].filter((s) => Boolean(s));
   if (sections.length <= 1) return null;
   const full = sections.join("\n");
@@ -2050,13 +2051,13 @@ async function buildWorkspaceSnapshot(workspaceDir, options = {}) {
     return Buffer.byteLength(charCapped, "utf8") <= maxBytes ? charCapped : truncateWithByteNotice(charCapped, maxBytes);
   }
   const remainingAfterHeader = maxBytes - headerBytes;
-  const nonEmptyCount = (gitSummary ? 1 : 0) + (projectSummary ? 1 : 0) + (envSummary ? 1 : 0) + (rulesSummary ? 1 : 0) + (treeSummary ? 1 : 0);
+  const nonEmptyCount = (projectSummary ? 1 : 0) + (envSummary ? 1 : 0) + (rulesSummary ? 1 : 0) + (treeSummary ? 1 : 0) + (gitSummary ? 1 : 0);
   const availableForBodies = remainingAfterHeader - nonEmptyCount;
   let projectPart = "";
   let envPart = "";
   let rulesPart = "";
-  let gitPart = "";
   let treePart = "";
+  let gitPart = "";
   let budgetLeft = availableForBodies;
   if (envSummary && budgetLeft > 0) {
     const envBytes = Buffer.byteLength(envSummary, "utf8");
@@ -2066,7 +2067,7 @@ async function buildWorkspaceSnapshot(workspaceDir, options = {}) {
     }
   }
   if (projectSummary && budgetLeft > 0) {
-    const otherPresent = Boolean(gitSummary || treeSummary);
+    const otherPresent = Boolean(treeSummary || gitSummary);
     const projectBytes = Buffer.byteLength(projectSummary, "utf8");
     const projectCap = otherPresent ? Math.min(projectBytes, Math.max(80, Math.floor(availableForBodies * 0.25))) : budgetLeft;
     projectPart = fitSectionToBytes(
@@ -2076,29 +2077,31 @@ async function buildWorkspaceSnapshot(workspaceDir, options = {}) {
     );
     budgetLeft -= Buffer.byteLength(projectPart, "utf8");
   }
-  if (gitSummary && budgetLeft > 0) {
-    const gitBytes = Buffer.byteLength(gitSummary, "utf8");
-    const gitCap = treeSummary ? Math.min(gitBytes, Math.max(100, Math.floor(budgetLeft * 0.48))) : budgetLeft;
-    gitPart = fitSectionToBytes(
-      gitSummary,
-      Math.min(budgetLeft, gitCap),
-      "  ... [git capped]"
-    );
-    budgetLeft -= Buffer.byteLength(gitPart, "utf8");
-  }
   if (rulesSummary && budgetLeft > 0) {
     const rulesBytes = Buffer.byteLength(rulesSummary, "utf8");
-    const minTreeReserve = treeSummary ? 64 : 0;
-    if (rulesBytes + minTreeReserve <= budgetLeft) {
+    const minFollowingReserve = (treeSummary ? 64 : 0) + (gitSummary ? 64 : 0);
+    if (rulesBytes + minFollowingReserve <= budgetLeft) {
       rulesPart = rulesSummary;
       budgetLeft -= rulesBytes;
     }
   }
   if (treeSummary && budgetLeft > 0) {
-    treePart = fitSectionToBytes(treeSummary, budgetLeft, suffix);
-    budgetLeft -= Buffer.byteLength(treePart, "utf8");
+    const gitReserve = gitSummary ? Math.min(340, Math.floor(budgetLeft * 0.35)) : 0;
+    const treeBudget = Math.max(0, budgetLeft - gitReserve);
+    if (treeBudget > 0) {
+      treePart = fitSectionToBytes(
+        treeSummary,
+        treeBudget,
+        gitSummary ? "  ... [layout capped]" : suffix
+      );
+      budgetLeft -= Buffer.byteLength(treePart, "utf8");
+    }
   }
-  let assembled = [header, gitPart, projectPart, envPart, rulesPart, treePart].filter(Boolean).join("\n");
+  if (gitSummary && budgetLeft > 0) {
+    gitPart = fitSectionToBytes(gitSummary, budgetLeft, "  ... [git capped]");
+    budgetLeft -= Buffer.byteLength(gitPart, "utf8");
+  }
+  let assembled = [header, projectPart, envPart, rulesPart, treePart, gitPart].filter(Boolean).join("\n");
   if (assembled.length > maxChars) {
     assembled = fitSectionToChars(assembled, maxChars, suffix);
   }
@@ -2624,6 +2627,39 @@ function spawnBackgroundUpdateCheck(pluginDir, env = process.env) {
 }
 
 // src/session-start.ts
+function hasNonEmptyString(value) {
+  return typeof value === "string" && value.trim().length > 0;
+}
+function isSubagentSessionStart(payload, env = process.env) {
+  if (env.AGY_SUBAGENT === "1" || env.AGY_FAST_OMIT_GIT === "1") {
+    return true;
+  }
+  if (!payload || typeof payload !== "object") {
+    return false;
+  }
+  if (payload.isSubagent === true || payload.is_subagent === true) {
+    return true;
+  }
+  if (hasNonEmptyString(payload.parentConversationId) || hasNonEmptyString(payload.parent_conversation_id) || hasNonEmptyString(payload.parentSessionId) || hasNonEmptyString(payload.parent_session_id)) {
+    return true;
+  }
+  const sessionType = typeof payload.sessionType === "string" ? payload.sessionType : typeof payload.session_type === "string" ? payload.session_type : "";
+  if (sessionType.trim().toLowerCase() === "subagent") {
+    return true;
+  }
+  const agentRole = typeof payload.agentRole === "string" ? payload.agentRole : typeof payload.agent_role === "string" ? payload.agent_role : "";
+  if (agentRole.trim()) {
+    if (agentRole.trim().toLowerCase().includes("subagent")) {
+      return true;
+    }
+    for (const [key, val] of Object.entries(payload)) {
+      if (/^parent(?:[A-Z_]|$)/.test(key) && hasNonEmptyString(val)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
 var MAX_STDIN_BYTES = 256 * 1024;
 var MAX_SNAPSHOT_BYTES = 1500;
 async function readStdin(timeoutMs = 1500) {
@@ -2739,11 +2775,13 @@ async function main() {
       writeAndExit("{}\n");
       return;
     }
+    const omitGit = isSubagentSessionStart(payload, process.env);
     const [snapshot, oversizedRuleFiles] = await Promise.all([
       buildWorkspaceSnapshot(workspaceDir, {
         maxChars: MAX_SNAPSHOT_BYTES,
         maxBytes: MAX_SNAPSHOT_BYTES,
-        gitTimeoutMs: 800
+        gitTimeoutMs: 800,
+        omitGit
       }),
       detectOversizedWorkspaceRuleFiles(workspaceDir).catch(() => [])
     ]);
