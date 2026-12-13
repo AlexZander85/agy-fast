@@ -2495,6 +2495,10 @@ async function runFuzzyQuery(
   }
   const indexGen = getWorkspaceFileIndexGeneration();
   const indexEpoch = getWorkspaceEpoch(searchRoot);
+  const unignoreGitignoreDir =
+    rawGlob && !globNegated
+      ? (dirName: string) => globTargetsDir(rawGlob, dirName)
+      : undefined;
   const walked = isFileTarget
     ? {
         files: [searchRoot],
@@ -2513,6 +2517,7 @@ async function runFuzzyQuery(
         respectGitignore: true,
         ignoreCache: budget.ignoreCache,
         ignoreBoundaryRoot: baseCwd,
+        unignoreGitignoreDir,
       });
   if (
     !isFileTarget &&

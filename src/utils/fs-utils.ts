@@ -754,15 +754,6 @@ export async function walkFiles(
 
   let gitignoreRootPrefix = "";
   let initialIgnoreRules: readonly GitignoreRule[] = [];
-  if (respectGitignore) {
-    const ancestorCtx = await loadAncestorIgnoreContext(
-      resolvedRoot,
-      ignoreIoOpts,
-      ignoreBoundaryRoot,
-    );
-    gitignoreRootPrefix = ancestorCtx.rootPrefix;
-    initialIgnoreRules = ancestorCtx.rules;
-  }
 
   const scanDir = async (
     dir: string,
@@ -797,6 +788,9 @@ export async function walkFiles(
             : gitignoreRootPrefix
           : relDir;
         const localRules = await loadDirIgnoreRules(dir, dirBase, presentIgnoreFiles, ignoreIoOpts);
+        if (!canStartRead()) {
+          return { status: stoppedStatus(), localFiles: [], subdirs: [], activeRules };
+        }
         if (localRules.length > 0) {
           activeRules = [...inheritedRules, ...localRules];
         }
@@ -944,6 +938,24 @@ export async function walkFiles(
   }
 
   try {
+    if (respectGitignore) {
+      const ancestorCtx = await loadAncestorIgnoreContext(
+        resolvedRoot,
+        ignoreIoOpts,
+        ignoreBoundaryRoot,
+      );
+      if (!canStartRead()) {
+        return {
+          files,
+          truncated,
+          ...(timedOut ? { timedOut: true } : {}),
+          ...(dirsTruncated ? { dirsTruncated: true } : {}),
+          ...(permissionDeniedCount > 0 ? { permissionDeniedCount } : {}),
+        };
+      }
+      gitignoreRootPrefix = ancestorCtx.rootPrefix;
+      initialIgnoreRules = ancestorCtx.rules;
+    }
     await visit(resolvedRoot, "", 0, initialIgnoreRules, false);
   } finally {
     if (timeoutTimer) clearTimeout(timeoutTimer);
