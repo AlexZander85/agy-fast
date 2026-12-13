@@ -34,15 +34,26 @@ const SYMBOL_SCAN_CAP = 200;
 const SYMBOL_CAP_NO_DEFS_NOTE =
   "[note: 200-match cap reached with 0 definitions found — narrow path/glob to locate definitions]";
 const TEST_PATH_RE = /(?:^|\/)(?:test|tests|__tests__|spec|specs)\/|\.(?:test|spec)\.[^.]+$|(?:^|\/)test_[^/]+\.py$|_test\.go$/i;
-const DOCS_PATH_RE = /(?:^|\/)(?:docs?|documentation)\/|\.(?:md|mdx|markdown|rst|txt)$|(?:^|\/)(?:README|CHANGELOG|CONTRIBUTING|LICENSE)(?:\.[^/]+)?$/i;
+const BUILD_OR_CONFIG_TXT_RE =
+  /(?:^|\/)(?:CMakeLists|requirements(?:[-_.][^/]*)?|constraints(?:[-_.][^/]*)?|robots|humans|security)\.txt$/i;
+const CODE_EXTS_FOR_DOC_DIR = new Set([
+  ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs",
+  ".py", ".go", ".rs", ".java", ".kt", ".kts", ".cs", ".c", ".cc", ".cpp", ".cxx", ".h", ".hpp",
+  ".rb", ".php", ".swift", ".scala", ".vue", ".svelte", ".lua", ".gd", ".zig", ".sh", ".ps1",
+]);
+const DOCS_DIR_RE = /(?:^|\/)(?:docs|documentation)\//i;
+const DOCS_EXT_RE = /\.(?:md|mdx|markdown|rst|txt)$/i;
+const DOCS_BASENAME_RE = /(?:^|\/)(?:README|CHANGELOG|CONTRIBUTING|LICENSE)(?:\.[^/]+)?$/i;
 const MOCK_GEN_PATH_RE = /(?:^|\/)(?:__mocks__|__fixtures__|mocks|fixtures|generated)\/|\.(?:mock|fixture|gen|generated)\.[^.]+$/i;
 const C_EXTS = new Set([".java", ".kt", ".kts", ".cs", ".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".m", ".mm", ".swift"]);
 const JS_TS_EXTS = new Set([".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"]);
 const STMT_KW_RE = /^(?:return|throw|await|yield|new|delete|typeof|case|else|raise|assert|del|go|defer|package|import|from|export|if|for|while|switch|catch|with)\b/;
 const CTRL_KW_RE = /^(?:if|for|while|switch|catch|with)$/;
-const GENERIC_DEF_RE = /^(?:export\s+(?:default\s+)?)?(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?(?:function\s*\*?|class|interface|type|(?:const\s+)?enum|namespace|const|let|var|def|func|pub(?:\([^)]*\))?\s+(?:async\s+)?(?:fn|struct|enum|trait|type|mod)|fn|struct|trait|mod)\s+[A-Za-z_$]/;
+const GENERIC_DEF_RE = /^(?:export\s+(?:default\s+)?)?(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?(?:function\s*\*?|class|interface|type|(?:const\s+)?enum|namespace|def|func|pub(?:\([^)]*\))?\s+(?:async\s+)?(?:fn|struct|enum|trait|type|mod)|fn|struct|trait|mod)\s+[A-Za-z_$]/;
+const GENERIC_VAR_FN_DEF_RE = /^(?:export\s+)?(?:const|let|var)\s+[A-Za-z_$][A-Za-z0-9_$]*\s*(?::[^=]+)?=\s*(?:async\s+)?(?:function\b|\([^)]*\)\s*=>|[A-Za-z_$][A-Za-z0-9_$]*\s*=>|class\b)/;
+const GENERIC_CALL_RE = /(?:^|[^A-Za-z0-9_$])(?!(?:if|for|while|switch|catch|with|return|else|case|throw|await|yield|typeof|delete|new|sizeof)\b)[A-Za-z_$][A-Za-z0-9_$]*\s*\(/;
 const GENERIC_IMPORT_RE = /^(?:import\b|export\s+(?:type\s+)?\{|export\s+\*|from\s+\S+\s+import\b|(?:pub(?:\([^)]*\))?\s+)?use\s+|(?:module\.)?exports\b|#include\b)|\brequire\s*\(/;
-const GENERIC_TYPE_RE = /(?:\b(?:extends|implements|as|impl)\s+[A-Za-z_$]|:\s*[A-Z][A-Za-z0-9_<>[\]|&\s]*|->\s*[A-Za-z_$])/;
+const GENERIC_TYPE_RE = /(?:\b(?:extends|implements|as|impl)\s+[A-Za-z_$]|\)\s*:\s*[A-Z][A-Za-z0-9_<>[\]|&\s]*|->\s*[A-Za-z_$])/;
 
 export type FileTier = "source" | "test" | "docs";
 export type HitRole = "def" | "import" | "call" | "type" | "ident" | "comment";
@@ -71,6 +82,9 @@ export interface DiscoveryRung {
   type: "text" | "regex";
   pattern: string;
   caseSensitive: boolean;
+  /** Linear token matcher payload for Node fallback (avoids regex backtracking). */
+  linearTokens?: string[];
+  linearMaxGap?: number;
 }
 
 const bLen = (s: string): number => Buffer.byteLength(s, "utf8");
@@ -78,7 +92,16 @@ export const escapeRegExp = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]
 export const buildSymbolRegexPattern = (sym: string): string =>
   `${/^[A-Za-z0-9_]/.test(sym) ? "\\b" : ""}${escapeRegExp(sym)}${/[A-Za-z0-9_]$/.test(sym) ? "\\b" : ""}`;
 export const isTestFilePath = (rel: string): boolean => TEST_PATH_RE.test(rel);
-export const isDocsFilePath = (rel: string): boolean => DOCS_PATH_RE.test(rel);
+export const isDocsFilePath = (rel: string): boolean => {
+  const posix = rel.replace(/\\/g, "/");
+  if (BUILD_OR_CONFIG_TXT_RE.test(posix)) return false;
+  if (DOCS_EXT_RE.test(posix) || DOCS_BASENAME_RE.test(posix)) return true;
+  if (DOCS_DIR_RE.test(posix)) {
+    const ext = path.posix.extname(posix).toLowerCase();
+    return !CODE_EXTS_FOR_DOC_DIR.has(ext);
+  }
+  return false;
+};
 export const isMockOrGeneratedPath = (rel: string): boolean => MOCK_GEN_PATH_RE.test(rel);
 const C_PREPROCESSOR_LINE_RE =
   /^#\s*(?:include|include_next|define|undef|if|ifdef|ifndef|elif|else|endif|pragma|error|warning|line)\b/;
@@ -103,6 +126,18 @@ export function classifyFileTier(rel: string, opts: FileTierOptions = {}): FileT
   return "source";
 }
 
+export function fileTierRank(rel: string, opts: FileTierOptions = {}): 0 | 1 | 2 {
+  const tier = classifyFileTier(rel, opts);
+  return tier === "source" ? 0 : tier === "test" ? 1 : 2;
+}
+
+function getPositiveGlob(glob?: string): string | null {
+  if (!glob) return null;
+  const trimmed = glob.trim();
+  if (!trimmed || trimmed.startsWith("!")) return null;
+  return trimmed;
+}
+
 export function shouldAllowDocsTier(query: { path?: string; glob?: string; fileType?: string }): boolean {
   if (query.fileType && /^(?:md|mdx|markdown|rst|txt)$/i.test(query.fileType.trim().replace(/^\./, ""))) {
     return true;
@@ -110,17 +145,24 @@ export function shouldAllowDocsTier(query: { path?: string; glob?: string; fileT
   if (query.path && /(?:^|[\\/])(?:docs?|documentation)(?:$|[\\/])|\.(?:md|mdx|markdown|rst|txt)$/i.test(query.path)) {
     return true;
   }
-  if (query.glob && /(?:^|[/,{])docs?(?:$|[/},])|\.(?:md|mdx|markdown|rst|txt)(?:$|[},])/i.test(query.glob)) {
+  const posGlob = getPositiveGlob(query.glob);
+  if (posGlob && /(?:^|[/,{])(?:docs?|documentation)(?:$|[/},])|\.(?:md|mdx|markdown|rst|txt)(?:$|[},])/i.test(posGlob)) {
     return true;
   }
   return false;
 }
 
+const ALLOW_TESTS_PATH_RE =
+  /(?:^|[\\/])(?:test|tests|__tests__|spec|specs|__mocks__|__fixtures__|mocks|fixtures|generated)(?:$|[\\/])|\.(?:test|spec|mock|fixture|gen|generated)\.[^.]+$|(?:^|[\\/])test_[^\\/]+\.py$|_test\.go$/i;
+const ALLOW_TESTS_GLOB_RE =
+  /(?:^|[/,{])(?:test|tests|__tests__|spec|specs|__mocks__|__fixtures__|mocks|fixtures|generated)(?:$|[/},])|\.(?:test|spec|mock|fixture|gen|generated)\.|(?:^|[/,{*])test_[^/,}]*\.py|_test\.go(?:$|[},])/i;
+
 export function shouldAllowTestsTier(query: { path?: string; glob?: string }): boolean {
-  if (query.path && /(?:^|[\\/])(?:test|tests|__tests__|spec|specs)(?:$|[\\/])|\.(?:test|spec)\.[^.]+$/i.test(query.path)) {
+  if (query.path && ALLOW_TESTS_PATH_RE.test(query.path)) {
     return true;
   }
-  if (query.glob && /(?:test|tests|__tests__|spec|specs)/i.test(query.glob)) {
+  const posGlob = getPositiveGlob(query.glob);
+  if (posGlob && ALLOW_TESTS_GLOB_RE.test(posGlob)) {
     return true;
   }
   return false;
@@ -176,10 +218,17 @@ export function createHitRoleClassifier(
     const sym = needle.trim();
     const fl = caseSensitive ? "" : "i";
     const s = symbolPatternOverride ?? buildSymbolRegexPattern(sym);
-    const symClassify = createSymbolClassifier(sym, caseSensitive, {}, symbolPatternOverride);
+    // Pass allowTests/allowDocs: true so role reflects line syntax (e.g. defs inside test files
+    // still count as `def`), while test/docs demotion counts are tracked independently by tier.
+    const symClassify = createSymbolClassifier(
+      sym,
+      caseSensitive,
+      { allowTests: true, allowDocs: true },
+      symbolPatternOverride,
+    );
     const callRe = new RegExp(`(?:^|[^A-Za-z0-9_$])${s}\\s*(?:<[^>()]{1,60}>)?\\s*\\(`, fl);
     const typeRe = new RegExp(
-      `(?:[:<]\\s*(?:readonly\\s+)?${s}(?![A-Za-z0-9_$])|\\b(?:extends|implements|as|impl|instanceof)\\s+${s}(?![A-Za-z0-9_$])|->\\s*${s}(?![A-Za-z0-9_$]))`,
+      `(?:\\)\\s*:\\s*(?:readonly\\s+)?${s}(?![A-Za-z0-9_$])|\\b(?:const|let|var|type|interface|readonly|param|return)\\b[^=?\\n]*:\\s*(?:readonly\\s+)?${s}(?![A-Za-z0-9_$])|[A-Za-z_$][A-Za-z0-9_$]*<\\s*(?:readonly\\s+)?${s}(?![A-Za-z0-9_$])|\\b(?:extends|implements|as|impl|instanceof)\\s+${s}(?![A-Za-z0-9_$])|->\\s*${s}(?![A-Za-z0-9_$]))`,
       fl,
     );
     return (rel, line) => {
@@ -199,8 +248,8 @@ export function createHitRoleClassifier(
     const t = line.trim();
     if (!t || isCommentLine(t, rel) || isProseDocFile(rel)) return "comment";
     if (GENERIC_IMPORT_RE.test(t)) return "import";
-    if (GENERIC_DEF_RE.test(t)) return "def";
-    if (/[A-Za-z0-9_$]\s*\(/.test(t)) return "call";
+    if (GENERIC_DEF_RE.test(t) || GENERIC_VAR_FN_DEF_RE.test(t)) return "def";
+    if (GENERIC_CALL_RE.test(t)) return "call";
     if (GENERIC_TYPE_RE.test(t)) return "type";
     return "ident";
   };
@@ -215,9 +264,23 @@ export function computeFacetSummary(params: {
   tierOpts?: FileTierOptions;
   symbolPatternOverride?: string;
   scopedPath?: string;
+  baseCwd?: string;
 }): FacetSummary {
-  const { files, needle, queryType, caseSensitive, scanTruncated, tierOpts = {}, symbolPatternOverride, scopedPath } = params;
-  const isIdent = queryType === "symbol" || /^[A-Za-z_$][A-Za-z0-9_$]{1,63}$/.test(needle.trim());
+  const {
+    files,
+    needle,
+    queryType,
+    caseSensitive,
+    scanTruncated,
+    tierOpts = {},
+    symbolPatternOverride,
+    scopedPath,
+    baseCwd,
+  } = params;
+  const isIdent =
+    queryType === "symbol" ||
+    Boolean(symbolPatternOverride) ||
+    /^[A-Za-z_$][A-Za-z0-9_$]{1,63}$/.test(needle.trim());
   const classifyRole = createHitRoleClassifier(needle, caseSensitive, isIdent, symbolPatternOverride);
   const roles: Record<HitRole, number> = {
     def: 0,
@@ -264,14 +327,24 @@ export function computeFacetSummary(params: {
     .sort((a, b) => b.hits - a.hits || (a.area < b.area ? -1 : 1));
 
   const nextHints: string[] = [];
-  const normScoped = scopedPath ? scopedPath.replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/+$/, "") : "";
+  let normScoped = "";
+  if (scopedPath) {
+    if (baseCwd && path.isAbsolute(scopedPath)) {
+      const rel = path.relative(baseCwd, scopedPath);
+      if (rel && !rel.startsWith("..") && !path.isAbsolute(rel)) {
+        normScoped = rel.replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/+$/, "");
+      }
+    } else {
+      normScoped = scopedPath.replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/+$/, "");
+    }
+  }
   const isAlreadyScopedTo = (area: string): boolean =>
     Boolean(normScoped) && (normScoped === area || normScoped.startsWith(`${area}/`));
   const topSourceArea =
     areas.find((a) => a.isSource && a.area !== "(root)" && !isAlreadyScopedTo(a.area)) ??
     areas.find((a) => a.area !== "(root)" && !isAlreadyScopedTo(a.area));
   if (topSourceArea) {
-    nextHints.push(`path:"${topSourceArea.area}"`);
+    nextHints.push(`path:${JSON.stringify(topSourceArea.area)}`);
   }
   if (queryType === "text" && isIdent) {
     nextHints.push('type:"symbol"');
@@ -329,10 +402,14 @@ export function fitFacetBlock(
 ): string {
   const candidates: string[] = [];
   const all = [lines.facetsLine, lines.areasLine, lines.nextLine].filter((x): x is string => Boolean(x));
-  if (all.length === 3) candidates.push(all.join("\n"));
-  if (lines.areasLine) candidates.push(`${lines.facetsLine}\n${lines.areasLine}`);
+  if (all.length >= 2) candidates.push(all.join("\n"));
+  if (lines.areasLine && lines.nextLine) candidates.push(`${lines.facetsLine}\n${lines.areasLine}`);
+  if (lines.nextLine && !lines.areasLine) candidates.push(`${lines.facetsLine}\n${lines.nextLine}`);
   candidates.push(lines.facetsLine);
+  const seen = new Set<string>();
   for (const cand of candidates) {
+    if (seen.has(cand)) continue;
+    seen.add(cand);
     if (cand.length <= availChars && bLen(cand) <= availBytes) {
       return cand;
     }
@@ -353,50 +430,60 @@ export function splitIdentifierTokens(raw: string): string[] {
     .filter((t) => t.length > 0);
 }
 
+function countIdentifierChars(s: string): number {
+  let count = 0;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i]!;
+    if (/[A-Za-z0-9_$]/.test(ch)) count++;
+  }
+  return count;
+}
+
 /**
  * Build a deterministic, bounded discovery ladder (greeg-inspired) when an exact
  * `symbol` or `text` search yields 0 matches.
+ *
+ * Contract: `caseSensitive` defaults to `true` (omitted === explicit `true`), so
+ * default strict searches never silently relax case or match substrings (preserving
+ * 0-reference refactor verification). Passing `caseSensitive: false` opts into
+ * exploratory relaxation rungs (identifier-split, substring-relax >= 5 ident chars,
+ * and token-relax).
  */
 export function buildDiscoveryLadderRungs(params: {
   queryType: "symbol" | "text";
   pattern: string;
   explicitCaseSensitive?: boolean;
+  multiline?: boolean;
 }): DiscoveryRung[] {
-  const { queryType, pattern, explicitCaseSensitive } = params;
+  const { queryType, pattern, explicitCaseSensitive, multiline = false } = params;
+  // Treat omitted `caseSensitive` identically to explicit `caseSensitive: true`.
+  if (explicitCaseSensitive !== false) return [];
+
   const trimmed = pattern.trim();
   if (!trimmed) return [];
   const rungs: DiscoveryRung[] = [];
-  const hasLetters = /[A-Za-z\u00C0-\u024F\u0400-\u04FF]/.test(trimmed);
+  const identChars = countIdentifierChars(trimmed);
 
-  // Rung 1: case-insensitive relaxation (only if caller didn't explicitly pass caseSensitive: true/false)
-  if (explicitCaseSensitive === undefined && hasLetters) {
+  // Rung 1: camelCase / snake_case / kebab-case cross-style matching (e.g. SpawnBlocking -> spawn_blocking)
+  const tokens = splitIdentifierTokens(trimmed);
+  if (tokens.length >= 2 && tokens.length <= 6 && identChars >= 5) {
+    const joined = tokens.map(escapeRegExp).join("[_-]?");
+    const firstTok = tokens[0]!;
+    const lastTok = tokens[tokens.length - 1]!;
+    const leftBound = /^[A-Za-z0-9_]/.test(firstTok) ? "\\b" : "";
+    const rightBound = /[A-Za-z0-9_]$/.test(lastTok) ? "\\b" : "";
+    const wrapped = queryType === "symbol" ? `${leftBound}${joined}${rightBound}` : joined;
     rungs.push({
-      label: "case-insensitive",
-      detail: trimmed,
-      type: queryType === "symbol" ? "regex" : "text",
-      pattern: queryType === "symbol" ? buildSymbolRegexPattern(trimmed) : trimmed,
+      label: "identifier-split",
+      detail: tokens.join(" / "),
+      type: "regex",
+      pattern: wrapped,
       caseSensitive: false,
     });
   }
 
-  // Rung 2: camelCase / snake_case / kebab-case cross-style matching (e.g. SpawnBlocking -> spawn_blocking)
-  if (explicitCaseSensitive !== true) {
-    const tokens = splitIdentifierTokens(trimmed);
-    if (tokens.length >= 2 && tokens.length <= 6) {
-      const joined = tokens.map(escapeRegExp).join("[_-]?");
-      const wrapped = queryType === "symbol" ? `\\b${joined}\\b` : joined;
-      rungs.push({
-        label: "identifier-split",
-        detail: tokens.join(" / "),
-        type: "regex",
-        pattern: wrapped,
-        caseSensitive: false,
-      });
-    }
-  }
-
-  // Rung 3: drop word-boundary on symbol (prefix/substring), or relax whitespace on multi-word text
-  if (queryType === "symbol" && trimmed.length >= 3 && explicitCaseSensitive !== true) {
+  // Rung 2: drop word-boundary on symbol (prefix/substring), or relax whitespace on multi-word text
+  if (queryType === "symbol" && identChars >= 5 && /^[A-Za-z0-9_$-]+$/.test(trimmed)) {
     rungs.push({
       label: "substring-relax",
       detail: `*${trimmed}*`,
@@ -404,15 +491,18 @@ export function buildDiscoveryLadderRungs(params: {
       pattern: escapeRegExp(trimmed),
       caseSensitive: false,
     });
-  } else if (queryType === "text" && /\s/.test(trimmed) && explicitCaseSensitive !== true) {
+  } else if (queryType === "text" && /\s/.test(trimmed)) {
     const words = trimmed.split(/\s+/).filter((w) => w.length >= 2);
-    if (words.length >= 2 && words.length <= 5) {
+    if (words.length >= 2 && words.length <= 4) {
+      const gap = multiline ? "[\\s\\S]{0,40}" : "[^\\n]{0,40}";
       rungs.push({
         label: "token-relax",
         detail: words.join(" ... "),
         type: "regex",
-        pattern: words.map(escapeRegExp).join("[^\\n]{0,40}"),
+        pattern: words.map(escapeRegExp).join(gap),
         caseSensitive: false,
+        linearTokens: words,
+        linearMaxGap: 40,
       });
     }
   }
@@ -526,6 +616,7 @@ function createBudgetedRenderer(
   extraFooterNote?: string,
   facetLines?: { facetsLine: string; areasLine?: string; nextLine?: string },
   discoveryNote?: string,
+  shortDiscoveryNote?: string,
 ): RenderedSmartSection {
   if (items.length === 0) {
     return { text: `${header}\n${budgetExceeded ? "(no matches before scan budget reached — narrow 'path' or 'glob')" : "(no matches)"}` };
@@ -553,10 +644,19 @@ function createBudgetedRenderer(
   const render = (cb: number, bb: number): string | null => {
     const bounded = Number.isFinite(cb) || Number.isFinite(bb);
     let hdr = header;
+    // Never emit relaxed discovery matches without retaining a provenance tag.
     if (discoveryNote) {
-      const withDisc = `${hdr}\n${discoveryNote}`;
-      if (!bounded || (cb > withDisc.length + 32 && bb > bLen(withDisc) + 32)) {
-        hdr = withDisc;
+      const withFullDisc = `${hdr}\n${discoveryNote}`;
+      if (!bounded || (cb > withFullDisc.length + 32 && bb > bLen(withFullDisc) + 32)) {
+        hdr = withFullDisc;
+      } else {
+        const fallbackTag = shortDiscoveryNote ?? "... [discovery: relaxed]";
+        const withShortDisc = `${hdr}\n${fallbackTag}`;
+        if (cb > withShortDisc.length + 24 && bb > bLen(withShortDisc) + 24) {
+          hdr = withShortDisc;
+        } else {
+          return null;
+        }
       }
     }
     if (facetLines) {
@@ -654,7 +754,10 @@ export function buildSymbolSection(params: {
   budgetExceeded?: boolean;
   tierOpts?: FileTierOptions;
   discoveryNote?: string;
+  shortDiscoveryNote?: string;
   symbolPatternOverride?: string;
+  scopedPath?: string;
+  baseCwd?: string;
   formatSnippet: (line: SmartSearchLine) => string;
 }): RenderedSmartSection {
   const {
@@ -667,7 +770,10 @@ export function buildSymbolSection(params: {
     budgetExceeded = false,
     tierOpts = {},
     discoveryNote,
+    shortDiscoveryNote,
     symbolPatternOverride,
+    scopedPath,
+    baseCwd,
     formatSnippet,
   } = params;
   const classify = createSymbolClassifier(symbol, caseSensitive, tierOpts, symbolPatternOverride);
@@ -698,6 +804,8 @@ export function buildSymbolSection(params: {
     scanTruncated,
     tierOpts,
     symbolPatternOverride,
+    scopedPath,
+    baseCwd,
   });
   const facetLines = shouldShowFacetHeader(facetSummary)
     ? formatFacetHeaderLines(facetSummary)
@@ -715,6 +823,7 @@ export function buildSymbolSection(params: {
     undefined,
     facetLines,
     discoveryNote,
+    shortDiscoveryNote,
   );
 }
 
@@ -795,6 +904,7 @@ export async function buildEnclosingSection(params: {
   budgetExceeded?: boolean;
   tierOpts?: FileTierOptions;
   discoveryNote?: string;
+  shortDiscoveryNote?: string;
   maxEnclosingFiles?: number;
   enclosingConcurrency?: number;
 }): Promise<RenderedSmartSection> {
@@ -808,6 +918,7 @@ export async function buildEnclosingSection(params: {
     budgetExceeded = false,
     tierOpts = {},
     discoveryNote,
+    shortDiscoveryNote,
     maxEnclosingFiles = MAX_ENCLOSING_FILES,
     enclosingConcurrency = MAX_ENCLOSING_CONCURRENCY,
   } = params;
@@ -822,7 +933,7 @@ export async function buildEnclosingSection(params: {
   for (const fm of files) {
     if (seenFiles.has(fm.file)) continue;
     let hasMatch = false;
-    let bestRank = SYMBOL_BUCKETS.length;
+    let bestRank = classify ? SYMBOL_BUCKETS.length : fileTierRank(fm.file, tierOpts);
     for (const line of fm.lines) {
       if (!line.isMatch) continue;
       hasMatch = true;
@@ -837,11 +948,9 @@ export async function buildEnclosingSection(params: {
   }
 
   const effectiveFileCap = Math.max(1, Math.trunc(maxEnclosingFiles));
-  const filesToInspect = (
-    classify
-      ? [...uniqueFiles].sort((a, b) => a.bestRank - b.bestRank || a.order - b.order)
-      : uniqueFiles
-  ).slice(0, effectiveFileCap);
+  const filesToInspect = [...uniqueFiles]
+    .sort((a, b) => a.bestRank - b.bestRank || a.order - b.order)
+    .slice(0, effectiveFileCap);
   const cappedEnclosingFiles = uniqueFiles.length > filesToInspect.length;
 
   const fileData = new Map<string, { lines: string[]; symbols: SymbolEntry[] }>();
@@ -913,6 +1022,7 @@ export async function buildEnclosingSection(params: {
     enclosingCapNote,
     undefined,
     discoveryNote,
+    shortDiscoveryNote,
   );
 }
 
