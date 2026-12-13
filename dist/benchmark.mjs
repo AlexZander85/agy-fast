@@ -1334,6 +1334,7 @@ var CLI_SEARCH_QUERY_FLAGS = /* @__PURE__ */ new Set([
   "--symbol",
   "-s",
   "--related",
+  "--impact",
   "--glob",
   "-g",
   "--fuzzy",

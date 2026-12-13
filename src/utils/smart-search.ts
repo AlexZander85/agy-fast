@@ -764,11 +764,18 @@ async function findDirectReverseImporters(params: {
       const quotedSpecs = [...t.matchAll(/['"]([^'"]+)['"]/g)].map((m) => m[1]!);
       if (quotedSpecs.length > 0) {
         let resolvedHit = false;
+        const unresolvedSpecs: string[] = [];
         for (const sp of quotedSpecs) {
           const resolved = await resolveModuleSpecifier(sp, fromDir, resolver);
-          if (resolved && normPathEq(resolved, targetAbs)) {
-            resolvedHit = true;
-            break;
+          if (resolved) {
+            if (normPathEq(resolved, targetAbs)) {
+              resolvedHit = true;
+              break;
+            }
+            // Specifier already resolved cleanly to a different existing file (e.g. a package barrel):
+            // do NOT fall through to stem-matching on it.
+          } else {
+            unresolvedSpecs.push(sp);
           }
         }
         if (resolvedHit) {
@@ -777,8 +784,8 @@ async function findDirectReverseImporters(params: {
           continue;
         }
         // Preserve fallback matching for non-root JS/TS aliases (Vite `@/`, SvelteKit `$lib/`,
-        // package-local `apps/*/tsconfig.json`) when the specifier does not belong to a different
-        // known workspace package and cleanly matches the target's non-generic stem.
+        // package-local `apps/*/tsconfig.json`) strictly for unresolved specifiers that do not
+        // belong to a different known workspace package and cleanly match the target's non-generic stem.
         const isDifferentKnownPkg = (sp: string): boolean =>
           resolver.packageNamesLongestFirst.some(
             (pkgName) =>
@@ -790,7 +797,7 @@ async function findDirectReverseImporters(params: {
         if (
           segRe &&
           allowAliasSegFallback &&
-          quotedSpecs.some(
+          unresolvedSpecs.some(
             (q) => !q.startsWith(".") && !isDifferentKnownPkg(q) && segRe.test(q),
           )
         ) {

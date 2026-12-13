@@ -405,6 +405,10 @@ export function inferCwdFromAllAbsoluteToolArgs(
         if (!pushTarget(absTargets, effectivePath)) return null;
       } else if (qObj.type === "related") {
         if (!pushTarget(relatedRootTargets, qObj.pattern)) return null;
+      } else if (qObj.type === "impact" && typeof qObj.pattern === "string") {
+        const split = splitSymbolShorthandSpec(qObj.pattern);
+        const rawTarget = split ? split.filePath : qObj.pattern.trim();
+        if (!pushTarget(relatedRootTargets, rawTarget)) return null;
       } else {
         return null;
       }

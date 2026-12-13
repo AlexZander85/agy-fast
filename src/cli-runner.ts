@@ -68,7 +68,7 @@ export function formatCliUsage(): string {
     "Commands (aliases):",
     "  outline | quick_outline <file...> [--skeleton] [--mode outline|skeleton] [--cwd <dir>] [--max-chars <N>]",
     "  slice   | read_slices   <path:start-end | path::sym1,sym2...> [--outline <file>] [--symbol <path::sym>] [--cwd <dir>] (positional path:s-e, not --lineRanges)",
-    "  search  | batch_search  [--text <p>] [--regex <p>] [--symbol <id>] [--related <file>] [--glob <p>] [--fuzzy <p>] [--git <cmd>]",
+    "  search  | batch_search  [--text <p>] [--regex <p>] [--symbol <id>] [--related <file>] [--impact <ref|file::sym>] [--glob <p>] [--fuzzy <p>] [--git <cmd>]",
     "                          [--pattern|--query <p>] [--type text|regex|symbol|related|glob|fuzzy|git]",
     "                          [--path|--paths <dir>] [--file-type <t>] [--glob-filter <g>] [--enclosing]",
     "                          [--output-mode content|files_with_matches|count] [--sort-by path|mtime]",
@@ -345,6 +345,7 @@ const BATCH_SEARCH_VALUE_LONG_FLAGS = new Set([
   "--regex",
   "--symbol",
   "--related",
+  "--impact",
   "--glob",
   "--fuzzy",
   "--git",
@@ -414,7 +415,7 @@ function isKnownBatchSearchFlagToken(token: string): boolean {
 const MISUSED_FLAG_HINTS: Partial<Record<CliCanonicalTool, Record<string, string>>> = {
   batch_search: {
     "--queries":
-      "Pass queries via --text/--regex/--glob/--fuzzy/--git flags (or --symbol/--related) or UTF-8 JSON (--from-file / --json / --stdin).",
+      "Pass queries via --text/--regex/--glob/--fuzzy/--git flags (or --symbol/--related/--impact) or UTF-8 JSON (--from-file / --json / --stdin).",
     "--rg": "Use --regex <pattern> (or -r) for regex search, or --text <pattern> for literal search.",
     "-e": "Use --regex <pattern> (or -r) instead.",
     "--regexp": "Use --regex <pattern> (or -r) instead.",
@@ -465,7 +466,7 @@ function getMisusedFlagHint(tool: CliCanonicalTool, flag: string): string {
 
 const VALID_FLAGS_HINT: Record<CliCanonicalTool, string> = {
   batch_search:
-    "--cwd --text -t --regex -r --symbol -s --related --glob -g --fuzzy -f --git --pattern --query -q --type --path --paths -p --file-type --glob-filter --output-mode --sort-by --context -C --max-results -i --ignore-case --multiline --enclosing --max-chars --json --json-b64 --file --from-file --stdin",
+    "--cwd --text -t --regex -r --symbol -s --related --impact --glob -g --fuzzy -f --git --pattern --query -q --type --path --paths -p --file-type --glob-filter --output-mode --sort-by --context -C --max-results -i --ignore-case --multiline --enclosing --max-chars --json --json-b64 --file --from-file --stdin",
   quick_outline:
     "--cwd --skeleton --mode --max-chars --json --json-b64 --file --from-file --stdin",
   read_slices:
@@ -730,6 +731,10 @@ function parseToolFlags(tool: CliCanonicalTool, rawArgs: string[]): ParsedCliOpt
       }
       if (arg === "--related") {
         pushScopedQuery({ type: "related", pattern: consumeSearchPattern("related") }, true);
+        continue;
+      }
+      if (arg === "--impact") {
+        pushScopedQuery({ type: "impact", pattern: consumeSearchPattern("impact") }, true);
         continue;
       }
       if (arg === "--glob" || arg === "-g") {
@@ -1180,7 +1185,7 @@ export async function runAgyFastCli(
       ].map((q) => applySearchModifiers(q, opts.trailingSearchMods));
       if (queries.length === 0) {
         stderr.write(
-          "Error: 'search' requires at least one query (--text/--regex/--symbol/--related/--glob/--fuzzy/--git/--pattern, --json, --file, or JSON on stdin).\n",
+          "Error: 'search' requires at least one query (--text/--regex/--symbol/--related/--impact/--glob/--fuzzy/--git/--pattern, --json, --file, or JSON on stdin).\n",
         );
         return 1;
       }

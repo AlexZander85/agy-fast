@@ -48,9 +48,10 @@ import {
   buildSymbolSection,
   runRelatedQuery,
 } from "../utils/smart-search.js";
+import { runImpactQuery } from "../utils/impact.js";
 import { extractSymbols } from "./outliners/index.js";
 
-export type SearchQueryType = "text" | "regex" | "glob" | "fuzzy" | "git" | "symbol" | "related";
+export type SearchQueryType = "text" | "regex" | "glob" | "fuzzy" | "git" | "symbol" | "related" | "impact";
 
 export interface SearchQuery {
   type: SearchQueryType;
@@ -2297,7 +2298,7 @@ const SHORTLOG_REV_SELECTOR_FLAGS = new Set([
   "--stdin",
 ]);
 
-function hardenGitExecArgs(validatedArgs: string[]): string[] {
+export function hardenGitExecArgs(validatedArgs: string[]): string[] {
   // validatedArgs is ["--no-pager", subcmd, ...rest]
   const subcmd = validatedArgs[1];
   const rest = validatedArgs.slice(2);
@@ -3381,6 +3382,33 @@ async function executeSingleQuery(
       return { header, text: related.text, customFit: related.customFit };
     }
 
+    if (query.type === "impact") {
+      const impact = await runImpactQuery({
+        header,
+        pattern: query.pattern,
+        baseCwd,
+        searchRoot: targetStat.isDirectory() ? searchRoot : baseCwd,
+        remainingMs: getRemainingMs(budget.callDeadline),
+        maxResults: clampInt(query.maxResults, 1, 200, 40),
+        hardenGitArgs: hardenGitExecArgs,
+        searchText: async (needle, root, maxResults) => {
+          const res = await runContentSearch(
+            { type: "text", pattern: needle, maxResults, contextLines: 0 },
+            root,
+          );
+          return res.files;
+        },
+        searchRegex: async (pat, root, maxResults) => {
+          const res = await runContentSearch(
+            { type: "regex", pattern: pat, maxResults, contextLines: 0 },
+            root,
+          );
+          return res.files;
+        },
+      });
+      return { header, text: impact.text, customFit: impact.customFit };
+    }
+
     if (query.type === "symbol" || query.type === "text" || query.type === "regex") {
       const isSymbol = query.type === "symbol";
       const symName = isSymbol ? query.pattern.trim() : "";
@@ -3607,7 +3635,8 @@ export async function runBatchSearch(
       q.type === "text" ||
       q.type === "regex" ||
       q.type === "symbol" ||
-      q.type === "related",
+      q.type === "related" ||
+      q.type === "impact",
   );
   const engineMode = parseSearchEngineMode(process.env.AGY_FAST_SEARCH_ENGINE);
   const useRg =
@@ -3638,7 +3667,7 @@ export async function runBatchSearch(
     if (q.type === "glob" || q.type === "fuzzy") return count + 1;
     if (
       !useRg &&
-      (q.type === "text" || q.type === "regex" || q.type === "symbol" || q.type === "related")
+      (q.type === "text" || q.type === "regex" || q.type === "symbol" || q.type === "related" || q.type === "impact")
     ) {
       return count + 1;
     }
