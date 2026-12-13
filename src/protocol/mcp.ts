@@ -1,10 +1,19 @@
 import type { Readable, Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
+import { sanitizeToolArguments } from "../utils/arg-validation.js";
+
+export interface McpToolAnnotations {
+  readOnlyHint?: boolean;
+  destructiveHint?: boolean;
+  idempotentHint?: boolean;
+  openWorldHint?: boolean;
+}
 
 export interface McpToolDefinition {
   name: string;
   description: string;
   inputSchema: Record<string, unknown>;
+  annotations?: McpToolAnnotations;
 }
 
 export type McpToolDefinitionProvider =
@@ -454,10 +463,13 @@ export class McpStdioServer {
       }
 
       try {
+        const toolDef =
+          typeof tool.definition === "function" ? tool.definition() : tool.definition;
+        const sanitizedArgs = sanitizeToolArguments(args, toolDef.inputSchema);
         const needRoots =
           this.clientSupportsRoots &&
           Boolean(this.onWorkspaceRoots) &&
-          (this.shouldRequestRoots ? this.shouldRequestRoots(name, args) : true);
+          (this.shouldRequestRoots ? this.shouldRequestRoots(name, sanitizedArgs) : true);
         if (needRoots) {
           if (this.rootsDirty && !this.stdinEnded) {
             this.rootsDirty = false;
@@ -465,7 +477,7 @@ export class McpStdioServer {
           }
           await this.waitForRoots();
         }
-        const res = await tool.handler(args);
+        const res = await tool.handler(sanitizedArgs);
         return {
           jsonrpc: "2.0",
           id,

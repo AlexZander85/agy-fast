@@ -3,7 +3,7 @@
 
 // src/session-start.ts
 import { promises as fs5 } from "node:fs";
-import path7 from "node:path";
+import path8 from "node:path";
 import { fileURLToPath } from "node:url";
 
 // src/utils/output-filter.ts
@@ -807,7 +807,7 @@ async function readSavedEditsFormat(env = process.env) {
 // src/utils/snapshot.ts
 import { promises as fs2 } from "node:fs";
 import os3 from "node:os";
-import path3 from "node:path";
+import path4 from "node:path";
 import { performance } from "node:perf_hooks";
 
 // src/utils/fs-utils.ts
@@ -838,6 +838,149 @@ var DEFAULT_IGNORE_DIRS = /* @__PURE__ */ new Set([
   "vendor"
 ]);
 
+// src/utils/git-layout.ts
+import { readFileSync, realpathSync, statSync } from "node:fs";
+import path3 from "node:path";
+var MAX_WALK_DEPTH = 25;
+var MAX_POINTER_BYTES = 16384;
+function statKind(targetPath) {
+  try {
+    const st = statSync(targetPath);
+    if (st.isDirectory()) return "dir";
+    if (st.isFile()) return "file";
+    return "none";
+  } catch {
+    return "none";
+  }
+}
+function readSmallText(filePath) {
+  try {
+    const st = statSync(filePath);
+    if (!st.isFile() || st.size > MAX_POINTER_BYTES) return null;
+    return readFileSync(filePath, "utf8");
+  } catch {
+    return null;
+  }
+}
+function safeCanonicalCompareKey(p) {
+  const resolved = path3.resolve(p);
+  let canonical = resolved;
+  try {
+    canonical = realpathSync(resolved);
+  } catch {
+  }
+  const root = path3.parse(canonical).root;
+  const trimmed = canonical.length > root.length ? canonical.replace(/[\\/]+$/, "") : canonical;
+  return process.platform === "win32" || process.platform === "darwin" ? trimmed.toLowerCase() : trimmed;
+}
+function parseGitDirPointer(text, holderDir) {
+  const match = /^\s*gitdir:\s*(.+?)\s*$/im.exec(text);
+  const raw = match?.[1]?.trim();
+  if (!raw) return null;
+  return path3.isAbsolute(raw) ? path3.resolve(raw) : path3.resolve(holderDir, raw);
+}
+function resolveCommonDir(gitDir) {
+  const commonFile = path3.join(gitDir, "commondir");
+  const raw = readSmallText(commonFile)?.trim();
+  if (!raw) return gitDir;
+  const firstLine = raw.split(/\r?\n/)[0]?.trim();
+  if (!firstLine) return gitDir;
+  const candidate = path3.isAbsolute(firstLine) ? path3.resolve(firstLine) : path3.resolve(gitDir, firstLine);
+  return statKind(candidate) === "dir" ? candidate : gitDir;
+}
+function readBareConfigSetting(commonDir) {
+  const config = readSmallText(path3.join(commonDir, "config"));
+  if (config === null) return null;
+  const match = /^\s*bare\s*=\s*(true|false)\s*$/im.exec(config);
+  if (!match?.[1]) return null;
+  return match[1].toLowerCase() === "true";
+}
+function looksLikeBareRepo(dirPath) {
+  return statKind(path3.join(dirPath, "HEAD")) === "file" && statKind(path3.join(dirPath, "objects")) === "dir" && statKind(path3.join(dirPath, "refs")) === "dir";
+}
+function parseHeadFile(gitDir) {
+  const raw = readSmallText(path3.join(gitDir, "HEAD"))?.trim();
+  if (!raw) return { headRef: null, headDetached: false };
+  const branchMatch = /^ref:\s*refs\/heads\/(.+)$/.exec(raw);
+  if (branchMatch?.[1]) {
+    const branch = branchMatch[1].trim();
+    return { headRef: branch || null, headDetached: false };
+  }
+  const otherRefMatch = /^ref:\s*(.+)$/.exec(raw);
+  if (otherRefMatch?.[1]) {
+    const ref = otherRefMatch[1].trim();
+    return { headRef: ref || null, headDetached: false };
+  }
+  if (/^[0-9a-f]{7,64}$/i.test(raw)) {
+    return { headRef: raw.slice(0, 7).toLowerCase(), headDetached: true };
+  }
+  return { headRef: null, headDetached: false };
+}
+function detectGitLayout(startDir) {
+  if (typeof startDir !== "string" || !startDir.trim()) return null;
+  try {
+    const resolvedStart = path3.resolve(startDir);
+    const startKind = statKind(resolvedStart);
+    if (startKind === "none") return null;
+    let current = startKind === "file" ? path3.dirname(resolvedStart) : resolvedStart;
+    for (let depth = 0; depth < MAX_WALK_DEPTH; depth++) {
+      const dotGit = path3.join(current, ".git");
+      const dotGitKind = statKind(dotGit);
+      if (dotGitKind === "dir" || dotGitKind === "file") {
+        let gitDir = null;
+        if (dotGitKind === "dir") {
+          gitDir = path3.resolve(dotGit);
+        } else {
+          const ptrText = readSmallText(dotGit);
+          if (ptrText !== null) {
+            const candidate = parseGitDirPointer(ptrText, current);
+            if (candidate && statKind(candidate) === "dir") {
+              gitDir = candidate;
+            }
+          }
+        }
+        if (gitDir) {
+          const commonDir = resolveCommonDir(gitDir);
+          const isWorktree = safeCanonicalCompareKey(commonDir) !== safeCanonicalCompareKey(gitDir);
+          const bareSetting = readBareConfigSetting(commonDir);
+          const isBare = !isWorktree && bareSetting === true;
+          const { headRef, headDetached } = parseHeadFile(gitDir);
+          return {
+            repoRoot: current,
+            gitDir,
+            commonDir,
+            isWorktree,
+            isBare,
+            headRef,
+            headDetached
+          };
+        }
+      }
+      if (looksLikeBareRepo(current)) {
+        const bareSetting = readBareConfigSetting(current);
+        if (bareSetting !== false) {
+          const { headRef, headDetached } = parseHeadFile(current);
+          return {
+            repoRoot: current,
+            gitDir: current,
+            commonDir: current,
+            isWorktree: false,
+            isBare: true,
+            headRef,
+            headDetached
+          };
+        }
+      }
+      const parent = path3.dirname(current);
+      if (parent === current) break;
+      current = parent;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 // src/utils/snapshot.ts
 var DEFAULT_SCAN_TIMEOUT_MS = 250;
 var ANTIGRAVITY_RULE_FILE_MAX_BYTES = 24e3;
@@ -858,7 +1001,7 @@ async function detectOversizedWorkspaceRuleFiles(workspaceDir, options = {}) {
   const dirResults = await Promise.all(
     WORKSPACE_RULE_DIRS.map(async (relDir) => {
       const res = await raceWithDeadline(
-        fs2.readdir(path3.join(workspaceDir, relDir), { withFileTypes: true }),
+        fs2.readdir(path4.join(workspaceDir, relDir), { withFileTypes: true }),
         deadlineMs
       );
       if (!res.ok) return [];
@@ -872,7 +1015,7 @@ async function detectOversizedWorkspaceRuleFiles(workspaceDir, options = {}) {
     candidateRelPaths.map(async (relPath) => {
       if (performance.now() >= deadlineMs) return null;
       const res = await raceWithDeadline(
-        fs2.stat(path3.join(workspaceDir, relPath)),
+        fs2.stat(path4.join(workspaceDir, relPath)),
         deadlineMs
       );
       if (!res.ok || !res.value.isFile() || res.value.size <= limitBytes) {
@@ -913,38 +1056,6 @@ var HARDENED_GIT_BASE_ARGS = [
   "gpg.x509.program=false",
   "--no-pager"
 ];
-async function findGitEntry(workspaceDir) {
-  let cur = path3.resolve(workspaceDir);
-  while (true) {
-    const candidate = path3.join(cur, ".git");
-    try {
-      await fs2.lstat(candidate);
-      return candidate;
-    } catch {
-    }
-    const parent = path3.dirname(cur);
-    if (parent === cur) return null;
-    cur = parent;
-  }
-}
-async function readBranchFromGitEntry(gitEntry) {
-  if (!gitEntry) return null;
-  try {
-    const st = await fs2.stat(gitEntry);
-    let gitDir = gitEntry;
-    if (st.isFile()) {
-      const ptr = await fs2.readFile(gitEntry, "utf8");
-      const m = /^gitdir:\s*(.+)$/im.exec(ptr.trim());
-      if (!m?.[1]) return null;
-      gitDir = path3.resolve(path3.dirname(gitEntry), m[1].trim());
-    }
-    const headRaw = (await fs2.readFile(path3.join(gitDir, "HEAD"), "utf8")).trim();
-    const refMatch = /^ref:\s*refs\/heads\/(.+)$/.exec(headRaw);
-    return refMatch?.[1]?.trim() || "HEAD";
-  } catch {
-    return null;
-  }
-}
 function parsePorcelainBranchHeader(headerLine) {
   const body = headerLine.slice(3).trim();
   const unbornMatch = /^(?:No commits yet|Initial commit) on (.+)$/.exec(body);
@@ -958,22 +1069,22 @@ function parsePorcelainBranchHeader(headerLine) {
   const branchOnly = body.split("...")[0]?.trim() || "HEAD";
   return { branch: branchOnly, isUnborn: false };
 }
-async function resolveNestedRepoInfo(workspaceDir, gitEntry) {
-  if (path3.dirname(gitEntry) === path3.resolve(workspaceDir)) {
-    return { nestingDepth: 0, effectiveGitEntry: gitEntry };
+async function resolveNestedRepoInfo(workspaceDir, gitLayout) {
+  if (gitLayout.repoRoot === path4.resolve(workspaceDir)) {
+    return { nestingDepth: 0, effectiveLayout: gitLayout };
   }
-  const realWorkspace = await fs2.realpath(workspaceDir).catch(() => path3.resolve(workspaceDir));
-  const realEntry = await findGitEntry(realWorkspace);
-  if (!realEntry) {
-    return { nestingDepth: 0, effectiveGitEntry: gitEntry };
+  const realWorkspace = await fs2.realpath(workspaceDir).catch(() => path4.resolve(workspaceDir));
+  const realLayout = detectGitLayout(realWorkspace);
+  if (!realLayout) {
+    return { nestingDepth: 0, effectiveLayout: gitLayout };
   }
-  const rel = path3.relative(path3.dirname(realEntry), realWorkspace);
-  if (!rel || rel.startsWith("..") || path3.isAbsolute(rel)) {
-    return { nestingDepth: 0, effectiveGitEntry: realEntry };
+  const rel = path4.relative(realLayout.repoRoot, realWorkspace);
+  if (!rel || rel.startsWith("..") || path4.isAbsolute(rel)) {
+    return { nestingDepth: 0, effectiveLayout: realLayout };
   }
   return {
-    nestingDepth: rel.split(path3.sep).filter(Boolean).length,
-    effectiveGitEntry: realEntry
+    nestingDepth: rel.split(path4.sep).filter(Boolean).length,
+    effectiveLayout: realLayout
   };
 }
 function toWorkspaceRelativeStatusLine(line, nestingDepth) {
@@ -1001,11 +1112,14 @@ function toWorkspaceRelativeStatusLine(line, nestingDepth) {
 var GIT_STATUS_TRACKED_FALLBACK_MAX_MS = 350;
 async function getGitSummary(workspaceDir, timeoutMs, gitExec = execBinaryAsync) {
   const hasExplicitGitEnv = Boolean(process.env.GIT_DIR || process.env.GIT_WORK_TREE);
-  const gitEntry = hasExplicitGitEnv ? null : await findGitEntry(workspaceDir);
-  if (!hasExplicitGitEnv && !gitEntry) {
+  const gitLayout = hasExplicitGitEnv ? null : detectGitLayout(workspaceDir);
+  if (!hasExplicitGitEnv && !gitLayout) {
     return null;
   }
-  const { nestingDepth, effectiveGitEntry } = gitEntry ? await resolveNestedRepoInfo(workspaceDir, gitEntry) : { nestingDepth: 0, effectiveGitEntry: null };
+  if (!hasExplicitGitEnv && gitLayout?.isBare) {
+    return `Git: branch \`${gitLayout.headRef ?? "HEAD"}\` (bare)`;
+  }
+  const { nestingDepth, effectiveLayout } = gitLayout ? await resolveNestedRepoInfo(workspaceDir, gitLayout) : { nestingDepth: 0, effectiveLayout: null };
   const isNested = nestingDepth > 0;
   const gitEnv = withNonInteractiveGitEnv();
   const [statusRes, logRes, headTreeRes] = await Promise.all([
@@ -1045,7 +1159,7 @@ async function getGitSummary(workspaceDir, timeoutMs, gitExec = execBinaryAsync)
   const headConfirmedMissing = Boolean(
     headTreeRes && !headTreeRes.error && !headTreeRes.timedOut && headTreeRes.exitCode !== 0
   );
-  const fallbackBranch = !statusOk && effectiveGitEntry ? await readBranchFromGitEntry(effectiveGitEntry) : null;
+  const fallbackBranch = !statusOk && effectiveLayout ? effectiveLayout.headRef : null;
   if (isNested && !statusOk && headConfirmedMissing) {
     return null;
   }
@@ -1074,7 +1188,7 @@ async function getGitSummary(workspaceDir, timeoutMs, gitExec = execBinaryAsync)
       usedTrackedOnlyFallback = true;
     }
   }
-  if (!statusOk && !logOk && !(statusRes.timedOut && fallbackBranch)) {
+  if (!statusOk && !logOk && !((statusRes.timedOut || Boolean(statusRes.error)) && fallbackBranch)) {
     return null;
   }
   let branch = "HEAD";
@@ -1092,7 +1206,7 @@ async function getGitSummary(workspaceDir, timeoutMs, gitExec = execBinaryAsync)
       isUnborn = parsed.isUnborn;
       rawLines.splice(headerIdx, 1);
     } else {
-      branch = await readBranchFromGitEntry(effectiveGitEntry) ?? "HEAD";
+      branch = effectiveLayout?.headRef ?? "HEAD";
     }
     if (isNested) {
       const relLines = rawLines.map((l) => toWorkspaceRelativeStatusLine(l, nestingDepth));
@@ -1119,6 +1233,7 @@ async function getGitSummary(workspaceDir, timeoutMs, gitExec = execBinaryAsync)
   const logLines = logOk ? logRes.stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean) : [];
   const branchNotes = [];
   if (isUnborn) branchNotes.push("unborn, no commits yet");
+  if (effectiveLayout?.isWorktree) branchNotes.push("worktree");
   if (isNested) {
     branchNotes.push(`repo root: ${Array.from({ length: nestingDepth }, () => "..").join("/")}`);
   }
@@ -1278,8 +1393,8 @@ function isSystemUserParentPath(p) {
   return lowerPosix === "/users" || lowerPosix === "/home" || /^[a-z]:\/users$/i.test(lowerPosix) || /^[a-z]:\/documents and settings$/i.test(lowerPosix);
 }
 function normalizePathForCompare(p) {
-  const resolved = path3.resolve(p);
-  const root = path3.parse(resolved).root;
+  const resolved = path4.resolve(p);
+  const root = path4.parse(resolved).root;
   const trimmed = resolved.length > root.length ? resolved.replace(/[\\/]+$/, "") : resolved;
   return process.platform === "win32" || process.platform === "darwin" ? trimmed.toLowerCase() : trimmed;
 }
@@ -1291,22 +1406,22 @@ async function boundedRealpath(p, deadlineMs) {
   return res.ok ? res.value : p;
 }
 async function isHomeOrSystemRoot(workspaceDir, deadlineMs, env = process.env) {
-  const resolved = path3.resolve(workspaceDir);
-  if (path3.parse(resolved).root === resolved) return true;
+  const resolved = path4.resolve(workspaceDir);
+  if (path4.parse(resolved).root === resolved) return true;
   if (isSystemUserParentPath(resolved)) return true;
-  const isFullAbsPath = (p) => process.platform === "win32" ? /^(?:[A-Za-z]:[\\/]|\\\\[^\\])/.test(p) : path3.isAbsolute(p);
+  const isFullAbsPath = (p) => process.platform === "win32" ? /^(?:[A-Za-z]:[\\/]|\\\\[^\\])/.test(p) : path4.isAbsolute(p);
   const driveHome = process.platform === "win32" && typeof env.HOMEDRIVE === "string" && typeof env.HOMEPATH === "string" && env.HOMEDRIVE.trim() && env.HOMEPATH.trim() ? `${env.HOMEDRIVE.trim()}${env.HOMEPATH.trim()}` : "";
   const homeCandidates = /* @__PURE__ */ new Set();
   for (const cand of [env.HOME, env.USERPROFILE, driveHome]) {
     if (typeof cand === "string" && cand.trim() && isFullAbsPath(cand.trim())) {
-      homeCandidates.add(path3.resolve(cand.trim()));
+      homeCandidates.add(path4.resolve(cand.trim()));
     }
   }
   if (homeCandidates.size === 0 || env === process.env) {
     try {
       const osHome = os3.homedir();
       if (osHome && isFullAbsPath(osHome)) {
-        homeCandidates.add(path3.resolve(osHome));
+        homeCandidates.add(path4.resolve(osHome));
       }
     } catch {
     }
@@ -1320,7 +1435,7 @@ async function isHomeOrSystemRoot(workspaceDir, deadlineMs, env = process.env) {
     boundedRealpath(resolved, deadlineMs),
     ...candList.map((cand) => boundedRealpath(cand, deadlineMs))
   ]);
-  if (path3.parse(realWorkspace).root === realWorkspace) return true;
+  if (path4.parse(realWorkspace).root === realWorkspace) return true;
   if (isSystemUserParentPath(realWorkspace)) return true;
   const wsKeys = /* @__PURE__ */ new Set([resolvedKey, normalizePathForCompare(realWorkspace)]);
   for (const realCand of realCands) {
@@ -1749,7 +1864,7 @@ async function detectManifestsInDir(dirPath, prefix, knownFiles) {
     (async () => {
       if (!hasFile("package.json")) return;
       try {
-        const raw = await fs2.readFile(path3.join(dirPath, "package.json"), "utf8");
+        const raw = await fs2.readFile(path4.join(dirPath, "package.json"), "utf8");
         const pkg = JSON.parse(raw);
         const pkgName = typeof pkg.name === "string" ? pkg.name.trim() : "";
         const allScriptNames = pkg.scripts && typeof pkg.scripts === "object" && !Array.isArray(pkg.scripts) ? Object.keys(pkg.scripts) : [];
@@ -1772,7 +1887,7 @@ async function detectManifestsInDir(dirPath, prefix, knownFiles) {
       for (const name of ["Makefile", "makefile"]) {
         if (!hasFile(name)) continue;
         try {
-          const raw = await fs2.readFile(path3.join(dirPath, name), "utf8");
+          const raw = await fs2.readFile(path4.join(dirPath, name), "utf8");
           const targets = [];
           for (const line of raw.split(/\r?\n/)) {
             const m = /^([A-Za-z0-9_.-]+)\s*:(?!=)/.exec(line);
@@ -1793,7 +1908,7 @@ async function detectManifestsInDir(dirPath, prefix, knownFiles) {
     (async () => {
       if (!hasFile("pom.xml")) return;
       try {
-        const raw = await fs2.readFile(path3.join(dirPath, "pom.xml"), "utf8");
+        const raw = await fs2.readFile(path4.join(dirPath, "pom.xml"), "utf8");
         const stripped = raw.replace(/<parent>[\s\S]*?<\/parent>/i, "");
         const m = /<artifactId>\s*([^<\s]+)\s*<\/artifactId>/i.exec(stripped);
         hints.push(
@@ -1807,7 +1922,7 @@ async function detectManifestsInDir(dirPath, prefix, knownFiles) {
       for (const name of ["build.gradle.kts", "build.gradle"]) {
         if (!hasFile(name)) continue;
         try {
-          await fs2.access(path3.join(dirPath, name));
+          await fs2.access(path4.join(dirPath, name));
           hints.push(`${prefix}${name} (gradle)`);
           break;
         } catch {
@@ -1818,7 +1933,7 @@ async function detectManifestsInDir(dirPath, prefix, knownFiles) {
     (async () => {
       if (!hasFile("pyproject.toml")) return;
       try {
-        const raw = await fs2.readFile(path3.join(dirPath, "pyproject.toml"), "utf8");
+        const raw = await fs2.readFile(path4.join(dirPath, "pyproject.toml"), "utf8");
         const tools = ["pytest", "ruff", "mypy", "poetry", "uv"].filter(
           (tool) => new RegExp(`^\\s*\\[{1,2}tool\\.${tool}(?:\\s*\\]|\\.)`, "m").test(raw)
         );
@@ -1835,7 +1950,7 @@ async function detectManifestsInDir(dirPath, prefix, knownFiles) {
     (async () => {
       if (!hasFile("Cargo.toml")) return;
       try {
-        const raw = await fs2.readFile(path3.join(dirPath, "Cargo.toml"), "utf8");
+        const raw = await fs2.readFile(path4.join(dirPath, "Cargo.toml"), "utf8");
         const isWorkspace = /^\s*\[workspace\]/m.test(raw);
         hints.push(
           isWorkspace ? `${prefix}Cargo.toml (workspace)` : `${prefix}Cargo.toml`
@@ -1847,7 +1962,7 @@ async function detectManifestsInDir(dirPath, prefix, knownFiles) {
     (async () => {
       if (!hasFile("go.mod")) return;
       try {
-        const raw = await fs2.readFile(path3.join(dirPath, "go.mod"), "utf8");
+        const raw = await fs2.readFile(path4.join(dirPath, "go.mod"), "utf8");
         const m = /^module\s+(\S+)/m.exec(raw);
         hints.push(m?.[1] ? `${prefix}go.mod (${m[1]})` : `${prefix}go.mod`);
       } catch {
@@ -1881,7 +1996,7 @@ async function getProjectAndEnvSummary(workspaceDir, topRes, rootManifestPromise
             continue;
           }
           if (performance.now() >= deadlineMs) break;
-          const subDirPath = path3.join(workspaceDir, d.name);
+          const subDirPath = path4.join(workspaceDir, d.name);
           const subKnownFiles = new Set(
             subDirRead.value.filter((e) => !e.isDirectory()).map((e) => e.name)
           );
@@ -1951,6 +2066,105 @@ function fitSectionToBytes(section, budgetBytes, marker) {
 ${marker}`;
   return Buffer.byteLength(result, "utf8") <= limit ? result : sliceUtf8Bytes(result, limit);
 }
+var MAX_INFRA_ANCHOR_CHARS = 110;
+var MAX_ENV_TEMPLATE_BYTES = 65536;
+var ENV_TEMPLATE_FILES = [".env.example", ".env.sample"];
+var ENV_KEY_LINE_RE = /^\s*(?:export\s+)?[A-Za-z_][A-Za-z0-9_]*\s*=/;
+async function getInfraSummary(workspaceDir, topRes, isHomeRoot, deadlineMs) {
+  if (isHomeRoot || !topRes.ok || performance.now() >= deadlineMs) {
+    return null;
+  }
+  let hasGithubDir = false;
+  let hasHusky = false;
+  let hasLefthook = false;
+  let hasPreCommit = false;
+  const regularRootFiles = /* @__PURE__ */ new Set();
+  for (const entry of topRes.value) {
+    const name = entry.name;
+    const lower = name.toLowerCase();
+    if (lower === ".github" && entry.isDirectory()) {
+      hasGithubDir = true;
+    } else if (lower === ".husky" && entry.isDirectory()) {
+      hasHusky = true;
+    } else if (entry.isFile() && (lower === "lefthook.yml" || lower === ".lefthook.yml" || lower === "lefthook.yaml" || lower === ".lefthook.yaml")) {
+      hasLefthook = true;
+    } else if (entry.isFile() && (lower === ".pre-commit-config.yaml" || lower === ".pre-commit-config.yml")) {
+      hasPreCommit = true;
+    }
+    if (entry.isFile()) {
+      regularRootFiles.add(name);
+    }
+  }
+  const envTemplateFile = ENV_TEMPLATE_FILES.find(
+    (candidate) => regularRootFiles.has(candidate)
+  );
+  const [workflowCount, envKeyCount] = await Promise.all([
+    (async () => {
+      if (!hasGithubDir || performance.now() >= deadlineMs) return 0;
+      const wfRes = await raceWithDeadline(
+        fs2.readdir(path4.join(workspaceDir, ".github", "workflows"), {
+          withFileTypes: true
+        }),
+        deadlineMs
+      );
+      if (!wfRes.ok) return 0;
+      let count2 = 0;
+      for (const e of wfRes.value) {
+        if (e.isFile() && /\.ya?ml$/i.test(e.name)) {
+          count2++;
+        }
+      }
+      return count2;
+    })(),
+    (async () => {
+      if (!envTemplateFile || performance.now() >= deadlineMs) return 0;
+      const fullPath = path4.join(workspaceDir, envTemplateFile);
+      const stRes = await raceWithDeadline(fs2.lstat(fullPath), deadlineMs);
+      if (!stRes.ok || !stRes.value.isFile() || stRes.value.isSymbolicLink() || stRes.value.size > MAX_ENV_TEMPLATE_BYTES) {
+        return 0;
+      }
+      const contentRes = await raceWithDeadline(
+        fs2.readFile(fullPath, "utf8"),
+        deadlineMs
+      );
+      if (!contentRes.ok) return 0;
+      let keys = 0;
+      for (const line2 of contentRes.value.split(/\r?\n/)) {
+        const trimmed = line2.trim();
+        if (!trimmed || trimmed.startsWith("#")) continue;
+        if (ENV_KEY_LINE_RE.test(trimmed)) keys++;
+      }
+      return keys;
+    })()
+  ]);
+  const segments = [];
+  if (workflowCount > 0) {
+    segments.push(`CI(${workflowCount} workflow${workflowCount === 1 ? "" : "s"})`);
+  }
+  const hooks = [];
+  if (hasHusky) hooks.push("husky");
+  if (hasLefthook) hooks.push("lefthook");
+  if (hasPreCommit) hooks.push("pre-commit");
+  if (hooks.length > 0) {
+    segments.push(`hooks(${hooks.join(", ")})`);
+  }
+  if (envTemplateFile && envKeyCount > 0) {
+    segments.push(
+      `env(${envTemplateFile}: ${envKeyCount} key${envKeyCount === 1 ? "" : "s"})`
+    );
+  }
+  if (segments.length === 0) return null;
+  let line = "Infra: ";
+  let count = 0;
+  for (const seg of segments) {
+    const candidate = count === 0 ? `${line}${seg}` : `${line}, ${seg}`;
+    if (candidate.length <= MAX_INFRA_ANCHOR_CHARS && Buffer.byteLength(candidate, "utf8") <= MAX_INFRA_ANCHOR_CHARS) {
+      line = candidate;
+      count++;
+    }
+  }
+  return count > 0 ? line : null;
+}
 async function buildWorkspaceSnapshot(workspaceDir, options = {}) {
   const maxChars = typeof options.maxChars === "number" && Number.isFinite(options.maxChars) ? Math.max(0, Math.trunc(options.maxChars)) : 1500;
   const maxBytes = typeof options.maxBytes === "number" && Number.isFinite(options.maxBytes) ? Math.max(0, Math.trunc(options.maxBytes)) : maxChars;
@@ -2003,7 +2217,7 @@ async function buildWorkspaceSnapshot(workspaceDir, options = {}) {
       return timedOut;
     }
     const promise = raceWithDeadline(
-      fs2.readdir(path3.join(workspaceDir, dirName), { withFileTypes: true }),
+      fs2.readdir(path4.join(workspaceDir, dirName), { withFileTypes: true }),
       scanDeadline
     ).then((res) => {
       if (res.ok) return res;
@@ -2014,7 +2228,7 @@ async function buildWorkspaceSnapshot(workspaceDir, options = {}) {
     subdirCache.set(dirName, promise);
     return promise;
   };
-  const [gitSummary, treeAndRules, projectAndEnv] = await Promise.all([
+  const [gitSummary, treeAndRules, projectAndEnv, infraSummary] = await Promise.all([
     gitPromise,
     getTwoLevelTree(topRes, isHomeRoot, readTopSubdir),
     getProjectAndEnvSummary(
@@ -2024,7 +2238,8 @@ async function buildWorkspaceSnapshot(workspaceDir, options = {}) {
       isHomeRoot,
       scanDeadline,
       readTopSubdir
-    )
+    ),
+    getInfraSummary(workspaceDir, topRes, isHomeRoot, scanDeadline)
   ]);
   const { treeSummary, rulesSummary } = treeAndRules;
   const { projectSummary, envSummary } = projectAndEnv;
@@ -2034,6 +2249,7 @@ async function buildWorkspaceSnapshot(workspaceDir, options = {}) {
     gitSummary,
     projectSummary,
     envSummary,
+    infraSummary,
     rulesSummary,
     treeSummary
   ].filter((s) => Boolean(s));
@@ -2050,10 +2266,11 @@ async function buildWorkspaceSnapshot(workspaceDir, options = {}) {
     return Buffer.byteLength(charCapped, "utf8") <= maxBytes ? charCapped : truncateWithByteNotice(charCapped, maxBytes);
   }
   const remainingAfterHeader = maxBytes - headerBytes;
-  const nonEmptyCount = (gitSummary ? 1 : 0) + (projectSummary ? 1 : 0) + (envSummary ? 1 : 0) + (rulesSummary ? 1 : 0) + (treeSummary ? 1 : 0);
+  const nonEmptyCount = (gitSummary ? 1 : 0) + (projectSummary ? 1 : 0) + (envSummary ? 1 : 0) + (infraSummary ? 1 : 0) + (rulesSummary ? 1 : 0) + (treeSummary ? 1 : 0);
   const availableForBodies = remainingAfterHeader - nonEmptyCount;
   let projectPart = "";
   let envPart = "";
+  let infraPart = "";
   let rulesPart = "";
   let gitPart = "";
   let treePart = "";
@@ -2094,11 +2311,19 @@ async function buildWorkspaceSnapshot(workspaceDir, options = {}) {
       budgetLeft -= rulesBytes;
     }
   }
+  if (infraSummary && budgetLeft > 0) {
+    const infraBytes = Buffer.byteLength(infraSummary, "utf8");
+    const minTreeReserve = treeSummary ? 64 : 0;
+    if (infraBytes + minTreeReserve <= budgetLeft) {
+      infraPart = infraSummary;
+      budgetLeft -= infraBytes;
+    }
+  }
   if (treeSummary && budgetLeft > 0) {
     treePart = fitSectionToBytes(treeSummary, budgetLeft, suffix);
     budgetLeft -= Buffer.byteLength(treePart, "utf8");
   }
-  let assembled = [header, gitPart, projectPart, envPart, rulesPart, treePart].filter(Boolean).join("\n");
+  let assembled = [header, gitPart, projectPart, envPart, infraPart, rulesPart, treePart].filter(Boolean).join("\n");
   if (assembled.length > maxChars) {
     assembled = fitSectionToChars(assembled, maxChars, suffix);
   }
@@ -2111,12 +2336,12 @@ async function buildWorkspaceSnapshot(workspaceDir, options = {}) {
 // src/utils/session-workspace.ts
 import fs3 from "node:fs";
 import os4 from "node:os";
-import path4 from "node:path";
+import path5 from "node:path";
 function isFullAbsolutePath(dirPath) {
-  return process.platform === "win32" ? /^(?:[A-Za-z]:[\\/]|\\\\[^\\])/.test(dirPath) : path4.isAbsolute(dirPath);
+  return process.platform === "win32" ? /^(?:[A-Za-z]:[\\/]|\\\\[^\\])/.test(dirPath) : path5.isAbsolute(dirPath);
 }
 function canonicalizeDirSync(dirPath) {
-  const resolved = path4.resolve(dirPath);
+  const resolved = path5.resolve(dirPath);
   try {
     return typeof fs3.realpathSync.native === "function" ? fs3.realpathSync.native(resolved) : fs3.realpathSync(resolved);
   } catch {
@@ -2127,8 +2352,8 @@ function isSameOrSubdir(candidate, root) {
   const caseInsensitive = process.platform === "win32" || process.platform === "darwin";
   const normCandidate = caseInsensitive ? candidate.toLowerCase() : candidate;
   const normRoot = caseInsensitive ? root.toLowerCase() : root;
-  const rel = path4.relative(normRoot, normCandidate);
-  return rel === "" || rel !== ".." && !rel.startsWith(`..${path4.sep}`) && !path4.isAbsolute(rel);
+  const rel = path5.relative(normRoot, normCandidate);
+  return rel === "" || rel !== ".." && !rel.startsWith(`..${path5.sep}`) && !path5.isAbsolute(rel);
 }
 function isInstalledPluginPath(dirPath) {
   const posix = dirPath.replace(/\\/g, "/");
@@ -2138,19 +2363,19 @@ function isInstalledPluginPath(dirPath) {
 }
 function detectPluginInstallDir(candidateDir, scriptPluginRoot, env = process.env, options = {}) {
   const allowLinkedDevCheckout = options.allowLinkedDevCheckout === true;
-  const resolvedCandidate = path4.resolve(candidateDir);
+  const resolvedCandidate = path5.resolve(candidateDir);
   const canonCandidate = canonicalizeDirSync(resolvedCandidate);
   for (const envRoot of [env.PLUGIN_ROOT, env.AGY_PLUGIN_ROOT]) {
     if (typeof envRoot === "string" && envRoot.trim()) {
       const trimmedEnvRoot = envRoot.trim();
-      const resolvedEnvRoot = path4.resolve(trimmedEnvRoot);
+      const resolvedEnvRoot = path5.resolve(trimmedEnvRoot);
       const canonEnvRoot = canonicalizeDirSync(resolvedEnvRoot);
       if (isSameOrSubdir(canonCandidate, canonEnvRoot)) {
         if (!allowLinkedDevCheckout) {
           return trimmedEnvRoot;
         }
         const isDevCheckout = fs3.existsSync(
-          path4.join(canonEnvRoot, "src", "mcp-server.ts")
+          path5.join(canonEnvRoot, "src", "mcp-server.ts")
         );
         if (!isDevCheckout || isSameOrSubdir(resolvedCandidate, resolvedEnvRoot) || isInstalledPluginPath(resolvedCandidate)) {
           return trimmedEnvRoot;
@@ -2158,10 +2383,10 @@ function detectPluginInstallDir(candidateDir, scriptPluginRoot, env = process.en
       }
     }
   }
-  const resolvedScriptRoot = path4.resolve(scriptPluginRoot);
+  const resolvedScriptRoot = path5.resolve(scriptPluginRoot);
   const canonScriptRoot = canonicalizeDirSync(resolvedScriptRoot);
   if (isSameOrSubdir(canonCandidate, canonScriptRoot)) {
-    const isRuntimeOnlyInstall = fs3.existsSync(path4.join(canonScriptRoot, "plugin.json")) && !fs3.existsSync(path4.join(canonScriptRoot, "src", "mcp-server.ts"));
+    const isRuntimeOnlyInstall = fs3.existsSync(path5.join(canonScriptRoot, "plugin.json")) && !fs3.existsSync(path5.join(canonScriptRoot, "src", "mcp-server.ts"));
     if (isInstalledPluginPath(resolvedCandidate) || isInstalledPluginPath(canonScriptRoot) || isRuntimeOnlyInstall) {
       return scriptPluginRoot;
     }
@@ -2175,13 +2400,13 @@ function resolveHomeFromEnv(env) {
   const driveHome = process.platform === "win32" && typeof env.HOMEDRIVE === "string" && typeof env.HOMEPATH === "string" && env.HOMEDRIVE.trim() && env.HOMEPATH.trim() ? `${env.HOMEDRIVE.trim()}${env.HOMEPATH.trim()}` : "";
   for (const cand of [env.HOME, env.USERPROFILE, driveHome]) {
     if (typeof cand === "string" && cand.trim() && isFullAbsolutePath(cand.trim())) {
-      return path4.resolve(cand.trim());
+      return path5.resolve(cand.trim());
     }
   }
   try {
     const osHome = os4.homedir();
     if (osHome && isFullAbsolutePath(osHome)) {
-      return path4.resolve(osHome);
+      return path5.resolve(osHome);
     }
   } catch {
   }
@@ -2193,7 +2418,7 @@ function expandLeadingTilde(rawPath, env) {
   }
   if (rawPath.startsWith("~/") || rawPath.startsWith("~\\")) {
     const home = resolveHomeFromEnv(env);
-    return home ? path4.join(home, rawPath.slice(2)) : rawPath;
+    return home ? path5.join(home, rawPath.slice(2)) : rawPath;
   }
   return rawPath;
 }
@@ -2228,7 +2453,7 @@ async function resolveSessionWorkspaceDir(payload, scriptPluginRoot, env = proce
   for (const item of rawExplicit) {
     const expanded = expandLeadingTilde(item, env);
     if (!isFullAbsolutePath(expanded)) continue;
-    const resolved = path4.resolve(expanded);
+    const resolved = path5.resolve(expanded);
     if (isExistingDirectorySync(resolved)) {
       validExplicitRoots.push(resolved);
     }
@@ -2251,7 +2476,7 @@ async function resolveSessionWorkspaceDir(payload, scriptPluginRoot, env = proce
   }
   const rawCwd = typeof payload.cwd === "string" ? payload.cwd.trim() : "";
   const expandedCwd = rawCwd ? expandLeadingTilde(rawCwd, env) : "";
-  const resolvedCwd = expandedCwd && isFullAbsolutePath(expandedCwd) ? path4.resolve(expandedCwd) : "";
+  const resolvedCwd = expandedCwd && isFullAbsolutePath(expandedCwd) ? path5.resolve(expandedCwd) : "";
   const validCwd = resolvedCwd && isExistingDirectorySync(resolvedCwd) && !isPluginInstallDir(resolvedCwd, scriptPluginRoot, env, {
     allowLinkedDevCheckout: true
   }) ? resolvedCwd : "";
@@ -2276,13 +2501,13 @@ async function resolveSessionWorkspaceDir(payload, scriptPluginRoot, env = proce
 // src/utils/updater-core.ts
 import crypto from "node:crypto";
 import { spawn as spawn2 } from "node:child_process";
-import { promises as fs4, realpathSync } from "node:fs";
+import { promises as fs4, realpathSync as realpathSync2 } from "node:fs";
 import os6 from "node:os";
-import path6 from "node:path";
+import path7 from "node:path";
 
 // src/utils/node-path.ts
 import os5 from "node:os";
-import path5 from "node:path";
+import path6 from "node:path";
 var CONTROL_CHAR_RE = /[\0\r\n]/;
 function getEnvValue(env, key, platform) {
   if (env[key] !== void 0) return env[key];
@@ -2315,7 +2540,7 @@ function expandHomePrefix(rawPath, env = process.env, platform = process.platfor
   const home = getNodeHomeDir(env, platform);
   if (trimmed === "~") return home;
   if (trimmed.startsWith("~/") || platform === "win32" && trimmed.startsWith("~\\")) {
-    return path5.join(home, trimmed.slice(2));
+    return path6.join(home, trimmed.slice(2));
   }
   return trimmed;
 }
@@ -2329,10 +2554,10 @@ function parseNodePathPreference(raw, env = process.env, platform = process.plat
   if (lower === "auto") return "auto";
   if (lower === "node" || lower === "bare") return "node";
   const expanded = expandHomePrefix(trimmed, env, platform);
-  if (!expanded || CONTROL_CHAR_RE.test(expanded) || !path5.isAbsolute(expanded)) {
+  if (!expanded || CONTROL_CHAR_RE.test(expanded) || !path6.isAbsolute(expanded)) {
     return "";
   }
-  return path5.normalize(expanded);
+  return path6.normalize(expanded);
 }
 
 // src/utils/updater-core.ts
@@ -2352,14 +2577,14 @@ function getHomeDir(env = process.env, platform = process.platform) {
   return env.HOME?.trim() || env.USERPROFILE?.trim() || os6.homedir();
 }
 function canonicalizePathForStateKey(targetPath, platform = process.platform) {
-  const resolved = path6.resolve(targetPath);
+  const resolved = path7.resolve(targetPath);
   const tail = [];
   let cur = resolved;
   let canonical = resolved;
   while (true) {
     try {
-      const real = typeof realpathSync.native === "function" ? realpathSync.native(cur) : realpathSync(cur);
-      canonical = tail.length > 0 ? path6.join(real, ...tail.reverse()) : real;
+      const real = typeof realpathSync2.native === "function" ? realpathSync2.native(cur) : realpathSync2(cur);
+      canonical = tail.length > 0 ? path7.join(real, ...tail.reverse()) : real;
       break;
     } catch (err) {
       const code = err?.code;
@@ -2367,24 +2592,24 @@ function canonicalizePathForStateKey(targetPath, platform = process.platform) {
         canonical = resolved;
         break;
       }
-      const parent = path6.dirname(cur);
+      const parent = path7.dirname(cur);
       if (parent === cur) {
         canonical = resolved;
         break;
       }
-      tail.push(path6.basename(cur));
+      tail.push(path7.basename(cur));
       cur = parent;
     }
   }
-  const normalized = path6.resolve(canonical);
+  const normalized = path7.resolve(canonical);
   return platform === "win32" || platform === "darwin" ? normalized.toLowerCase() : normalized;
 }
 function getUpdaterPaths(env = process.env, pluginDir) {
   const custom = env.AGY_FAST_CACHE_DIR?.trim();
-  const cacheDir = custom ? path6.resolve(custom) : path6.join(getHomeDir(env), ".gemini", "cache", "agy-fast");
+  const cacheDir = custom ? path7.resolve(custom) : path7.join(getHomeDir(env), ".gemini", "cache", "agy-fast");
   let stateDir = cacheDir;
   if (!custom && pluginDir && pluginDir.trim()) {
-    const defaultGlobalPluginDir = path6.join(
+    const defaultGlobalPluginDir = path7.join(
       getHomeDir(env),
       ".gemini",
       "config",
@@ -2395,14 +2620,14 @@ function getUpdaterPaths(env = process.env, pluginDir) {
     const canonDefault = canonicalizePathForStateKey(defaultGlobalPluginDir);
     if (canonPlugin !== canonDefault) {
       const installKey = crypto.createHash("sha256").update(canonPlugin).digest("hex").slice(0, 16);
-      stateDir = path6.join(cacheDir, "installs", installKey);
+      stateDir = path7.join(cacheDir, "installs", installKey);
     }
   }
   return {
     cacheDir,
-    stateFile: path6.join(stateDir, "update-state.json"),
-    configFile: path6.join(cacheDir, "config.json"),
-    lockFile: path6.join(stateDir, "update.lock")
+    stateFile: path7.join(stateDir, "update-state.json"),
+    configFile: path7.join(cacheDir, "config.json"),
+    lockFile: path7.join(stateDir, "update.lock")
   };
 }
 function parseSemver(raw) {
@@ -2461,7 +2686,7 @@ async function readJsonFile(filePath) {
 }
 var tmpWriteSeq = 0;
 async function writeJsonAtomically(filePath, data) {
-  await fs4.mkdir(path6.dirname(filePath), { recursive: true });
+  await fs4.mkdir(path7.dirname(filePath), { recursive: true });
   const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}.${++tmpWriteSeq}`;
   await fs4.writeFile(tmpPath, `${JSON.stringify(data, null, 2)}
 `, "utf8");
@@ -2538,7 +2763,7 @@ async function resolveUpdaterSettings(env = process.env) {
 }
 async function readInstalledVersion(pluginDir) {
   const manifest = await readJsonFile(
-    path6.join(pluginDir, "plugin.json")
+    path7.join(pluginDir, "plugin.json")
   );
   if (manifest && typeof manifest.version === "string" && manifest.version.trim()) {
     return manifest.version.trim();
@@ -2565,7 +2790,7 @@ async function consumeSnapshotUpdateNotice(pluginDir, currentVersion, env = proc
     );
     return `[agy-fast] Auto-updated v${state.lastAppliedFrom} -> v${currentVersion} (rules/hooks active now; reload Desktop/IDE window if MCP was already running).`;
   }
-  const installerPath = path6.join(pluginDir, "scripts", "install.mjs");
+  const installerPath = path7.join(pluginDir, "scripts", "install.mjs");
   const isManualInstall = state.availableInstallKind === "symlink" || state.availableInstallKind === "dev-source" || state.availableInstallKind === "git-dirty";
   if (state.availableVersion && compareSemver(state.availableVersion, currentVersion) > 0) {
     if (state.skippedVersion === state.availableVersion || state.notifiedAvailableVersion === state.availableVersion) {
@@ -2604,7 +2829,7 @@ async function consumeSnapshotUpdateNotice(pluginDir, currentVersion, env = proc
   return null;
 }
 function spawnBackgroundUpdateCheck(pluginDir, env = process.env) {
-  const updaterPath = path6.join(pluginDir, "dist", "updater.mjs");
+  const updaterPath = path7.join(pluginDir, "dist", "updater.mjs");
   try {
     const child = spawn2(
       process.execPath,
@@ -2726,8 +2951,8 @@ async function main() {
       writeAndExit("{}\n");
       return;
     }
-    const pluginDir = path7.resolve(
-      path7.dirname(fileURLToPath(import.meta.url)),
+    const pluginDir = path8.resolve(
+      path8.dirname(fileURLToPath(import.meta.url)),
       ".."
     );
     const workspaceDir = await resolveSessionWorkspaceDir(
@@ -2766,7 +2991,7 @@ async function main() {
           process.env
         );
         if (shouldTriggerBackgroundCheck(state, Date.now(), settings.checkIntervalMs)) {
-          const updaterPath = path7.join(pluginDir, "dist", "updater.mjs");
+          const updaterPath = path8.join(pluginDir, "dist", "updater.mjs");
           const hasUpdater = await fs5.access(updaterPath).then(() => true).catch(() => false);
           if (hasUpdater) {
             await writeUpdateState(

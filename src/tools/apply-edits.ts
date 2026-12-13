@@ -39,7 +39,10 @@ import {
 } from "../utils/output-filter.js";
 import { formatDidYouMeanSuffix, isEnoentError } from "../utils/path-suggest.js";
 import { reserveSpill } from "../utils/spill.js";
-import { invalidateCachesAfterWrite } from "../utils/workspace-cache.js";
+import {
+  bumpWorkspaceEpoch,
+  invalidateCachesAfterWrite,
+} from "../utils/workspace-cache.js";
 
 export interface EditHunk {
   target: string;
@@ -1349,7 +1352,10 @@ async function findMissingAncestorDirs(dir: string): Promise<string[]> {
 // still validate snapshots but do not share this in-memory lock.
 let pendingEditCommit = Promise.resolve();
 
-async function commitPlannedWrites(plans: PlannedWrite[]): Promise<void> {
+async function commitPlannedWrites(
+  plans: PlannedWrite[],
+  workspaceCwd?: string,
+): Promise<void> {
   const previous = pendingEditCommit;
   let release!: () => void;
   pendingEditCommit = new Promise<void>((resolve) => {
@@ -1393,6 +1399,9 @@ async function commitPlannedWrites(plans: PlannedWrite[]): Promise<void> {
     }
     if (affectedPaths.length > 0) {
       invalidateCachesAfterWrite(affectedPaths, createdAny);
+      if (workspaceCwd) {
+        bumpWorkspaceEpoch(workspaceCwd);
+      }
     }
   } finally {
     release();
@@ -2776,7 +2785,7 @@ export async function runApplyEdits(
   // Phase 2: write valid planned files (unless dryRun)
   if (!input.dryRun) {
     try {
-      await commitPlannedWrites(plans);
+      await commitPlannedWrites(plans, baseCwd);
     } catch (err) {
       return {
         text: truncateWithByteNotice(err instanceof Error ? err.message : String(err), DEFAULT_INLINE_MAX_BYTES),

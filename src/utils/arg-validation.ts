@@ -146,3 +146,72 @@ export function formatCorruptedArrayError(options: {
     `Hint: untyped call_mcp_tool Arguments can occasionally collapse nested objects/arrays into booleans, null, or an empty array. Do NOT retry the same ${options.toolName} payload — ${options.fallbackAdvice}`,
   ].join("\n");
 }
+
+/**
+ * Benign stray meta fields frequently injected by LLM tool callers/hosts.
+ * Stripped before tool validation when not declared in the tool's inputSchema.
+ */
+export const BENIGN_LLM_META_FIELDS: ReadonlySet<string> = new Set([
+  "explanation",
+  "reasoning",
+  "thought",
+  "rationale",
+  "toolSummary",
+  "tool_summary",
+]);
+
+/**
+ * Tolerates common LLM argument quirks before tool validation:
+ * 1. Strips benign stray meta fields not declared in `inputSchema.properties`.
+ * 2. Auto-coerces valid JSON-stringified array/object values when the schema
+ *    property declares `type: "array"` or `type: "object"`. Invalid JSON or
+ *    mismatched decoded types are left untouched so tool-specific error
+ *    messages and string-mode compatibility remain intact.
+ */
+export function sanitizeToolArguments(
+  args: Record<string, unknown>,
+  inputSchema?: Record<string, unknown>,
+): Record<string, unknown> {
+  const properties =
+    inputSchema && isPlainObject(inputSchema.properties)
+      ? (inputSchema.properties as Record<string, unknown>)
+      : null;
+
+  const out: Record<string, unknown> = {};
+  for (const [key, val] of Object.entries(args)) {
+    const hasSchemaProp =
+      properties !== null && Object.prototype.hasOwnProperty.call(properties, key);
+    if (BENIGN_LLM_META_FIELDS.has(key) && !hasSchemaProp) {
+      continue;
+    }
+
+    if (hasSchemaProp && typeof val === "string") {
+      const propSchema = properties[key];
+      const expectedType = isPlainObject(propSchema) ? propSchema.type : undefined;
+      if (expectedType === "array" || expectedType === "object") {
+        const trimmed = val.trim();
+        if (
+          (expectedType === "array" && trimmed.startsWith("[")) ||
+          (expectedType === "object" && trimmed.startsWith("{"))
+        ) {
+          try {
+            const parsed: unknown = JSON.parse(trimmed);
+            if (expectedType === "array" && Array.isArray(parsed)) {
+              out[key] = parsed;
+              continue;
+            }
+            if (expectedType === "object" && isPlainObject(parsed)) {
+              out[key] = parsed;
+              continue;
+            }
+          } catch {
+            // Leave malformed JSON untouched so downstream validation reports a clear error
+          }
+        }
+      }
+    }
+
+    out[key] = val;
+  }
+  return out;
+}

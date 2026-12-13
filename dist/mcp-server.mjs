@@ -114,6 +114,47 @@ function formatCorruptedArrayError(options) {
     `Hint: untyped call_mcp_tool Arguments can occasionally collapse nested objects/arrays into booleans, null, or an empty array. Do NOT retry the same ${options.toolName} payload \u2014 ${options.fallbackAdvice}`
   ].join("\n");
 }
+var BENIGN_LLM_META_FIELDS = /* @__PURE__ */ new Set([
+  "explanation",
+  "reasoning",
+  "thought",
+  "rationale",
+  "toolSummary",
+  "tool_summary"
+]);
+function sanitizeToolArguments(args, inputSchema) {
+  const properties = inputSchema && isPlainObject(inputSchema.properties) ? inputSchema.properties : null;
+  const out = {};
+  for (const [key, val] of Object.entries(args)) {
+    const hasSchemaProp = properties !== null && Object.prototype.hasOwnProperty.call(properties, key);
+    if (BENIGN_LLM_META_FIELDS.has(key) && !hasSchemaProp) {
+      continue;
+    }
+    if (hasSchemaProp && typeof val === "string") {
+      const propSchema = properties[key];
+      const expectedType = isPlainObject(propSchema) ? propSchema.type : void 0;
+      if (expectedType === "array" || expectedType === "object") {
+        const trimmed = val.trim();
+        if (expectedType === "array" && trimmed.startsWith("[") || expectedType === "object" && trimmed.startsWith("{")) {
+          try {
+            const parsed = JSON.parse(trimmed);
+            if (expectedType === "array" && Array.isArray(parsed)) {
+              out[key] = parsed;
+              continue;
+            }
+            if (expectedType === "object" && isPlainObject(parsed)) {
+              out[key] = parsed;
+              continue;
+            }
+          } catch {
+          }
+        }
+      }
+    }
+    out[key] = val;
+  }
+  return out;
+}
 
 // src/utils/error-hydrate.ts
 import fs2 from "node:fs";
@@ -5487,6 +5528,8 @@ var FILE_INDEX_MAX_DIRS = 2e3;
 var outlineCache = /* @__PURE__ */ new Map();
 var fileIndexCache = /* @__PURE__ */ new Map();
 var inFlightFileIndex = /* @__PURE__ */ new Map();
+var workspaceEpochs = /* @__PURE__ */ new Map();
+var MAX_TRACKED_EPOCHS = 64;
 var fileIndexGeneration = 0;
 function normalizeCachePath(p) {
   const resolved = path4.resolve(p);
@@ -5498,6 +5541,39 @@ function normalizeInvalidationPath(p) {
 }
 function getWorkspaceFileIndexGeneration() {
   return fileIndexGeneration;
+}
+function getWorkspaceEpoch(cwd) {
+  const key = normalizeInvalidationPath(cwd);
+  return workspaceEpochs.get(key) ?? 0;
+}
+function evictFileIndexCacheForRoot(normRootTarget) {
+  for (const [key, entry] of fileIndexCache.entries()) {
+    const normRoot = normalizeInvalidationPath(entry.rootDir);
+    const normRealRoot = entry.realRootDir ? normalizeInvalidationPath(entry.realRootDir) : null;
+    if (isPathUnderRoot(normRootTarget, normRoot) || isPathUnderRoot(normRoot, normRootTarget) || normRealRoot !== null && (isPathUnderRoot(normRootTarget, normRealRoot) || isPathUnderRoot(normRealRoot, normRootTarget))) {
+      fileIndexCache.delete(key);
+    }
+  }
+}
+function bumpWorkspaceEpoch(cwd) {
+  const normCwd = normalizeInvalidationPath(cwd);
+  const next = (workspaceEpochs.get(normCwd) ?? 0) + 1;
+  if (!workspaceEpochs.has(normCwd) && workspaceEpochs.size >= MAX_TRACKED_EPOCHS) {
+    const oldest = workspaceEpochs.keys().next().value;
+    if (oldest !== void 0) {
+      workspaceEpochs.delete(oldest);
+    }
+  }
+  workspaceEpochs.delete(normCwd);
+  workspaceEpochs.set(normCwd, next);
+  for (const [trackedRoot, trackedEpoch] of [...workspaceEpochs.entries()]) {
+    if (trackedRoot === normCwd) continue;
+    if (isPathUnderRoot(normCwd, trackedRoot) || isPathUnderRoot(trackedRoot, normCwd)) {
+      workspaceEpochs.set(trackedRoot, trackedEpoch + 1);
+    }
+  }
+  evictFileIndexCacheForRoot(normCwd);
+  return next;
 }
 function fileIndexKey(rootDir, includeHidden) {
   return `${normalizeCachePath(rootDir)}\0${includeHidden ? "1" : "0"}`;
@@ -5561,6 +5637,11 @@ function isPathUnderRoot(normTarget, normRoot) {
 function invalidateWorkspaceFileIndexForPath(absPath) {
   fileIndexGeneration++;
   const normTarget = normalizeInvalidationPath(absPath);
+  for (const [trackedRoot, trackedEpoch] of [...workspaceEpochs.entries()]) {
+    if (isPathUnderRoot(normTarget, trackedRoot)) {
+      workspaceEpochs.set(trackedRoot, trackedEpoch + 1);
+    }
+  }
   for (const [key, entry] of fileIndexCache.entries()) {
     const normRoot = normalizeInvalidationPath(entry.rootDir);
     const normRealRoot = entry.realRootDir ? normalizeInvalidationPath(entry.realRootDir) : null;
@@ -5589,10 +5670,13 @@ function getCachedWorkspaceFileIndex(rootDir, includeHidden = false, nowMs = Dat
   fileIndexCache.set(key, entry);
   return entry;
 }
-function storeWorkspaceFileIndex(entry, expectedGeneration) {
-  if (entry.truncated || entry.timedOut || entry.dirsTruncated) return;
+function storeWorkspaceFileIndex(entry, expectedGeneration, expectedEpoch) {
+  if (entry.truncated || entry.timedOut || entry.dirsTruncated) return false;
   if (expectedGeneration !== void 0 && expectedGeneration !== fileIndexGeneration) {
-    return;
+    return false;
+  }
+  if (expectedEpoch !== void 0 && expectedEpoch !== getWorkspaceEpoch(entry.rootDir)) {
+    return false;
   }
   const key = fileIndexKey(entry.rootDir, entry.includeHidden);
   if (fileIndexCache.has(key)) {
@@ -5604,6 +5688,7 @@ function storeWorkspaceFileIndex(entry, expectedGeneration) {
     }
   }
   fileIndexCache.set(key, entry);
+  return true;
 }
 async function getOrBuildWorkspaceFileIndex(rootDir, options = {}) {
   const resolvedRoot = path4.resolve(rootDir);
@@ -5614,11 +5699,12 @@ async function getOrBuildWorkspaceFileIndex(rootDir, options = {}) {
   const maxFiles = Math.min(options.maxFiles ?? FILE_INDEX_MAX_FILES, FILE_INDEX_MAX_FILES);
   const maxDirs = Math.min(options.maxDirs ?? FILE_INDEX_MAX_DIRS, FILE_INDEX_MAX_DIRS);
   const timeoutMs = options.timeoutMs ?? 80;
+  const startGen = fileIndexGeneration;
+  const startEpoch = getWorkspaceEpoch(resolvedRoot);
   const baseKey = fileIndexKey(resolvedRoot, includeHidden);
-  const inFlightKey = `${baseKey}\0${maxFiles}\0${maxDirs}`;
+  const inFlightKey = `${baseKey}\0${maxFiles}\0${maxDirs}\0${startEpoch}`;
   const existing = inFlightFileIndex.get(inFlightKey);
   if (existing) return existing;
-  const startGen = fileIndexGeneration;
   const promise = (async () => {
     try {
       const [st, realRootDir] = await Promise.all([
@@ -5653,7 +5739,7 @@ async function getOrBuildWorkspaceFileIndex(rootDir, options = {}) {
         dirsTruncated: Boolean(walked.dirsTruncated),
         createdAtMs: Date.now()
       };
-      storeWorkspaceFileIndex(index, startGen);
+      storeWorkspaceFileIndex(index, startGen, startEpoch);
       return index;
     } catch {
       return {
@@ -7381,7 +7467,7 @@ async function findMissingAncestorDirs(dir) {
   return missing;
 }
 var pendingEditCommit = Promise.resolve();
-async function commitPlannedWrites(plans) {
+async function commitPlannedWrites(plans, workspaceCwd) {
   const previous = pendingEditCommit;
   let release;
   pendingEditCommit = new Promise((resolve) => {
@@ -7421,6 +7507,9 @@ async function commitPlannedWrites(plans) {
     }
     if (affectedPaths.length > 0) {
       invalidateCachesAfterWrite(affectedPaths, createdAny);
+      if (workspaceCwd) {
+        bumpWorkspaceEpoch(workspaceCwd);
+      }
     }
   } finally {
     release();
@@ -8547,7 +8636,7 @@ Example: ${TOOL_VALIDATION_EXAMPLES.apply_edits}`;
   }
   if (!input.dryRun) {
     try {
-      await commitPlannedWrites(plans);
+      await commitPlannedWrites(plans, baseCwd);
     } catch (err) {
       return {
         text: truncateWithByteNotice(err instanceof Error ? err.message : String(err), DEFAULT_INLINE_MAX_BYTES),
@@ -18220,6 +18309,7 @@ async function runFuzzyQuery(query, searchRoot, baseCwd, isFileTarget, budget) {
     return "(no files matched before scan budget reached \u2014 narrow 'path')";
   }
   const indexGen = getWorkspaceFileIndexGeneration();
+  const indexEpoch = getWorkspaceEpoch(searchRoot);
   const walked = isFileTarget ? { files: [searchRoot], truncated: false, timedOut: false, dirsTruncated: false } : await walkFiles(searchRoot, {
     maxFiles: 8e3,
     includeHidden,
@@ -18241,7 +18331,8 @@ async function runFuzzyQuery(query, searchRoot, baseCwd, isFileTarget, budget) {
         dirsTruncated: false,
         createdAtMs: Date.now()
       },
-      indexGen
+      indexGen,
+      indexEpoch
     );
   }
   const candidates = walked.files.map((file) => relativeFile(baseCwd, path11.resolve(searchRoot, file))).filter((rel) => !isFileTarget || matchesCandidate(rel));
@@ -23005,7 +23096,9 @@ var McpStdioServer = class {
         };
       }
       try {
-        const needRoots = this.clientSupportsRoots && Boolean(this.onWorkspaceRoots) && (this.shouldRequestRoots ? this.shouldRequestRoots(name, args) : true);
+        const toolDef = typeof tool.definition === "function" ? tool.definition() : tool.definition;
+        const sanitizedArgs = sanitizeToolArguments(args, toolDef.inputSchema);
+        const needRoots = this.clientSupportsRoots && Boolean(this.onWorkspaceRoots) && (this.shouldRequestRoots ? this.shouldRequestRoots(name, sanitizedArgs) : true);
         if (needRoots) {
           if (this.rootsDirty && !this.stdinEnded) {
             this.rootsDirty = false;
@@ -23013,7 +23106,7 @@ var McpStdioServer = class {
           }
           await this.waitForRoots();
         }
-        const res = await tool.handler(args);
+        const res = await tool.handler(sanitizedArgs);
         return {
           jsonrpc: "2.0",
           id,
@@ -24061,6 +24154,44 @@ var ALL_MCP_TOOLS = [
   "run_checks"
 ];
 var ALL_MCP_TOOL_SET = new Set(ALL_MCP_TOOLS);
+var TOOL_ANNOTATIONS = {
+  batch_search: {
+    readOnlyHint: true,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: false
+  },
+  read_slices: {
+    readOnlyHint: true,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: false
+  },
+  quick_outline: {
+    readOnlyHint: true,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: false
+  },
+  apply_edits: {
+    readOnlyHint: false,
+    destructiveHint: false,
+    idempotentHint: false,
+    openWorldHint: false
+  },
+  run_checks: {
+    readOnlyHint: false,
+    destructiveHint: false,
+    idempotentHint: false,
+    openWorldHint: true
+  }
+};
+function parseToolAnnotationsFlag(raw) {
+  if (typeof raw === "boolean") return raw;
+  if (typeof raw !== "string") return false;
+  const normalized = raw.trim().toLowerCase();
+  return normalized === "1" || normalized === "true";
+}
 function parseToolFilter(raw, sourceLabel = "--tools") {
   const parts = raw.split(",").map((s) => s.trim());
   if (parts.length === 0 || parts.some((p) => p.length === 0)) {
@@ -24138,10 +24269,15 @@ function sanitizeSchemaToMinimalSubset(node) {
 function parseMcpServerCliArgs(argv, env = process.env) {
   let schemaCompat;
   let tools;
+  let toolAnnotations;
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === "-h" || arg === "--help") {
       return { ok: true, help: true };
+    }
+    if (arg === "--tool-annotations") {
+      toolAnnotations = true;
+      continue;
     }
     if (arg === "--tools" || arg.startsWith("--tools=")) {
       let rawTools;
@@ -24204,7 +24340,7 @@ function parseMcpServerCliArgs(argv, env = process.env) {
       }
     }
   }
-  return { ok: true, help: false, schemaCompat, tools };
+  return { ok: true, help: false, schemaCompat, tools, toolAnnotations };
 }
 function parseServerCliArgs(argv, env = process.env) {
   const parsed = parseMcpServerCliArgs(argv, env);
@@ -24217,7 +24353,8 @@ function parseServerCliArgs(argv, env = process.env) {
   return {
     help: false,
     schemaCompat: parsed.schemaCompat,
-    tools: parsed.tools
+    tools: parsed.tools,
+    toolAnnotations: parsed.toolAnnotations
   };
 }
 function printMcpServerHelp() {
@@ -24226,8 +24363,8 @@ function printMcpServerHelp() {
       "agy-fast MCP stdio server",
       "",
       "Usage:",
-      "  agy-fast-mcp [--tools <tool1,tool2,...>] [--schema-compat <standard|minimal>]",
-      "  agy-fast mcp [--tools <tool1,tool2,...>] [--schema-compat <standard|minimal>]",
+      "  agy-fast-mcp [--tools <tool1,tool2,...>] [--schema-compat <standard|minimal>] [--tool-annotations]",
+      "  agy-fast mcp [--tools <tool1,tool2,...>] [--schema-compat <standard|minimal>] [--tool-annotations]",
       "  agy-fast-mcp --cli <search|outline|slice|edit|check> [args...]",
       "",
       "Options:",
@@ -24238,6 +24375,8 @@ function printMcpServerHelp() {
       "      Schema keyword profile for tools/list (env: AGY_FAST_SCHEMA_COMPAT).",
       "      'minimal' strips numeric/array range keywords (minimum/maximum/minItems/maxItems)",
       "      for strict JSON Schema subset hosts while keeping all runtime checks intact.",
+      "  --tool-annotations",
+      "      Emit optional MCP ToolAnnotations hints on tools/list (env: AGY_FAST_TOOL_ANNOTATIONS=1).",
       "  -h, --help",
       "      Show this help message.",
       ""
@@ -24316,7 +24455,13 @@ function createAgyFastServer(options = {}) {
   const selectedTools = options.tools !== void 0 ? normalizeProvidedTools(options.tools) : void 0;
   const shouldRegister = (name) => !selectedTools || selectedTools.has(name);
   const schemaCompat = options.schemaCompat ?? parseSchemaCompatMode(env.AGY_FAST_SCHEMA_COMPAT) ?? "standard";
-  const applySchemaCompat = (def) => schemaCompat === "minimal" ? { ...def, inputSchema: sanitizeSchemaToMinimalSubset(def.inputSchema) } : def;
+  const emitToolAnnotations = options.toolAnnotations ?? parseToolAnnotationsFlag(env.AGY_FAST_TOOL_ANNOTATIONS);
+  const applySchemaCompat = (def) => {
+    const withSchema = schemaCompat === "minimal" ? { ...def, inputSchema: sanitizeSchemaToMinimalSubset(def.inputSchema) } : def;
+    if (!emitToolAnnotations) return withSchema;
+    const annotations = TOOL_ANNOTATIONS[def.name];
+    return annotations ? { ...withSchema, annotations } : withSchema;
+  };
   let hostCompat = resolveHostCompat({
     env,
     configEditsFormat: savedEditsFormat
@@ -24658,7 +24803,8 @@ function main() {
   }
   const server = createAgyFastServer({
     schemaCompat: cliParsed.schemaCompat,
-    tools: cliParsed.tools
+    tools: cliParsed.tools,
+    toolAnnotations: cliParsed.toolAnnotations
   });
   let flushing = false;
   const exitImmediately = () => {

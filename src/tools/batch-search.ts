@@ -39,6 +39,7 @@ import {
 import { formatDidYouMeanSuffix, isEnoentError } from "../utils/path-suggest.js";
 import { reserveSpill } from "../utils/spill.js";
 import {
+  getWorkspaceEpoch,
   getWorkspaceFileIndexGeneration,
   storeWorkspaceFileIndex,
 } from "../utils/workspace-cache.js";
@@ -2219,6 +2220,7 @@ async function runFuzzyQuery(
     return "(no files matched before scan budget reached — narrow 'path')";
   }
   const indexGen = getWorkspaceFileIndexGeneration();
+  const indexEpoch = getWorkspaceEpoch(searchRoot);
   const walked = isFileTarget
     ? { files: [searchRoot], truncated: false, timedOut: false, dirsTruncated: false }
     : await walkFiles(searchRoot, {
@@ -2250,6 +2252,7 @@ async function runFuzzyQuery(
         createdAtMs: Date.now(),
       },
       indexGen,
+      indexEpoch,
     );
   }
   const candidates = walked.files
