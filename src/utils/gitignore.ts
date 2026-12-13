@@ -476,6 +476,17 @@ export interface IgnoreIoOptions {
   runBoundedIo?: <T>(fn: () => Promise<T>) => Promise<T | null>;
 }
 
+type IgnoreReadResult =
+  | { status: "ok"; text: string }
+  | { status: "missing" }
+  | { status: "aborted" };
+
+/**
+ * Tracks in-flight cache promises that aborted due to a caller's deadline/truncation
+ * so neither subsequent nor concurrently-awaiting sibling queries ever inherit `[]`.
+ */
+const abortedIgnorePromises = new WeakSet<Promise<GitignoreRule[]>>();
+
 function isDeadlineExpired(deadline?: number | null): boolean {
   return deadline !== undefined && deadline !== null && Date.now() >= deadline;
 }
@@ -494,16 +505,19 @@ async function runIo<T>(
 async function readIgnoreFileSafe(
   filePath: string,
   ioOpts?: IgnoreIoOptions,
-): Promise<string | null> {
-  return runIo(async () => {
+): Promise<IgnoreReadResult> {
+  const res = await runIo(async (): Promise<IgnoreReadResult> => {
     try {
       const st = await fs.stat(filePath);
-      if (!st.isFile() || st.size > MAX_IGNORE_FILE_BYTES) return null;
-      return await fs.readFile(filePath, "utf8");
+      if (!st.isFile() || st.size > MAX_IGNORE_FILE_BYTES) {
+        return { status: "missing" };
+      }
+      return { status: "ok", text: await fs.readFile(filePath, "utf8") };
     } catch {
-      return null;
+      return { status: "missing" };
     }
   }, ioOpts);
+  return res ?? { status: "aborted" };
 }
 
 /**
@@ -697,13 +711,35 @@ export async function loadSingleIgnoreFile(
   const ignoreCache = ioOpts.ignoreCache;
   const maxEntries = ioOpts.maxIgnoreCacheEntries ?? DEFAULT_MAX_IGNORE_CACHE_ENTRIES;
   const cacheKey = `${filePath}\0${baseDir}\0${priority}`;
-  const cached = ignoreCache?.get(cacheKey);
-  if (cached) return cached;
+
+  while (true) {
+    const cached = ignoreCache?.get(cacheKey);
+    if (!cached) break;
+    const cachedRules = await cached;
+    if (!abortedIgnorePromises.has(cached)) {
+      return cachedRules;
+    }
+    // Cached load was aborted by another query's truncation/deadline; ensure evicted
+    // and retry under this caller's own budget if still active.
+    if (ignoreCache?.get(cacheKey) === cached) {
+      ignoreCache.delete(cacheKey);
+    }
+    if (isDeadlineExpired(ioOpts.deadline)) return [];
+  }
+
   if (isDeadlineExpired(ioOpts.deadline)) return [];
 
-  const p = readIgnoreFileSafe(filePath, ioOpts).then((text) =>
-    text ? parseGitignoreRules(text, baseDir, priority) : [],
-  );
+  let p!: Promise<GitignoreRule[]>;
+  p = readIgnoreFileSafe(filePath, ioOpts).then((res) => {
+    if (res.status === "aborted") {
+      abortedIgnorePromises.add(p);
+      if (ignoreCache?.get(cacheKey) === p) {
+        ignoreCache.delete(cacheKey);
+      }
+      return [];
+    }
+    return res.status === "ok" ? parseGitignoreRules(res.text, baseDir, priority) : [];
+  });
   if (ignoreCache && ignoreCache.size < maxEntries) {
     ignoreCache.set(cacheKey, p);
   }

@@ -466,6 +466,7 @@ function isGitignored(relPosix, isDir, rules, rootPrefix = "") {
   }
   return ignored;
 }
+var abortedIgnorePromises = /* @__PURE__ */ new WeakSet();
 function isDeadlineExpired(deadline) {
   return deadline !== void 0 && deadline !== null && Date.now() >= deadline;
 }
@@ -477,15 +478,18 @@ async function runIo(fn, ioOpts) {
   return fn();
 }
 async function readIgnoreFileSafe(filePath, ioOpts) {
-  return runIo(async () => {
+  const res = await runIo(async () => {
     try {
       const st = await fs.stat(filePath);
-      if (!st.isFile() || st.size > MAX_IGNORE_FILE_BYTES) return null;
-      return await fs.readFile(filePath, "utf8");
+      if (!st.isFile() || st.size > MAX_IGNORE_FILE_BYTES) {
+        return { status: "missing" };
+      }
+      return { status: "ok", text: await fs.readFile(filePath, "utf8") };
     } catch {
-      return null;
+      return { status: "missing" };
     }
   }, ioOpts);
+  return res ?? { status: "aborted" };
 }
 async function resolveGitExcludePaths(gitRoot, ioOpts) {
   const res = await runIo(async () => {
@@ -621,12 +625,30 @@ async function loadSingleIgnoreFile(filePath, baseDir, priorityOrCache, ioOptsAr
   const ignoreCache = ioOpts.ignoreCache;
   const maxEntries = ioOpts.maxIgnoreCacheEntries ?? DEFAULT_MAX_IGNORE_CACHE_ENTRIES;
   const cacheKey = `${filePath}\0${baseDir}\0${priority}`;
-  const cached = ignoreCache?.get(cacheKey);
-  if (cached) return cached;
+  while (true) {
+    const cached = ignoreCache?.get(cacheKey);
+    if (!cached) break;
+    const cachedRules = await cached;
+    if (!abortedIgnorePromises.has(cached)) {
+      return cachedRules;
+    }
+    if (ignoreCache?.get(cacheKey) === cached) {
+      ignoreCache.delete(cacheKey);
+    }
+    if (isDeadlineExpired(ioOpts.deadline)) return [];
+  }
   if (isDeadlineExpired(ioOpts.deadline)) return [];
-  const p = readIgnoreFileSafe(filePath, ioOpts).then(
-    (text) => text ? parseGitignoreRules(text, baseDir, priority) : []
-  );
+  let p;
+  p = readIgnoreFileSafe(filePath, ioOpts).then((res) => {
+    if (res.status === "aborted") {
+      abortedIgnorePromises.add(p);
+      if (ignoreCache?.get(cacheKey) === p) {
+        ignoreCache.delete(cacheKey);
+      }
+      return [];
+    }
+    return res.status === "ok" ? parseGitignoreRules(res.text, baseDir, priority) : [];
+  });
   if (ignoreCache && ignoreCache.size < maxEntries) {
     ignoreCache.set(cacheKey, p);
   }
@@ -1196,15 +1218,6 @@ async function walkFiles(rootDir, options = {}) {
   };
   let gitignoreRootPrefix = "";
   let initialIgnoreRules = [];
-  if (respectGitignore) {
-    const ancestorCtx = await loadAncestorIgnoreContext(
-      resolvedRoot,
-      ignoreIoOpts,
-      ignoreBoundaryRoot
-    );
-    gitignoreRootPrefix = ancestorCtx.rootPrefix;
-    initialIgnoreRules = ancestorCtx.rules;
-  }
   const scanDir = async (dir, relDir, inheritedRules, bypassGitignore) => {
     const readRes = await readDirBounded(dir);
     if (readRes.status !== "scanned") {
@@ -1225,6 +1238,9 @@ async function walkFiles(rootDir, options = {}) {
       if (presentIgnoreFiles.size > 0) {
         const dirBase = gitignoreRootPrefix ? relDir ? `${gitignoreRootPrefix}/${relDir}` : gitignoreRootPrefix : relDir;
         const localRules = await loadDirIgnoreRules(dir, dirBase, presentIgnoreFiles, ignoreIoOpts);
+        if (!canStartRead()) {
+          return { status: stoppedStatus(), localFiles: [], subdirs: [], activeRules };
+        }
         if (localRules.length > 0) {
           activeRules = [...inheritedRules, ...localRules];
         }
@@ -1341,6 +1357,24 @@ async function walkFiles(rootDir, options = {}) {
     return true;
   }
   try {
+    if (respectGitignore) {
+      const ancestorCtx = await loadAncestorIgnoreContext(
+        resolvedRoot,
+        ignoreIoOpts,
+        ignoreBoundaryRoot
+      );
+      if (!canStartRead()) {
+        return {
+          files,
+          truncated,
+          ...timedOut ? { timedOut: true } : {},
+          ...dirsTruncated ? { dirsTruncated: true } : {},
+          ...permissionDeniedCount > 0 ? { permissionDeniedCount } : {}
+        };
+      }
+      gitignoreRootPrefix = ancestorCtx.rootPrefix;
+      initialIgnoreRules = ancestorCtx.rules;
+    }
     await visit(resolvedRoot, "", 0, initialIgnoreRules, false);
   } finally {
     if (timeoutTimer) clearTimeout(timeoutTimer);
@@ -5144,7 +5178,7 @@ function resolvePosixShellOption(env = process.env, platform = process.platform,
   if (platform === "win32") return true;
   const isAndroid = platform === "android";
   const rawPrefix = env.PREFIX?.trim() ?? "";
-  const prefix = rawPrefix && path3.posix.isAbsolute(rawPrefix) ? path3.posix.normalize(rawPrefix).replace(/\/+$/, "") : "";
+  const prefix = rawPrefix && path4.posix.isAbsolute(rawPrefix) ? path4.posix.normalize(rawPrefix).replace(/\/+$/, "") : "";
   const hasAndroidPrefix = Boolean(
     prefix && (isAndroid || Boolean(env.TERMUX_VERSION) || /^\/data\/(?:data|user\/\d+)\//.test(prefix))
   );
@@ -5159,14 +5193,14 @@ function resolvePosixShellOption(env = process.env, platform = process.platform,
   }
   const candidates = [];
   if (prefix) {
-    candidates.push(path3.posix.join(prefix, "bin", "sh"));
+    candidates.push(path4.posix.join(prefix, "bin", "sh"));
   }
   const { value: rawPath } = getEnvPathKeyAndValue(env, platform);
   if (rawPath) {
     for (const rawDir of rawPath.split(":")) {
       const dir = rawDir.trim();
-      if (dir && path3.posix.isAbsolute(dir)) {
-        candidates.push(path3.posix.join(dir, "sh"));
+      if (dir && path4.posix.isAbsolute(dir)) {
+        candidates.push(path4.posix.join(dir, "sh"));
       }
     }
   }
@@ -5180,7 +5214,7 @@ function resolvePosixShellOption(env = process.env, platform = process.platform,
     }
   }
   const envShell = env.SHELL?.trim() ?? "";
-  if (envShell && path3.posix.isAbsolute(envShell) && !NON_POSIX_SHELL_RE.test(envShell) && checkExecutable(envShell)) {
+  if (envShell && path4.posix.isAbsolute(envShell) && !NON_POSIX_SHELL_RE.test(envShell) && checkExecutable(envShell)) {
     return envShell;
   }
   return true;
@@ -18896,6 +18930,7 @@ async function runFuzzyQuery(query, searchRoot, baseCwd, isFileTarget, budget) {
     return "(no files matched before scan budget reached \u2014 narrow 'path')";
   }
   const indexGen = getWorkspaceFileIndexGeneration();
+  const unignoreGitignoreDir = rawGlob && !globNegated ? (dirName) => globTargetsDir(rawGlob, dirName) : void 0;
   const walked = isFileTarget ? { files: [searchRoot], truncated: false, timedOut: false, dirsTruncated: false } : await walkFiles(searchRoot, {
     maxFiles: 8e3,
     includeHidden,
@@ -18905,7 +18940,8 @@ async function runFuzzyQuery(query, searchRoot, baseCwd, isFileTarget, budget) {
     dirCache: budget.dirCache,
     respectGitignore: true,
     ignoreCache: budget.ignoreCache,
-    ignoreBoundaryRoot: baseCwd
+    ignoreBoundaryRoot: baseCwd,
+    unignoreGitignoreDir
   });
   if (!isFileTarget && !query.fileType && !query.glob && !walked.truncated && !walked.timedOut && !walked.dirsTruncated) {
     const realRootDir = await fs10.realpath(searchRoot).catch(() => searchRoot);

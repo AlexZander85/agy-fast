@@ -369,6 +369,92 @@ describe("gitignore-aware walkFiles + glob/fuzzy/Node parity", () => {
       assert.match(secs[2]!, /\(no matches\)/);
       assert.match(secs[3]!, /\(no files matched\)/);
       assert.match(secs[4]!, /video\/research\/deep\/research-junk\.ts/);
+
+      // P2: fuzzy query with an explicit positive glob targeting a gitignored directory
+      const fuzzyTargeted = await runBatchSearch(
+        {
+          cwd: root,
+          queries: [{ type: "fuzzy", pattern: "junk", glob: "video/research/**" }],
+        },
+        { forceNodeFallback: true },
+      );
+      assert.equal(fuzzyTargeted.isError, false);
+      assert.match(fuzzyTargeted.text, /video\/research\/deep\/research-junk\.ts/);
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("evicts aborted ignore loads from shared ignoreCache so concurrent and later sibling queries never inherit []", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-ignore-abort-"));
+    try {
+      const ignorePath = path.join(root, ".gitignore");
+      await fs.writeFile(ignorePath, "secret/\n*.secret.ts\n", "utf8");
+
+      const sharedCache = new Map<string, Promise<ReturnType<typeof parseGitignoreRules>>>();
+      let releaseAborted!: () => void;
+      const abortedGate = new Promise<void>((resolve) => {
+        releaseAborted = resolve;
+      });
+
+      // Query 1 starts loading and aborts inside runBoundedIo (returns null)
+      const q1 = loadSingleIgnoreFile(ignorePath, "", 0, {
+        ignoreCache: sharedCache,
+        runBoundedIo: async () => {
+          await abortedGate;
+          return null;
+        },
+      });
+
+      // Sibling Query 2 arrives while q1's in-flight promise is still in sharedCache
+      const q2 = loadSingleIgnoreFile(ignorePath, "", 0, {
+        ignoreCache: sharedCache,
+      });
+
+      releaseAborted();
+      const [rules1, rules2] = await Promise.all([q1, q2]);
+      assert.equal(rules1.length, 0);
+      assert.ok(rules2.length >= 2, `expected sibling q2 to recover rules, got ${rules2.length}`);
+      assert.equal(isGitignored("secret", true, rules2), true);
+      assert.equal(isGitignored("app.secret.ts", false, rules2), true);
+
+      // Subsequent Query 3 also receives the healthy cached rules
+      const rules3 = await loadSingleIgnoreFile(ignorePath, "", 0, {
+        ignoreCache: sharedCache,
+      });
+      assert.equal(rules3.length, rules2.length);
+      assert.equal(isGitignored("secret", true, rules3), true);
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("aborts scanDir without leaking gitignored files if deadline expires during loadDirIgnoreRules", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-scandir-deadline-"));
+    try {
+      const ignorePath = path.join(root, ".gitignore");
+      await fs.writeFile(ignorePath, "secret.txt\n", "utf8");
+      await fs.writeFile(path.join(root, "secret.txt"), "top-secret\n", "utf8");
+      await fs.writeFile(path.join(root, "visible.txt"), "ok\n", "utf8");
+
+      // Pre-seed ignoreCache with a slow empty promise so deadline expires while scanDir awaits loadDirIgnoreRules
+      const slowCache = new Map<string, Promise<ReturnType<typeof parseGitignoreRules>>>();
+      const cacheKey = `${ignorePath}\x00\x000`;
+      slowCache.set(
+        cacheKey,
+        new Promise((resolve) => {
+          setTimeout(() => resolve([]), 40);
+        }),
+      );
+
+      const walked = await walkFiles(root, {
+        respectGitignore: true,
+        timeoutMs: 10,
+        ignoreCache: slowCache,
+      });
+      assert.equal(walked.truncated, true);
+      assert.equal(walked.timedOut, true);
+      assert.ok(!walked.files.includes("secret.txt"), "gitignored file must never leak on deadline expiry");
     } finally {
       await fs.rm(root, { recursive: true, force: true });
     }
