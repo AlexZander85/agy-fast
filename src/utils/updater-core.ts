@@ -24,6 +24,7 @@ export const UPDATER_RUNTIME_FILES = [
   "assets/logo.svg",
   "dist/mcp-server.mjs",
   "dist/session-start.mjs",
+  "dist/pre-invocation-handoff.mjs",
   "dist/benchmark.mjs",
   "dist/updater.mjs",
   "scripts/install.mjs",
@@ -875,18 +876,25 @@ export async function applyNodeCommandToHooksConfig(
   const hooksPath = path.join(pluginDir, "hooks.json");
   const cfg = await readJsonFile<Record<string, unknown>>(hooksPath);
   if (!cfg) return false;
-  const snapshot = cfg["agy-fast-snapshot"];
-  if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)) {
-    return false;
+  const hookEntries: Array<Record<string, unknown>> = [];
+  for (const group of Object.values(cfg)) {
+    if (!group || typeof group !== "object" || Array.isArray(group)) continue;
+    for (const eventHandlers of Object.values(group as Record<string, unknown>)) {
+      if (!Array.isArray(eventHandlers)) continue;
+      for (const entry of eventHandlers) {
+        if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+        const obj = entry as Record<string, unknown>;
+        if (typeof obj.command === "string") {
+          hookEntries.push(obj);
+        }
+      }
+    }
   }
-  const sessionStart = (snapshot as Record<string, unknown>).SessionStart;
-  if (!Array.isArray(sessionStart) || sessionStart.length === 0) {
+  if (hookEntries.length === 0) {
     return false;
   }
   let changed = false;
-  for (const entry of sessionStart) {
-    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
-    const obj = entry as Record<string, unknown>;
+  for (const obj of hookEntries) {
     if (typeof obj.command !== "string") continue;
     const nodeArgs = extractSessionStartNodeArgs(obj.command);
     if (!nodeArgs) continue;

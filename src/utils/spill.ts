@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { sliceUtf8Bytes } from "./output-filter.js";
 
-export type SpillToolName = "run_checks" | "apply_edits" | "batch_search";
+export type SpillToolName = "run_checks" | "apply_edits" | "batch_search" | "handoff";
 
 export const SPILL_MAX_FILE_BYTES = 2 * 1024 * 1024;
 export const SPILL_MAX_FILES = 20;

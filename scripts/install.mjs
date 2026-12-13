@@ -83,6 +83,7 @@ const RUNTIME_FILES = [
   "assets/logo.svg",
   "dist/mcp-server.mjs",
   "dist/session-start.mjs",
+  "dist/pre-invocation-handoff.mjs",
   "dist/benchmark.mjs",
   "dist/updater.mjs",
   "scripts/install.mjs",
@@ -2825,14 +2826,27 @@ async function applyNodeCommandToCopiedHooks(pluginDir, nodeCommand) {
   }
   const hooksPath = path.join(pluginDir, "hooks.json");
   const cfg = await readJsonSafe(hooksPath);
-  const sessionStart = cfg?.["agy-fast-snapshot"]?.SessionStart;
-  if (!Array.isArray(sessionStart) || sessionStart.length === 0) {
+  if (!cfg || typeof cfg !== "object" || Array.isArray(cfg)) {
+    return { applied: false, reason: "invalid-hooks-config" };
+  }
+  const hookEntries = [];
+  for (const group of Object.values(cfg)) {
+    if (!group || typeof group !== "object" || Array.isArray(group)) continue;
+    for (const eventHandlers of Object.values(group)) {
+      if (!Array.isArray(eventHandlers)) continue;
+      for (const entry of eventHandlers) {
+        if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+        if (typeof entry.command === "string") {
+          hookEntries.push(entry);
+        }
+      }
+    }
+  }
+  if (hookEntries.length === 0) {
     return { applied: false, reason: "invalid-hooks-config" };
   }
   let changed = false;
-  for (const entry of sessionStart) {
-    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
-    if (typeof entry.command !== "string") continue;
+  for (const entry of hookEntries) {
     const nodeArgs = extractSessionStartNodeArgs(entry.command);
     if (!nodeArgs) continue;
     const nextCmd = renderSessionStartHookCommand(nodeArgs, nodeCommand.trim());

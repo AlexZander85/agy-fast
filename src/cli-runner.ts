@@ -13,13 +13,23 @@ import {
 } from "./tools/read-slices.js";
 import { runChecks, type RunChecksInput } from "./tools/run-checks.js";
 import { detectUtf16Bom, resolvePath } from "./utils/fs-utils.js";
+import {
+  buildSessionDigest,
+  formatLocalSessionList,
+  formatSessionSearchResults,
+  listLocalSessions,
+  searchLocalSessions,
+  type HandoffDigestMode,
+  type SessionSearchScope,
+} from "./utils/session-handoff.js";
 
 export type CliCanonicalTool =
   | "batch_search"
   | "quick_outline"
   | "read_slices"
   | "apply_edits"
-  | "run_checks";
+  | "run_checks"
+  | "handoff";
 
 export interface CliIo {
   stdin?: NodeJS.ReadableStream & { isTTY?: boolean };
@@ -44,6 +54,7 @@ const TOOL_ALIASES: Record<string, CliCanonicalTool> = {
   check: "run_checks",
   checks: "run_checks",
   run_checks: "run_checks",
+  handoff: "handoff",
 };
 
 const UNKNOWN_COMMAND_HINTS: Record<string, string> = {
@@ -80,6 +91,9 @@ export function formatCliUsage(): string {
     "                          --path <file> --old <target> --new <replacement> [--replace-all] [--start-line <N>] [--end-line <N>]",
     "                          | --from-file <edits.json> | --json '<json>' | --json-b64 <base64> | --stdin",
     "                          (e.g. --cli edit --path src/a.ts --old 'v1' --new 'v2')",
+    "  handoff                 [target] [--list] [--query <q>] [--scope all|qa|tools|commands] [--regex]",
+    "                          [--mode compact|qa] [--preserve <csv>] [--drop <csv>] [--full]",
+    "                          [--pre-turns <N>] [--max-tool-chars <N>] [--max-bytes <N>] [--limit <N>] [--app-data <dir>]",
     "",
     "JSON input (works for every command using the exact MCP tool schema):",
     "  --json '<json>'         Pass tool arguments JSON object (or shorthand array) inline",
@@ -374,6 +388,14 @@ const VALUE_LONG_FLAGS = new Set([
   "--new",
   "--start-line",
   "--end-line",
+  "--scope",
+  "--preserve",
+  "--drop",
+  "--max-bytes",
+  "--app-data",
+  "--limit",
+  "--pre-turns",
+  "--max-tool-chars",
 ]);
 
 const BATCH_SEARCH_SHORT_FLAGS = new Set([
@@ -474,6 +496,8 @@ const VALID_FLAGS_HINT: Record<CliCanonicalTool, string> = {
     "--cwd --path --old --new --replace-all --start-line --end-line --best-effort --dry-run --diff --verify --verify-timeout --max-verify-chars --max-chars --json --json-b64 --file --from-file --stdin",
   run_checks:
     "--cwd --compact --full --output-mode --fail-fast --concurrency --timeout --max-chars --json --json-b64 --file --from-file --stdin",
+  handoff:
+    "--list --query -q --scope --regex --mode --preserve --drop --full --pre-turns --max-tool-chars --max-bytes --limit --app-data --max-chars",
 };
 
 interface InlineEditHunkSpec {
@@ -521,6 +545,20 @@ interface ParsedCliOptions {
   verify?: string;
   verifyTimeoutSec?: number;
   maxVerifyChars?: number;
+  // handoff flags
+  handoffList?: boolean;
+  handoffQuery?: string;
+  handoffScope?: SessionSearchScope;
+  handoffRegex?: boolean;
+  handoffMode?: HandoffDigestMode;
+  handoffPreserve?: string;
+  handoffDrop?: string;
+  handoffFull?: boolean;
+  handoffPreTurns?: number;
+  handoffMaxToolChars?: number;
+  handoffMaxBytes?: number;
+  handoffLimit?: number;
+  handoffAppData?: string;
 }
 
 function parseToolFlags(tool: CliCanonicalTool, rawArgs: string[]): ParsedCliOptions {
@@ -939,6 +977,74 @@ function parseToolFlags(tool: CliCanonicalTool, rawArgs: string[]): ParsedCliOpt
         opts.maxVerifyChars = parseIntFlag(arg, consumeValue());
         continue;
       }
+    } else if (tool === "handoff") {
+      if (arg === "--list") {
+        opts.handoffList = true;
+        continue;
+      }
+      if (arg === "--query" || arg === "-q") {
+        opts.handoffQuery = consumeValue();
+        continue;
+      }
+      if (arg === "--scope") {
+        const rawScope = consumeValue().trim().toLowerCase();
+        if (
+          rawScope !== "all" &&
+          rawScope !== "qa" &&
+          rawScope !== "tools" &&
+          rawScope !== "commands"
+        ) {
+          throw new Error(
+            `Invalid --scope: ${rawScope} (expected all, qa, tools, or commands)`,
+          );
+        }
+        opts.handoffScope = rawScope;
+        continue;
+      }
+      if (arg === "--regex") {
+        opts.handoffRegex = true;
+        continue;
+      }
+      if (arg === "--mode") {
+        const rawMode = consumeValue().trim().toLowerCase();
+        if (rawMode !== "compact" && rawMode !== "qa") {
+          throw new Error(`Invalid --mode for handoff: ${rawMode} (expected compact or qa)`);
+        }
+        opts.handoffMode = rawMode;
+        continue;
+      }
+      if (arg === "--preserve") {
+        opts.handoffPreserve = consumeValue();
+        continue;
+      }
+      if (arg === "--drop") {
+        opts.handoffDrop = consumeValue();
+        continue;
+      }
+      if (arg === "--full") {
+        opts.handoffFull = true;
+        continue;
+      }
+      if (arg === "--pre-turns") {
+        opts.handoffPreTurns = parseIntFlag(arg, consumeValue());
+        continue;
+      }
+      if (arg === "--max-tool-chars") {
+        opts.handoffMaxToolChars = parseIntFlag(arg, consumeValue());
+        continue;
+      }
+      if (arg === "--max-bytes") {
+        opts.handoffMaxBytes = parseIntFlag(arg, consumeValue());
+        continue;
+      }
+      if (arg === "--limit") {
+        opts.handoffLimit = parseIntFlag(arg, consumeValue());
+        continue;
+      }
+      if (arg === "--app-data") {
+        opts.handoffAppData = consumeValue();
+        continue;
+      }
     }
 
     if (arg.startsWith("-")) {
@@ -998,7 +1104,7 @@ export async function runAgyFastCli(
   if (!tool) {
     const cmdHint = UNKNOWN_COMMAND_HINTS[cmdArg.trim().toLowerCase()];
     stderr.write(
-      `Error: unknown --cli command '${cmdArg}'.${cmdHint ? ` ${cmdHint}` : ""} Expected one of: search, outline, slice, edit, check (or --help).\n`,
+      `Error: unknown --cli command '${cmdArg}'.${cmdHint ? ` ${cmdHint}` : ""} Expected one of: search, outline, slice, edit, check, handoff (or --help).\n`,
     );
     return 1;
   }
@@ -1019,6 +1125,61 @@ export async function runAgyFastCli(
   if (opts.cwd !== undefined && !opts.cwd.trim()) {
     stderr.write("Error: '--cwd' must be a non-empty directory path.\n");
     return 1;
+  }
+
+  if (tool === "handoff") {
+    const maxBytes = opts.handoffMaxBytes ?? opts.maxChars;
+    try {
+      if (opts.handoffList) {
+        const sessions = await listLocalSessions({
+          appDataDir: opts.handoffAppData,
+          limit: opts.handoffLimit,
+        });
+        const text = formatLocalSessionList(sessions, maxBytes);
+        stdout.write(text.endsWith("\n") ? text : `${text}\n`);
+        return 0;
+      }
+      if (opts.handoffQuery !== undefined) {
+        const scope = opts.handoffScope ?? "all";
+        const matches = await searchLocalSessions({
+          appDataDir: opts.handoffAppData,
+          query: opts.handoffQuery,
+          scope,
+          regex: opts.handoffRegex,
+          limit: opts.handoffLimit,
+        });
+        const text = formatSessionSearchResults(matches, opts.handoffQuery, scope, maxBytes);
+        stdout.write(text.endsWith("\n") ? text : `${text}\n`);
+        return 0;
+      }
+      const target = opts.positionals[0]?.trim();
+      if (!target) {
+        stderr.write(
+          "Error: 'handoff' requires a session UUID/prefix, --list, or --query <q>.\n",
+        );
+        return 1;
+      }
+      const res = await buildSessionDigest({
+        appDataDir: opts.handoffAppData,
+        target,
+        mode: opts.handoffMode,
+        maxToolChars: opts.handoffMaxToolChars,
+        maxBytes,
+        preTurns: opts.handoffPreTurns,
+        full: opts.handoffFull,
+        preserve: opts.handoffPreserve,
+        dropTopics: opts.handoffDrop,
+      });
+      if (!res.ok) {
+        stderr.write(`Error: ${res.error ?? "Failed to build session handoff digest."}\n`);
+        return 1;
+      }
+      stdout.write(res.digest.endsWith("\n") ? res.digest : `${res.digest}\n`);
+      return 0;
+    } catch (err) {
+      stderr.write(`Error: ${err instanceof Error ? err.message : String(err)}\n`);
+      return 1;
+    }
   }
 
   const hasShorthandArgs =
