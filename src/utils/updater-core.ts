@@ -26,6 +26,7 @@ export const UPDATER_RUNTIME_FILES = [
   "dist/session-start.mjs",
   "dist/pre-tool-slim.mjs",
   "dist/slim-runner.mjs",
+  "dist/pre-invocation-media.mjs",
   "dist/benchmark.mjs",
   "dist/updater.mjs",
   "scripts/install.mjs",

@@ -14,6 +14,11 @@ import {
 } from "./tools/read-slices.js";
 import { runChecks, type RunChecksInput } from "./tools/run-checks.js";
 import { detectUtf16Bom, resolvePath } from "./utils/fs-utils.js";
+import {
+  compressUploadedMediaInPlace,
+  formatMediaByteSize,
+  type MediaCompressOptions,
+} from "./utils/media-compress.js";
 
 export type CliCanonicalTool =
   | "batch_search"
@@ -81,6 +86,8 @@ export function formatCliUsage(): string {
     "                          --path <file> --old <target> --new <replacement> [--replace-all] [--start-line <N>] [--end-line <N>]",
     "                          | --from-file <edits.json> | --json '<json>' | --json-b64 <base64> | --stdin",
     "                          (e.g. --cli edit --path src/a.ts --old 'v1' --new 'v2')",
+    "  media                   <paths...> [--max-edge <px>] [--fps <n>] [--crf <n>] [--dry-run] [--cwd <dir>]",
+    "                          Compress local images/videos/audio in-place while preserving format & magic bytes",
     "",
     "JSON input (works for every command using the exact MCP tool schema):",
     "  --json '<json>'         Pass tool arguments JSON object (or shorthand array) inline",
@@ -1002,6 +1009,199 @@ function parseToolFlags(tool: CliCanonicalTool, rawArgs: string[]): ParsedCliOpt
   return opts;
 }
 
+const MEDIA_VALUE_LONG_FLAGS = new Set(["--cwd", "--max-edge", "--fps", "--crf"]);
+
+function parsePositiveFloatFlag(flag: string, raw: string | undefined): number {
+  if (raw === undefined || !raw.trim()) {
+    throw new Error(`Expected positive number after ${flag}`);
+  }
+  const n = Number.parseFloat(raw.trim());
+  if (!Number.isFinite(n) || n <= 0) {
+    throw new Error(`Invalid positive number after ${flag}: ${raw}`);
+  }
+  return n;
+}
+
+async function runMediaCli(
+  rawArgs: string[],
+  io: {
+    stdout: NodeJS.WritableStream;
+    stderr: NodeJS.WritableStream;
+    defaultCwd: string;
+  },
+): Promise<number> {
+  const paths: string[] = [];
+  let cwdOverride: string | undefined;
+  let maxEdge: number | undefined;
+  let fps: number | undefined;
+  let crf: number | undefined;
+  let dryRun = false;
+  let showHelp = false;
+  let afterDoubleDash = false;
+
+  try {
+    for (let i = 0; i < rawArgs.length; i++) {
+      const rawArg = rawArgs[i]!;
+      if (afterDoubleDash) {
+        paths.push(rawArg);
+        continue;
+      }
+      if (rawArg === "--") {
+        afterDoubleDash = true;
+        continue;
+      }
+      let arg = rawArg;
+      let inlineValue: string | undefined;
+      if (rawArg.startsWith("--")) {
+        const eqIdx = rawArg.indexOf("=");
+        if (eqIdx > 2 && MEDIA_VALUE_LONG_FLAGS.has(rawArg.slice(0, eqIdx))) {
+          arg = rawArg.slice(0, eqIdx);
+          inlineValue = rawArg.slice(eqIdx + 1);
+        }
+      }
+      const consumeValue = (): string => {
+        if (inlineValue !== undefined) return inlineValue;
+        const next = rawArgs[i + 1];
+        if (next === undefined) {
+          throw new Error(`Missing value after ${arg}`);
+        }
+        i += 1;
+        return next;
+      };
+
+      if (arg === "--help" || arg === "-h") {
+        showHelp = true;
+        continue;
+      }
+      if (arg === "--cwd") {
+        cwdOverride = consumeValue();
+        continue;
+      }
+      if (arg === "--max-edge") {
+        const px = parseIntFlag(arg, consumeValue());
+        if (px < 64 || px > 16384) {
+          throw new Error(`'--max-edge' must be between 64 and 16384 (got ${px}).`);
+        }
+        maxEdge = px;
+        continue;
+      }
+      if (arg === "--fps") {
+        const val = parsePositiveFloatFlag(arg, consumeValue());
+        if (val > 60) {
+          throw new Error(`'--fps' must be <= 60 (got ${val}).`);
+        }
+        fps = val;
+        continue;
+      }
+      if (arg === "--crf") {
+        const val = parseIntFlag(arg, consumeValue());
+        if (val < 0 || val > 51) {
+          throw new Error(`'--crf' must be between 0 and 51 (got ${val}).`);
+        }
+        crf = val;
+        continue;
+      }
+      if (arg === "--dry-run") {
+        dryRun = true;
+        continue;
+      }
+      if (arg.startsWith("-")) {
+        throw new Error(
+          `Unknown option '${rawArg}' for 'media'. Valid flags: --max-edge --fps --crf --dry-run --cwd --help.`,
+        );
+      }
+      paths.push(rawArg);
+    }
+  } catch (err) {
+    io.stderr.write(`Error: ${err instanceof Error ? err.message : String(err)}\n`);
+    return 1;
+  }
+
+  if (showHelp) {
+    io.stdout.write(`${formatCliUsage()}\n`);
+    return 0;
+  }
+  if (cwdOverride !== undefined && !cwdOverride.trim()) {
+    io.stderr.write("Error: '--cwd' must be a non-empty directory path.\n");
+    return 1;
+  }
+  if (paths.length === 0) {
+    io.stderr.write(
+      "Error: 'media' requires one or more file paths (e.g. --cli media shot.png clip.mp4 [--max-edge 1280] [--fps 1] [--crf 30] [--dry-run]).\n",
+    );
+    return 1;
+  }
+
+  const effectiveCwd = cwdOverride?.trim()
+    ? resolvePath(cwdOverride.trim(), io.defaultCwd)
+    : io.defaultCwd;
+  const compressOpts: MediaCompressOptions = {
+    ...(maxEdge !== undefined ? { maxEdge } : {}),
+    ...(fps !== undefined ? { fps } : {}),
+    ...(crf !== undefined ? { crf } : {}),
+    dryRun,
+  };
+
+  let compressedCount = 0;
+  let skippedCount = 0;
+  let dryRunCount = 0;
+  let errorCount = 0;
+  let totalOrigCompressed = 0;
+  let totalOptCompressed = 0;
+
+  for (const rawPath of paths) {
+    const absPath = resolvePath(rawPath, effectiveCwd);
+    const displayPath = path.isAbsolute(rawPath) ? rawPath : rawPath;
+    const res = await compressUploadedMediaInPlace(absPath, compressOpts);
+    if (res.status === "compressed") {
+      compressedCount++;
+      totalOrigCompressed += res.originalBytes;
+      totalOptCompressed += res.optimizedBytes;
+      const dims =
+        res.width && res.height && res.targetWidth && res.targetHeight &&
+        (res.width !== res.targetWidth || res.height !== res.targetHeight)
+          ? `, ${res.width}x${res.height}->${res.targetWidth}x${res.targetHeight}`
+          : "";
+      io.stdout.write(
+        `${displayPath}: ${formatMediaByteSize(res.originalBytes)} -> ${formatMediaByteSize(res.optimizedBytes)} (-${res.savedPct.toFixed(1)}%, ${res.engine ?? "ok"}${dims})\n`,
+      );
+    } else if (res.status === "dry-run") {
+      dryRunCount++;
+      const dims =
+        res.width && res.height && res.targetWidth && res.targetHeight
+          ? ` ${res.width}x${res.height}->${res.targetWidth}x${res.targetHeight}`
+          : "";
+      io.stdout.write(
+        `${displayPath}: dry-run (${res.kind ?? "media"}${dims}, ${formatMediaByteSize(res.originalBytes)}, ${res.reason ?? "eligible"})\n`,
+      );
+    } else if (res.status === "skipped") {
+      skippedCount++;
+      io.stdout.write(
+        `${displayPath}: skipped (${res.reason ?? "unchanged"}, ${formatMediaByteSize(res.originalBytes)})\n`,
+      );
+    } else {
+      errorCount++;
+      io.stdout.write(`${displayPath}: error (${res.reason ?? "failed"})\n`);
+    }
+  }
+
+  if (paths.length > 1) {
+    const totalSaved = totalOrigCompressed - totalOptCompressed;
+    const totalPct =
+      totalOrigCompressed > 0 ? (totalSaved / totalOrigCompressed) * 100 : 0;
+    const parts = [`${compressedCount} compressed`, `${skippedCount} skipped`];
+    if (dryRunCount > 0) parts.push(`${dryRunCount} dry-run`);
+    if (errorCount > 0) parts.push(`${errorCount} error`);
+    const savingsPart =
+      totalSaved > 0
+        ? ` (${formatMediaByteSize(totalOrigCompressed)} -> ${formatMediaByteSize(totalOptCompressed)}, -${totalPct.toFixed(1)}%)`
+        : "";
+    io.stdout.write(`Summary: ${parts.join(", ")}${savingsPart}\n`);
+  }
+
+  return errorCount > 0 ? 1 : 0;
+}
+
 export async function runAgyFastCli(
   argv: string[],
   io: CliIo = {},
@@ -1018,11 +1218,15 @@ export async function runAgyFastCli(
   }
 
   const rest = argv.slice(1);
+  if (cmdArg.trim().toLowerCase() === "media") {
+    return runMediaCli(rest, { stdout, stderr, defaultCwd });
+  }
+
   const tool = resolveCliToolAlias(cmdArg);
   if (!tool) {
     const cmdHint = UNKNOWN_COMMAND_HINTS[cmdArg.trim().toLowerCase()];
     stderr.write(
-      `Error: unknown --cli command '${cmdArg}'.${cmdHint ? ` ${cmdHint}` : ""} Expected one of: search, outline, slice, edit, check (or --help).\n`,
+      `Error: unknown --cli command '${cmdArg}'.${cmdHint ? ` ${cmdHint}` : ""} Expected one of: search, outline, slice, edit, check, media (or --help).\n`,
     );
     return 1;
   }

@@ -31,6 +31,11 @@ const entrypoints = [
     executable: true,
   },
   {
+    in: path.join(rootDir, "src", "pre-invocation-media.ts"),
+    out: path.join(distDir, "pre-invocation-media.mjs"),
+    banner: "// agy-fast PreInvocation Media Compression Hook (bundled zero-dependency ESM)\n",
+  },
+  {
     in: path.join(rootDir, "src", "benchmark.ts"),
     out: path.join(distDir, "benchmark.mjs"),
     banner: "#!/usr/bin/env node\n// agy-fast Offline Transcript Benchmark CLI\n",
