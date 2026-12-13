@@ -3335,10 +3335,173 @@ interface ExecutedQuerySection {
     truncated: boolean;
     contextLines: number;
     permissionDenied?: boolean;
+    budgetExceeded?: boolean;
     discoveryNote?: string;
     shortDiscoveryNote?: string;
     facetLines?: { facetsLine: string; areasLine?: string; nextLine?: string };
   };
+}
+
+function formatDedupLineRanges(lineNums: number[]): string {
+  if (lineNums.length === 0) return "";
+  const parts: string[] = [];
+  let start = lineNums[0]!;
+  let prev = start;
+  for (let i = 1; i < lineNums.length; i++) {
+    const cur = lineNums[i]!;
+    if (cur === prev + 1) {
+      prev = cur;
+    } else {
+      parts.push(start === prev ? `L${start}` : `L${start}-L${prev}`);
+      start = cur;
+      prev = cur;
+    }
+  }
+  parts.push(start === prev ? `L${start}` : `L${start}-L${prev}`);
+  return parts.join(", ");
+}
+
+function canonicalDedupFileKey(relFile: string): string {
+  const posix = toPosixPath(relFile);
+  return process.platform === "win32" ? posix.toLowerCase() : posix;
+}
+
+interface CrossQueryDedupResult {
+  texts: string[];
+  referencedSources: Set<number>[];
+}
+
+/**
+ * Collapses duplicate line runs across multiple `content` queries in a single
+ * `batch_search` call when an earlier allowed query already printed the exact
+ * same `(file, lineNumber, formattedSnippet)` and the compact reference is
+ * strictly shorter in both chars and UTF-8 bytes.
+ */
+function applyCrossQueryDedup(
+  executed: ExecutedQuerySection[],
+  allowedSources?: ReadonlySet<number>,
+): CrossQueryDedupResult {
+  const referencedSources = executed.map(() => new Set<number>());
+  let contentQueryCount = 0;
+  for (const ex of executed) {
+    if (ex.contentResult && ex.contentResult.files.length > 0) contentQueryCount++;
+  }
+  if (contentQueryCount < 2) {
+    return { texts: executed.map((e) => e.text), referencedSources };
+  }
+
+  const seenByFile = new Map<string, Map<number, { queryIndex: number; snippet: string }>>();
+  const texts = new Array<string>(executed.length);
+
+  for (let idx = 0; idx < executed.length; idx++) {
+    const ex = executed[idx]!;
+    const cr = ex.contentResult;
+    if (!cr || cr.files.length === 0) {
+      texts[idx] = ex.text;
+      continue;
+    }
+
+    const canBeSource = allowedSources === undefined || allowedSources.has(idx);
+    const fileBlocks: string[] = [];
+    const newlyPrinted: Array<{ fileKey: string; lineNumber: number; snippet: string }> = [];
+    let replacedAny = false;
+
+    for (const fm of cr.files) {
+      const fileKey = canonicalDedupFileKey(fm.file);
+      const seenMap = seenByFile.get(fileKey);
+      const renderedLines: string[] = [];
+
+      let i = 0;
+      while (i < fm.lines.length) {
+        const line = fm.lines[i]!;
+        const snippet = formatLineSnippet(line);
+        const sep = line.isMatch ? ":" : "-";
+        const formatted = `  ${line.lineNumber}${sep} ${snippet}`;
+        const prev = seenMap?.get(line.lineNumber);
+
+        if (prev && prev.snippet === snippet) {
+          const srcIdx = prev.queryIndex;
+          const runNums: number[] = [line.lineNumber];
+          const runOriginal: string[] = [formatted];
+          let j = i + 1;
+          while (j < fm.lines.length) {
+            const nextLine = fm.lines[j]!;
+            const nextSnippet = formatLineSnippet(nextLine);
+            const nextPrev = seenMap?.get(nextLine.lineNumber);
+            if (nextPrev && nextPrev.queryIndex === srcIdx && nextPrev.snippet === nextSnippet) {
+              runNums.push(nextLine.lineNumber);
+              runOriginal.push(
+                `  ${nextLine.lineNumber}${nextLine.isMatch ? ":" : "-"} ${nextSnippet}`,
+              );
+              j++;
+            } else {
+              break;
+            }
+          }
+
+          const refLine = `  [same as Query ${srcIdx + 1}: ${formatDedupLineRanges(runNums)}]`;
+          const origJoined = runOriginal.join("\n");
+          if (
+            refLine.length < origJoined.length &&
+            Buffer.byteLength(refLine, "utf8") < Buffer.byteLength(origJoined, "utf8")
+          ) {
+            renderedLines.push(refLine);
+            referencedSources[idx]!.add(srcIdx);
+            replacedAny = true;
+          } else {
+            for (let k = 0; k < runOriginal.length; k++) {
+              renderedLines.push(runOriginal[k]!);
+              if (canBeSource) {
+                const origLine = fm.lines[i + k]!;
+                newlyPrinted.push({
+                  fileKey,
+                  lineNumber: origLine.lineNumber,
+                  snippet: formatLineSnippet(origLine),
+                });
+              }
+            }
+          }
+          i = j;
+          continue;
+        }
+
+        renderedLines.push(formatted);
+        if (canBeSource) {
+          newlyPrinted.push({ fileKey, lineNumber: line.lineNumber, snippet });
+        }
+        i++;
+      }
+
+      fileBlocks.push(`${formatMatchedFileHeader(fm)}\n${renderedLines.join("\n")}`);
+    }
+
+    if (canBeSource) {
+      for (const item of newlyPrinted) {
+        let map = seenByFile.get(item.fileKey);
+        if (!map) {
+          map = new Map();
+          seenByFile.set(item.fileKey, map);
+        }
+        if (!map.has(item.lineNumber)) {
+          map.set(item.lineNumber, { queryIndex: idx, snippet: item.snippet });
+        }
+      }
+    }
+
+    if (!replacedAny) {
+      texts[idx] = ex.text;
+    } else {
+      const discPrefix = cr.discoveryNote ? `${cr.discoveryNote}\n` : "";
+      const truncFooter = cr.truncated ? `\n... [truncated at ${cr.totalMatches} matches]` : "";
+      const budgetFooter = cr.budgetExceeded
+        ? "\n... [scan budget reached — narrow 'path' or 'glob']"
+        : "";
+      const permNote = cr.permissionDenied ? PERMISSION_DENIED_WARNING : "";
+      texts[idx] = `${ex.header}\n${discPrefix}${fileBlocks.join("\n")}${truncFooter}${budgetFooter}${permNote}`;
+    }
+  }
+
+  return { texts, referencedSources };
 }
 
 function wrapCustomFitWithPermNote(
@@ -3866,6 +4029,7 @@ async function executeSingleQuery(
                 truncated: res.truncated,
                 contextLines: clampInt(query.contextLines, 0, MAX_CONTEXT_LINES, 0),
                 ...(res.permissionDenied ? { permissionDenied: true } : {}),
+                ...(res.budgetExceeded ? { budgetExceeded: true } : {}),
                 ...(discoveryNote ? { discoveryNote, shortDiscoveryNote } : {}),
                 ...(facetLines ? { facetLines } : {}),
               }
@@ -4068,19 +4232,29 @@ export async function runBatchSearch(
   const separator = "\n\n";
   // Optional facet headers must never push an otherwise-fitting batch over maxChars/maxBytes
   // and evict real matches or trigger unnecessary spill files.
-  let rawSections = executed.map((e) => e.text);
-  let joined = rawSections.join(separator);
-  let joinedBytes = Buffer.byteLength(joined, "utf8");
-  if ((joined.length > maxChars || joinedBytes > maxBytes) && executed.some((e) => e.textWithoutFacets)) {
+  let baseSections = executed.map((e) => e.text);
+  let baseJoined = baseSections.join(separator);
+  let baseJoinedBytes = Buffer.byteLength(baseJoined, "utf8");
+  if ((baseJoined.length > maxChars || baseJoinedBytes > maxBytes) && executed.some((e) => e.textWithoutFacets)) {
     const strippedSections = executed.map((e) => e.textWithoutFacets ?? e.text);
     const strippedJoined = strippedSections.join(separator);
     const strippedBytes = Buffer.byteLength(strippedJoined, "utf8");
     if (strippedJoined.length <= maxChars && strippedBytes <= maxBytes) {
-      rawSections = strippedSections;
-      joined = strippedJoined;
-      joinedBytes = strippedBytes;
+      baseSections = strippedSections;
+      baseJoined = strippedJoined;
+      baseJoinedBytes = strippedBytes;
     }
   }
+  // Trigger cross-query deduplication when output still exceeds the inline budget so
+  // small/self-contained batches stay verbatim while oversized multi-query batches
+  // reclaim budget from duplicate lines before truncating or spilling.
+  const needsDedup = baseJoined.length > maxChars || baseJoinedBytes > maxBytes;
+  const dedupInitial = needsDedup
+    ? applyCrossQueryDedup(executed)
+    : { texts: baseSections, referencedSources: executed.map(() => new Set<number>()) };
+  const rawSections = dedupInitial.texts;
+  const joined = rawSections.join(separator);
+  const joinedBytes = Buffer.byteLength(joined, "utf8");
   const sepChars = separator.length * Math.max(0, rawSections.length - 1);
   const sepBytes = Buffer.byteLength(separator, "utf8") * Math.max(0, rawSections.length - 1);
   const rawCharLens = rawSections.map((s) => s.length);
@@ -4092,43 +4266,97 @@ export async function runBatchSearch(
   const overBaseChars = joined.length > maxChars;
   const overBaseBytes = joinedBytes > maxBytes;
   const hasBroadContentTruncation = executed.some(
-    (ex) =>
+    (ex, idx) =>
       Boolean(ex.contentResult) &&
       ((ex.contentResult!.truncated && ex.contentResult!.totalMatches >= 40) ||
         ((overBaseChars || overBaseBytes) &&
           (ex.contentResult!.totalMatches >= 10 ||
-            (ex.contentResult!.totalMatches >= 4 && ex.text.length >= 1200)))),
+            (ex.contentResult!.totalMatches >= 4 && rawSections[idx]!.length >= 1200)))),
   );
 
   const renderFittedSections = (targetMaxChars: number, targetMaxBytes: number): string => {
-    const overChars = joined.length > targetMaxChars;
-    const overBytes = joinedBytes > targetMaxBytes;
+    let activeTexts = rawSections;
+    let activeCharLens = rawCharLens;
+    let activeByteLens = rawByteLens;
+    let activeJoined = joined;
+    let activeJoinedBytes = joinedBytes;
 
-    let finalSections = rawSections;
+    let overChars = activeJoined.length > targetMaxChars;
+    let overBytes = activeJoinedBytes > targetMaxBytes;
+
+    let finalSections = activeTexts;
     if (overChars || overBytes) {
-      const byteBudgets = overBytes
-        ? computeWaterFillBudgets(rawByteLens, Math.max(0, targetMaxBytes - sepBytes))
-        : rawByteLens.map(() => targetMaxBytes);
-      const charBudgets = overChars
-        ? computeWaterFillBudgets(rawCharLens, Math.max(0, targetMaxChars - sepChars))
-        : computeWaterFillBudgets(
-            rawCharLens.map((len, idx) =>
-              rawByteLens[idx]! > byteBudgets[idx]! ? targetMaxChars : len,
-            ),
-            Math.max(0, targetMaxChars - sepChars),
-          );
+      const computeBudgets = (charLens: number[], byteLens: number[], isOverChars: boolean, isOverBytes: boolean) => {
+        const byteBudgets = isOverBytes
+          ? computeWaterFillBudgets(byteLens, Math.max(0, targetMaxBytes - sepBytes))
+          : byteLens.map(() => targetMaxBytes);
+        const charBudgets = isOverChars
+          ? computeWaterFillBudgets(charLens, Math.max(0, targetMaxChars - sepChars))
+          : computeWaterFillBudgets(
+              charLens.map((len, idx) =>
+                byteLens[idx]! > byteBudgets[idx]! ? targetMaxChars : len,
+              ),
+              Math.max(0, targetMaxChars - sepChars),
+            );
+        return { charBudgets, byteBudgets };
+      };
+
+      let { charBudgets, byteBudgets } = computeBudgets(
+        activeCharLens,
+        activeByteLens,
+        overChars,
+        overBytes,
+      );
+
+      // Never emit `[same as Query J: ...]` pointing at a Query J that will be truncated
+      // (its referenced lines might be dropped during budgeting). Iterate until fixed point
+      // in case expanding Query K causes another earlier source to overflow its budget.
+      let activeRefs = dedupInitial.referencedSources;
+      const safeSources = new Set<number>(executed.map((_, i) => i));
+      for (let pass = 0; pass < executed.length; pass++) {
+        let removedAny = false;
+        for (let i = 0; i < activeTexts.length; i++) {
+          if (
+            safeSources.has(i) &&
+            (activeCharLens[i]! > (charBudgets[i] ?? 0) ||
+              activeByteLens[i]! > (byteBudgets[i] ?? 0))
+          ) {
+            const isReferenced = activeRefs.some((refs) => refs.has(i));
+            if (isReferenced) {
+              safeSources.delete(i);
+              removedAny = true;
+            }
+          }
+        }
+        if (!removedAny) break;
+        const safeDedup = applyCrossQueryDedup(executed, safeSources);
+        activeTexts = safeDedup.texts;
+        activeRefs = safeDedup.referencedSources;
+        activeCharLens = activeTexts.map((s) => s.length);
+        activeByteLens = activeTexts.map((s) => Buffer.byteLength(s, "utf8"));
+        activeJoined = activeTexts.join(separator);
+        activeJoinedBytes = Buffer.byteLength(activeJoined, "utf8");
+        overChars = activeJoined.length > targetMaxChars;
+        overBytes = activeJoinedBytes > targetMaxBytes;
+        ({ charBudgets, byteBudgets } = computeBudgets(
+          activeCharLens,
+          activeByteLens,
+          overChars,
+          overBytes,
+        ));
+      }
 
       finalSections = executed.map((ex, idx) => {
         const charBudget = charBudgets[idx] ?? 0;
         const byteBudget = byteBudgets[idx] ?? 0;
-        if (rawCharLens[idx]! <= charBudget && rawByteLens[idx]! <= byteBudget) {
-          return ex.text;
+        if (activeCharLens[idx]! <= charBudget && activeByteLens[idx]! <= byteBudget) {
+          return activeTexts[idx]!;
         }
         if (ex.customFit) {
-          return ex.customFit(charBudget, byteBudget) ?? ex.text;
+          return ex.customFit(charBudget, byteBudget) ?? activeTexts[idx]!;
         }
         if (!ex.contentResult) {
-          return ex.text;
+          return activeTexts[idx]!;
         }
         const permNote = ex.contentResult.permissionDenied ? PERMISSION_DENIED_WARNING : "";
         const permNoteBytes = permNote ? Buffer.byteLength(permNote, "utf8") : 0;
@@ -4166,7 +4394,7 @@ export async function runBatchSearch(
             )}${permNote}`;
           }
         }
-        return ex.text;
+        return activeTexts[idx]!;
       });
     }
 

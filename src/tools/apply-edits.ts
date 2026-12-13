@@ -28,6 +28,7 @@ import {
 } from "../utils/fs-utils.js";
 import {
   DEFAULT_INLINE_MAX_BYTES,
+  detectMaskedRunnerFailure,
   fitSectionsToByteBudget,
   formatExitFailureLabel,
   normalizeTerminalOutput,
@@ -2856,13 +2857,19 @@ export async function runApplyEdits(
       env: verifyEnv,
     });
 
+    const maskedVerifyFailure =
+      !res.timedOut && !res.error && res.exitCode === 0
+        ? detectMaskedRunnerFailure(res.stdout, res.stderr)
+        : null;
     const status = res.timedOut
       ? "TIMEOUT"
       : res.error
         ? "ERROR"
-        : res.exitCode === 0
+        : res.exitCode === 0 && !maskedVerifyFailure
           ? "PASS"
-          : `FAIL (${formatExitFailureLabel(res.exitCode, res.signal)})`;
+          : maskedVerifyFailure
+            ? `FAIL (exit 0, masked ${maskedVerifyFailure.runner}: ${maskedVerifyFailure.summary})`
+            : `FAIL (${formatExitFailureLabel(res.exitCode, res.signal)})`;
     const verifyPrefix = `\n\nVerify [${status} in ${res.durationMs}ms] \`${verifySpec.command}\`:\n`;
     const rawPreparedVerify = prepareCompactCommandOutput({
       stdout: res.stdout,
@@ -2871,6 +2878,7 @@ export async function runApplyEdits(
       signal: res.signal,
       timedOut: res.timedOut,
       error: res.error,
+      forceFailure: Boolean(maskedVerifyFailure),
     });
     const watchHint = res.timedOut ? detectWatchModeHint(verifySpec.command) : null;
     const sqHint =

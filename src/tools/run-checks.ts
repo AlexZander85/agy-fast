@@ -21,6 +21,7 @@ import { resolvePath } from "../utils/fs-utils.js";
 import {
   DEFAULT_INLINE_MAX_BYTES,
   computeWaterFillBudgets,
+  detectMaskedRunnerFailure,
   fitSectionsToByteBudget,
   formatExitFailureLabel,
   normalizeTerminalOutput,
@@ -32,6 +33,7 @@ import {
   truncateHeadTailWithNotice,
   truncateWithByteNotice,
   truncateWithNotice,
+  type MaskedRunnerFailure,
   type PreparedCompactCommandOutput,
 } from "../utils/output-filter.js";
 import { reserveSpill } from "../utils/spill.js";
@@ -66,6 +68,7 @@ interface CheckRunOutcome {
   /** null when the call budget ran out or failFast skipped the command before it could start. */
   result: ExecResult | null;
   passed: boolean;
+  maskedFailure?: MaskedRunnerFailure;
   skippedByFailFast?: boolean;
   cancelledByFailFast?: boolean;
 }
@@ -462,11 +465,21 @@ export async function runChecks(
       if (result.aborted) {
         return { spec, result, passed: false, cancelledByFailFast: true };
       }
-      const passed = !result.error && !result.timedOut && result.exitCode === 0;
+      const maskedFailure =
+        !result.error && !result.timedOut && result.exitCode === 0
+          ? detectMaskedRunnerFailure(result.stdout, result.stderr)
+          : null;
+      const passed =
+        !result.error && !result.timedOut && result.exitCode === 0 && !maskedFailure;
       if (!passed && abortController && !abortController.signal.aborted) {
         abortController.abort();
       }
-      return { spec, result, passed };
+      return {
+        spec,
+        result,
+        passed,
+        ...(maskedFailure ? { maskedFailure } : {}),
+      };
     },
   );
   const wallMs = Math.round(performance.now() - wallStart);
@@ -586,7 +599,8 @@ export async function runChecks(
   // Precompute normalized/prepared entries once so optional spill re-budgeting avoids redundant ANSI/folding passes.
   const fullPreparedEntries =
     outputMode === "full"
-      ? outcomes.map(({ spec, result, passed, skippedByFailFast, cancelledByFailFast }) => {
+      ? outcomes.map(
+          ({ spec, result, passed, maskedFailure, skippedByFailFast, cancelledByFailFast }) => {
           if (skippedByFailFast) {
             const headerLine = `- [SKIPPED] ${spec.name}`;
             const safeCmd = capCmdDisplay(sanitizeOneLineCmd(spec.command), 120, 120);
@@ -630,7 +644,9 @@ export async function runChecks(
               ? "TIMEOUT"
               : passed
                 ? "PASS"
-                : `FAIL (${formatExitFailureLabel(result.exitCode, result.signal)})`;
+                : maskedFailure
+                  ? `FAIL (exit 0, masked ${maskedFailure.runner}: ${maskedFailure.summary})`
+                  : `FAIL (${formatExitFailureLabel(result.exitCode, result.signal)})`;
           const headerLine = `## [${badge}] ${spec.name} (${result.durationMs}ms)`;
           const echoCmd = capCmdDisplay(
             flattenOneLineCmd(spec.command),
@@ -711,7 +727,8 @@ export async function runChecks(
     compactPassPrepared = [];
     compactFailPrepared = [];
     for (let i = 0; i < outcomes.length; i++) {
-      const { spec, result, passed, skippedByFailFast, cancelledByFailFast } = outcomes[i]!;
+      const { spec, result, passed, maskedFailure, skippedByFailFast, cancelledByFailFast } =
+        outcomes[i]!;
       if (skippedByFailFast) {
         const compactHeader = `- [SKIPPED] ${spec.name}`;
         const safeCmd = capCmdDisplay(sanitizeOneLineCmd(spec.command), 120, 120);
@@ -770,7 +787,9 @@ export async function runChecks(
         ? "ERROR"
         : result.timedOut
           ? "TIMEOUT"
-          : `FAIL (${formatExitFailureLabel(result.exitCode, result.signal)})`;
+          : maskedFailure
+            ? `FAIL (exit 0, masked ${maskedFailure.runner}: ${maskedFailure.summary})`
+            : `FAIL (${formatExitFailureLabel(result.exitCode, result.signal)})`;
       const badgeLine = `## [${badge} ${result.durationMs}ms] ${spec.name}`;
       const echoCmd = capCmdDisplay(
         flattenOneLineCmd(spec.command),
@@ -787,6 +806,7 @@ export async function runChecks(
         signal: result.signal,
         timedOut: result.timedOut,
         error: result.error,
+        forceFailure: Boolean(maskedFailure),
       });
       const watchHint = result.timedOut ? detectWatchModeHint(spec.command) : null;
       const sqHint =
@@ -1325,7 +1345,14 @@ function buildRunChecksSpillContent(
   outcomes: CheckRunOutcome[],
 ): string {
   const sections: string[] = [summaryHeader];
-  for (const { spec, result, passed, skippedByFailFast, cancelledByFailFast } of outcomes) {
+  for (const {
+    spec,
+    result,
+    passed,
+    maskedFailure,
+    skippedByFailFast,
+    cancelledByFailFast,
+  } of outcomes) {
     if (skippedByFailFast) {
       sections.push(`- [SKIPPED] ${spec.name} (\`${spec.command}\`): skipped (failFast)`);
       continue;
@@ -1346,7 +1373,9 @@ function buildRunChecksSpillContent(
         ? "TIMEOUT"
         : passed
           ? "PASS"
-          : `FAIL (${formatExitFailureLabel(result.exitCode, result.signal)})`;
+          : maskedFailure
+            ? `FAIL (exit 0, masked ${maskedFailure.runner}: ${maskedFailure.summary})`
+            : `FAIL (${formatExitFailureLabel(result.exitCode, result.signal)})`;
     const headerLine = `## [${badge} ${result.durationMs}ms] ${spec.name}\n$ ${spec.command}`;
     if (result.error) {
       sections.push(`${headerLine}\nspawn error: ${result.error}`);
