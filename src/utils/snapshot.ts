@@ -4,103 +4,41 @@ import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { execBinaryAsync, withNonInteractiveGitEnv } from "./exec-utils.js";
 import { DEFAULT_IGNORE_DIRS } from "./fs-utils.js";
+import { isGitignored, parseGitignoreRules, type GitignoreRule } from "./gitignore.js";
 import { sliceSafeChars, sliceUtf8Bytes, truncateWithByteNotice } from "./output-filter.js";
-
-interface SnapshotIgnoreRule {
-  baseDir: string;
-  negated: boolean;
-  dirOnly: boolean;
-  regex: RegExp;
-}
-
-function parseSnapshotGitignoreRules(content: string, baseDir: string): SnapshotIgnoreRule[] {
-  const rules: SnapshotIgnoreRule[] = [];
-  const normBase = baseDir.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
-  for (const rawLine of content.split(/\r?\n/)) {
-    const trimmed = rawLine.replace(/[\t ]+$/, "");
-    if (!trimmed || trimmed.startsWith("#")) continue;
-    let pat = trimmed;
-    let negated = false;
-    if (pat.startsWith("!")) {
-      negated = true;
-      pat = pat.slice(1);
-    } else if (pat.startsWith("\\#") || pat.startsWith("\\!")) {
-      pat = pat.slice(1);
-    }
-    let dirOnly = false;
-    if (pat.endsWith("/")) {
-      dirOnly = true;
-      pat = pat.replace(/\/+$/, "");
-    }
-    if (!pat) continue;
-    let anchored = false;
-    if (pat.startsWith("/")) {
-      anchored = true;
-      pat = pat.slice(1);
-    } else if (pat.includes("/")) {
-      anchored = true;
-    }
-    if (pat.startsWith("**/")) {
-      anchored = false;
-      pat = pat.slice(3);
-    }
-    if (!pat) continue;
-    let re = "";
-    for (let i = 0; i < pat.length; ) {
-      const ch = pat[i]!;
-      if (ch === "*") {
-        if (pat[i + 1] === "*") {
-          re += pat[i + 2] === "/" ? "(?:.*/)?" : ".*";
-          i += pat[i + 2] === "/" ? 3 : 2;
-        } else {
-          re += "[^/]*";
-          i += 1;
-        }
-      } else if (ch === "?") {
-        re += "[^/]";
-        i += 1;
-      } else {
-        re += ch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-        i += 1;
-      }
-    }
-    try {
-      rules.push({
-        baseDir: normBase,
-        negated,
-        dirOnly,
-        regex: new RegExp(anchored ? `^${re}$` : `(?:^|/)${re}$`),
-      });
-    } catch {
-      // ignore invalid pattern
-    }
-  }
-  return rules;
-}
-
-function isSnapshotGitignored(
-  relPosix: string,
-  isDir: boolean,
-  rules: readonly SnapshotIgnoreRule[],
-): boolean {
-  if (rules.length === 0) return false;
-  let ignored = false;
-  for (const rule of rules) {
-    if (rule.dirOnly && !isDir) continue;
-    let rel = relPosix;
-    if (rule.baseDir) {
-      const pfx = `${rule.baseDir}/`;
-      if (!rel.startsWith(pfx)) continue;
-      rel = rel.slice(pfx.length);
-    }
-    if (rule.regex.test(rel)) ignored = !rule.negated;
-  }
-  return ignored;
-}
 
 function parseSnapshotJsonc(raw: string): Record<string, unknown> | null {
   let out = "";
-  const s = raw.replace(/^\uFEFF/, "");
+  const s = raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw;
+  const skipWsAndComments = (pos: number): number => {
+    let j = pos;
+    while (j < s.length) {
+      const c = s[j]!;
+      if (c === " " || c === "\t" || c === "\r" || c === "\n") {
+        j += 1;
+        continue;
+      }
+      if (c === "/" && s[j + 1] === "/") {
+        j += 2;
+        while (j < s.length && s[j] !== "\n") j += 1;
+        continue;
+      }
+      if (c === "/" && s[j + 1] === "*") {
+        j += 2;
+        while (j < s.length) {
+          if (s[j] === "*" && s[j + 1] === "/") {
+            j += 2;
+            break;
+          }
+          j += 1;
+        }
+        continue;
+      }
+      break;
+    }
+    return j;
+  };
+
   for (let i = 0; i < s.length; ) {
     const ch = s[i]!;
     if (ch === '"') {
@@ -136,17 +74,120 @@ function parseSnapshotJsonc(raw: string): Record<string, unknown> | null {
       }
       continue;
     }
+    if (ch === ",") {
+      const nextIdx = skipWsAndComments(i + 1);
+      const nextCh = nextIdx < s.length ? s[nextIdx] : "";
+      if (nextCh === "}" || nextCh === "]") {
+        i += 1;
+        continue;
+      }
+    }
     out += ch;
     i += 1;
   }
   try {
-    const parsed = JSON.parse(out.replace(/,(\s*[}\]])/g, "$1"));
+    const parsed = JSON.parse(out);
     return parsed && typeof parsed === "object" && !Array.isArray(parsed)
       ? (parsed as Record<string, unknown>)
       : null;
   } catch {
     return null;
   }
+}
+
+function unquoteYamlScalar(raw: string): string {
+  const t = raw.trim();
+  if (
+    t.length >= 2 &&
+    ((t.startsWith('"') && t.endsWith('"')) || (t.startsWith("'") && t.endsWith("'")))
+  ) {
+    return t.slice(1, -1).trim();
+  }
+  return t;
+}
+
+function stripYamlInlineComment(line: string): string {
+  let quote: '"' | "'" | null = null;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i]!;
+    if (quote) {
+      if (ch === "\\" && quote === '"' && i + 1 < line.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "#" && (i === 0 || /\s/.test(line[i - 1]!))) {
+      return line.slice(0, i);
+    }
+  }
+  return line;
+}
+
+function parsePnpmWorkspacePackages(raw: string): string[] {
+  const s = raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw;
+  const found: string[] = [];
+  let inPkgs = false;
+
+  for (const rawLine of s.split(/\r?\n/)) {
+    const line = stripYamlInlineComment(rawLine);
+    if (!inPkgs) {
+      // Anchor strictly at column 0 so nested keys (e.g. `catalog:\n  packages:`) are ignored.
+      const topMatch = /^packages\s*:(.*)$/.exec(line);
+      if (!topMatch) continue;
+      const inline = (topMatch[1] ?? "").trim();
+      if (inline.startsWith("[")) {
+        const closeIdx = inline.indexOf("]");
+        const inner = closeIdx === -1 ? inline.slice(1) : inline.slice(1, closeIdx);
+        for (const item of inner.split(",")) {
+          const val = unquoteYamlScalar(item);
+          if (val && !val.startsWith("!")) found.push(val);
+        }
+        break;
+      }
+      inPkgs = true;
+      continue;
+    }
+
+    if (!line.trim()) continue;
+    // Support both indented (`  - 'packages/*'`) and 0-indented (`- 'packages/*'`) sequence items.
+    const itemMatch = /^\s*-\s+(.+)$/.exec(line);
+    if (itemMatch?.[1]) {
+      const val = unquoteYamlScalar(itemMatch[1]);
+      if (val && !val.startsWith("!")) found.push(val);
+      continue;
+    }
+    // Next top-level YAML key terminates the `packages:` block.
+    if (/^\S/.test(line)) break;
+  }
+
+  return found;
+}
+
+function sanitizeWorkspacePattern(rawPat: string): string | null {
+  const trimmed = rawPat.trim().replace(/\\/g, "/");
+  if (!trimmed || trimmed.startsWith("!") || trimmed.startsWith("/") || /^[A-Za-z]:/.test(trimmed)) {
+    return null;
+  }
+  let clean = trimmed;
+  while (clean.startsWith("./")) clean = clean.slice(2);
+  clean = clean.replace(/\/+$/, "");
+  if (!clean || clean === "." || clean === "..") return null;
+  const segments = clean.split("/");
+  for (const seg of segments) {
+    if (!seg || seg === "." || seg === "..") return null;
+  }
+  return clean;
+}
+
+function isStrictlyInsideDir(candidateAbs: string, rootAbs: string): boolean {
+  const rel = path.relative(rootAbs, path.resolve(candidateAbs));
+  return Boolean(rel && rel !== "." && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
 }
 
 export const DEFAULT_SCAN_TIMEOUT_MS = 250;
@@ -1006,6 +1047,7 @@ async function getTwoLevelTree(
   isHomeRoot: boolean,
   readSubdir: SubdirReader,
   deadlineMs: number,
+  rootIgnoreRules: readonly GitignoreRule[],
 ): Promise<{ treeSummary: string | null; rulesSummary: string | null }> {
   if (!topRes.ok) {
     return {
@@ -1016,14 +1058,6 @@ async function getTwoLevelTree(
     };
   }
   const topEntries = topRes.value;
-
-  let rootIgnoreRules: SnapshotIgnoreRule[] = [];
-  if (!isHomeRoot && topEntries.some((e) => !e.isDirectory() && e.name === ".gitignore")) {
-    const rawIgnore = await readBoundedTextFile(path.join(workspaceDir, ".gitignore"), deadlineMs);
-    if (rawIgnore) {
-      rootIgnoreRules = parseSnapshotGitignoreRules(rawIgnore, "");
-    }
-  }
 
   const filteredTop = topEntries
     .filter(
@@ -1038,7 +1072,8 @@ async function getTwoLevelTree(
           rootIgnoreRules.length > 0 &&
           e.name !== ".gitignore" &&
           e.name !== ".gitattributes" &&
-          isSnapshotGitignored(e.name, e.isDirectory(), rootIgnoreRules)
+          !NESTED_RULE_FILE_PRIORITY.has(e.name.toLowerCase()) &&
+          isGitignored(e.name, e.isDirectory(), rootIgnoreRules)
         ),
     )
     .sort((a, b) => {
@@ -1116,14 +1151,14 @@ async function getTwoLevelTree(
           };
           continue;
         }
-        let effectiveRules = rootIgnoreRules;
+        let effectiveRules: readonly GitignoreRule[] = rootIgnoreRules;
         if (subRes.value.some((s) => !s.isDirectory() && s.name === ".gitignore")) {
           const subRaw = await readBoundedTextFile(
             path.join(workspaceDir, entry.name, ".gitignore"),
             deadlineMs,
           );
           if (subRaw) {
-            const subRules = parseSnapshotGitignoreRules(subRaw, entry.name);
+            const subRules = parseGitignoreRules(subRaw, entry.name);
             if (subRules.length > 0) {
               effectiveRules =
                 rootIgnoreRules.length > 0 ? [...rootIgnoreRules, ...subRules] : subRules;
@@ -1139,7 +1174,7 @@ async function getTwoLevelTree(
               !(
                 effectiveRules.length > 0 &&
                 !NESTED_RULE_FILE_PRIORITY.has(s.name.toLowerCase()) &&
-                isSnapshotGitignored(`${entry.name}/${s.name}`, s.isDirectory(), effectiveRules)
+                isGitignored(`${entry.name}/${s.name}`, s.isDirectory(), effectiveRules)
               ),
           )
           .sort((a, b) => {
@@ -1239,6 +1274,7 @@ interface RootManifestMeta {
   pkgShownScripts?: Set<string>;
   pkgWorkspaces?: string[];
   tsPathKeys?: string[];
+  tsPathTotal?: number;
   pyprojectHasPytest?: boolean;
 }
 
@@ -1437,9 +1473,12 @@ async function detectManifestsInDir(
   dirPath: string,
   prefix: string,
   knownFiles?: Set<string>,
+  deadlineMs = Number.POSITIVE_INFINITY,
 ): Promise<ManifestDetectionResult> {
   const hints: string[] = [];
   const meta: RootManifestMeta = {};
+  let pkgJsonWorkspaces: string[] = [];
+  let pnpmWorkspaces: string[] = [];
   const hasFile = (name: string): boolean => !knownFiles || knownFiles.has(name);
 
   await Promise.all([
@@ -1486,7 +1525,7 @@ async function detectManifestsInDir(
           const wsList = rawWs
             .filter((x): x is string => typeof x === "string" && x.trim().length > 0 && !x.trim().startsWith("!"))
             .map((x) => x.trim());
-          if (wsList.length > 0) meta.pkgWorkspaces = wsList;
+          if (wsList.length > 0) pkgJsonWorkspaces = wsList;
         }
       } catch {
         // not present
@@ -1604,24 +1643,14 @@ async function detectManifestsInDir(
     (async () => {
       if (prefix || !hasFile("pnpm-workspace.yaml")) return;
       try {
-        const raw = await fs.readFile(path.join(dirPath, "pnpm-workspace.yaml"), "utf8");
-        const found: string[] = [];
-        let inPkgs = false;
-        for (const rawLine of raw.split(/\r?\n/)) {
-          const line = rawLine.replace(/#.*$/, "");
-          if (/^\s*packages\s*:/.test(line)) {
-            inPkgs = true;
-            continue;
-          }
-          if (inPkgs) {
-            if (/^\S/.test(line) && line.trim().length > 0) break;
-            const m = /^\s*-\s*['"]?([^'"]+)['"]?\s*$/.exec(line);
-            if (m?.[1] && !m[1].startsWith("!")) found.push(m[1].trim());
-          }
-        }
-        if (found.length > 0) {
-          meta.pkgWorkspaces = [...new Set([...(meta.pkgWorkspaces ?? []), ...found])];
-        }
+        const raw = await readBoundedTextFile(
+          path.join(dirPath, "pnpm-workspace.yaml"),
+          deadlineMs,
+          SNAPSHOT_IGNORE_MAX_BYTES,
+        );
+        if (!raw) return;
+        const found = parsePnpmWorkspacePackages(raw);
+        if (found.length > 0) pnpmWorkspaces = found;
       } catch {
         // not present
       }
@@ -1633,19 +1662,24 @@ async function detectManifestsInDir(
       for (const cfgName of ["tsconfig.json", "tsconfig.base.json", "jsconfig.json"]) {
         if (!hasFile(cfgName)) continue;
         try {
-          const raw = await fs.readFile(path.join(dirPath, cfgName), "utf8");
+          const raw = await readBoundedTextFile(
+            path.join(dirPath, cfgName),
+            deadlineMs,
+            SNAPSHOT_IGNORE_MAX_BYTES,
+          );
+          if (!raw) continue;
           const parsed = parseSnapshotJsonc(raw);
           const co =
             parsed?.compilerOptions && typeof parsed.compilerOptions === "object"
               ? (parsed.compilerOptions as Record<string, unknown>)
               : null;
           if (co?.paths && typeof co.paths === "object" && !Array.isArray(co.paths)) {
-            const keys = Object.keys(co.paths as Record<string, unknown>)
+            const allKeys = Object.keys(co.paths as Record<string, unknown>)
               .map((k) => k.trim())
-              .filter(Boolean)
-              .slice(0, 6);
-            if (keys.length > 0) {
-              meta.tsPathKeys = keys;
+              .filter(Boolean);
+            if (allKeys.length > 0) {
+              meta.tsPathKeys = allKeys.slice(0, 6);
+              meta.tsPathTotal = allKeys.length;
               break;
             }
           }
@@ -1656,7 +1690,57 @@ async function detectManifestsInDir(
     })(),
   ]);
 
+  const combinedWorkspaces = [...new Set([...pkgJsonWorkspaces, ...pnpmWorkspaces])];
+  if (combinedWorkspaces.length > 0) {
+    meta.pkgWorkspaces = combinedWorkspaces;
+  }
+
   return { hints, meta };
+}
+
+function fitPathsSegment(
+  tsPaths: readonly string[],
+  tsPathTotal: number,
+  maxBytes: number,
+): string | null {
+  if (tsPaths.length === 0 || maxBytes <= 0) return null;
+  const maxShow = Math.min(4, tsPaths.length);
+  for (let count = maxShow; count >= 1; count--) {
+    const shown = tsPaths.slice(0, count).join(", ");
+    const remaining = Math.max(0, tsPathTotal - count);
+    const seg = remaining > 0 ? `Paths: ${shown}, +${remaining}` : `Paths: ${shown}`;
+    if (Buffer.byteLength(seg, "utf8") <= maxBytes) {
+      return seg;
+    }
+  }
+  return null;
+}
+
+function fitWorkspacesSegment(
+  wsPatterns: readonly string[],
+  details: readonly string[],
+  maxBytes: number,
+): string | null {
+  if (wsPatterns.length === 0 || maxBytes <= 0) return null;
+  const detailSuffix = details.length > 0 ? ` (${details.join(", ")})` : "";
+  const candidates: string[] = [];
+  if (wsPatterns.length > 2) {
+    candidates.push(`Workspaces: ${wsPatterns.slice(0, 2).join(", ")}, ...${detailSuffix}`);
+  } else {
+    candidates.push(`Workspaces: ${wsPatterns.join(", ")}${detailSuffix}`);
+  }
+  if (wsPatterns.length > 1) {
+    candidates.push(`Workspaces: ${wsPatterns[0]!}, +${wsPatterns.length - 1}${detailSuffix}`);
+  }
+  if (details.length > 0) {
+    candidates.push(`Workspaces: ${wsPatterns[0]!}${wsPatterns.length > 1 ? ", ..." : ""}`);
+  }
+  for (const cand of candidates) {
+    if (Buffer.byteLength(cand, "utf8") <= maxBytes) {
+      return cand;
+    }
+  }
+  return null;
 }
 
 async function formatWorkspacesAndPathsSummary(
@@ -1665,75 +1749,103 @@ async function formatWorkspacesAndPathsSummary(
   readSubdir: SubdirReader,
   deadlineMs: number,
 ): Promise<string | null> {
-  const parts: string[] = [];
-  const wsPatterns = rootMeta.pkgWorkspaces ?? [];
-  if (wsPatterns.length > 0) {
+  const resolvedWorkspace = path.resolve(workspaceDir);
+
+  const rawWsPatterns = rootMeta.pkgWorkspaces ?? [];
+  const safeWsPatterns: string[] = [];
+  const seenWs = new Set<string>();
+  for (const rawPat of rawWsPatterns) {
+    const clean = sanitizeWorkspacePattern(rawPat);
+    if (clean && !seenWs.has(clean)) {
+      seenWs.add(clean);
+      safeWsPatterns.push(clean);
+    }
+  }
+
+  let wsDetails: string[] = [];
+  if (safeWsPatterns.length > 0) {
     let pkgCount = 0;
     const samplePkgDirs: string[] = [];
-    for (const rawPat of wsPatterns.slice(0, 4)) {
-      const clean = rawPat.replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/+$/, "");
+    for (const clean of safeWsPatterns.slice(0, 4)) {
+      if (performance.now() >= deadlineMs) break;
       const simpleGlob = /^([^/*]+)\/\*$/.exec(clean);
       if (simpleGlob?.[1]) {
+        const parentAbs = path.resolve(resolvedWorkspace, simpleGlob[1]);
+        if (!isStrictlyInsideDir(parentAbs, resolvedWorkspace)) continue;
         const dirRes = await readSubdir(simpleGlob[1]);
         if (dirRes.ok) {
-          const subDirs = dirRes.value.filter(
-            (e) => e.isDirectory() && !e.name.startsWith(".") && e.name !== "node_modules",
-          );
+          const subDirs = dirRes.value
+            .filter(
+              (e) => e.isDirectory() && !e.name.startsWith(".") && e.name !== "node_modules",
+            )
+            .sort((a, b) => a.name.localeCompare(b.name));
           pkgCount += subDirs.length;
           for (const d of subDirs) {
             if (samplePkgDirs.length < 3) {
-              samplePkgDirs.push(path.join(workspaceDir, simpleGlob[1], d.name));
+              const childAbs = path.resolve(resolvedWorkspace, simpleGlob[1], d.name);
+              if (isStrictlyInsideDir(childAbs, resolvedWorkspace)) {
+                samplePkgDirs.push(childAbs);
+              }
             }
           }
         }
       } else if (!clean.includes("*")) {
+        const directAbs = path.resolve(resolvedWorkspace, clean);
+        if (!isStrictlyInsideDir(directAbs, resolvedWorkspace)) continue;
         pkgCount += 1;
         if (samplePkgDirs.length < 3) {
-          samplePkgDirs.push(path.join(workspaceDir, clean));
+          samplePkgDirs.push(directAbs);
         }
       }
     }
 
     const scopes = new Map<string, number>();
     if (samplePkgDirs.length > 0 && performance.now() < deadlineMs) {
-      await Promise.all(
-        samplePkgDirs.map(async (dirAbs) => {
-          const raw = await readBoundedTextFile(path.join(dirAbs, "package.json"), deadlineMs, 16 * 1024);
-          if (!raw) return;
-          try {
-            const parsed = JSON.parse(raw) as { name?: unknown };
-            const name = typeof parsed.name === "string" ? parsed.name.trim() : "";
-            const m = /^(@[^/]+)\//.exec(name);
-            if (m?.[1]) scopes.set(m[1], (scopes.get(m[1]) ?? 0) + 1);
-          } catch {
-            // ignore
-          }
-        }),
-      );
+      const realWsRes = await raceWithDeadline(fs.realpath(resolvedWorkspace), deadlineMs);
+      const realWorkspace = realWsRes.ok ? realWsRes.value : resolvedWorkspace;
+      if (performance.now() < deadlineMs) {
+        await Promise.all(
+          samplePkgDirs.map(async (dirAbs) => {
+            if (performance.now() >= deadlineMs) return;
+            const pkgJsonPath = path.join(dirAbs, "package.json");
+            const realPkgRes = await raceWithDeadline(fs.realpath(dirAbs), deadlineMs);
+            if (!realPkgRes.ok || !isStrictlyInsideDir(realPkgRes.value, realWorkspace)) return;
+            const raw = await readBoundedTextFile(pkgJsonPath, deadlineMs, 16 * 1024);
+            if (!raw) return;
+            try {
+              const parsed = JSON.parse(raw) as { name?: unknown };
+              const name = typeof parsed.name === "string" ? parsed.name.trim() : "";
+              const m = /^(@[^/]+)\//.exec(name);
+              if (m?.[1]) scopes.set(m[1], (scopes.get(m[1]) ?? 0) + 1);
+            } catch {
+              // ignore
+            }
+          }),
+        );
+      }
     }
 
-    const topScope = [...scopes.entries()].sort((a, b) => b[1] - a[1])[0]?.[0];
-    const patLabel = wsPatterns.slice(0, 2).join(", ") + (wsPatterns.length > 2 ? ", ..." : "");
+    const topScope = [...scopes.entries()].sort(
+      (a, b) => b[1] - a[1] || a[0].localeCompare(b[0]),
+    )[0]?.[0];
     const details: string[] = [];
     if (pkgCount > 0) details.push(`${pkgCount} pkg${pkgCount === 1 ? "" : "s"}`);
     if (topScope) details.push(`${topScope}/*`);
-    parts.push(
-      details.length > 0 ? `Workspaces: ${patLabel} (${details.join(", ")})` : `Workspaces: ${patLabel}`,
-    );
+    wsDetails = details;
   }
 
   const tsPaths = rootMeta.tsPathKeys ?? [];
-  if (tsPaths.length > 0) {
-    const shown = tsPaths.slice(0, 4).join(", ");
-    const more = tsPaths.length > 4 ? `, +${tsPaths.length - 4}` : "";
-    parts.push(`Paths: ${shown}${more}`);
-  }
+  const tsPathTotal = rootMeta.tsPathTotal ?? tsPaths.length;
 
-  if (parts.length === 0) return null;
-  const line = parts.join(" | ");
-  return Buffer.byteLength(line, "utf8") <= MAX_WORKSPACE_ANCHOR_BYTES
-    ? line
-    : sliceUtf8Bytes(line, MAX_WORKSPACE_ANCHOR_BYTES);
+  const wsSeg = fitWorkspacesSegment(safeWsPatterns, wsDetails, MAX_WORKSPACE_ANCHOR_BYTES);
+  if (wsSeg && tsPaths.length > 0) {
+    const sepBytes = 3; // " | "
+    const remBytes = MAX_WORKSPACE_ANCHOR_BYTES - Buffer.byteLength(wsSeg, "utf8") - sepBytes;
+    const pathsSeg = fitPathsSegment(tsPaths, tsPathTotal, remBytes);
+    return pathsSeg ? `${wsSeg} | ${pathsSeg}` : wsSeg;
+  }
+  if (wsSeg) return wsSeg;
+  return fitPathsSegment(tsPaths, tsPathTotal, MAX_WORKSPACE_ANCHOR_BYTES);
 }
 
 async function getProjectAndEnvSummary(
@@ -1743,6 +1855,7 @@ async function getProjectAndEnvSummary(
   isHomeRoot: boolean,
   deadlineMs: number,
   readSubdir: SubdirReader,
+  rootIgnoreRules: readonly GitignoreRule[],
 ): Promise<{ projectSummary: string | null; envSummary: string | null; workspacesSummary: string | null }> {
   const rootKnownFiles = topRes.ok
     ? new Set(topRes.value.filter((e) => !e.isDirectory()).map((e) => e.name))
@@ -1761,7 +1874,8 @@ async function getProjectAndEnvSummary(
         (e) =>
           e.isDirectory() &&
           !shouldSkipSnapshotEntry(e.name, true, false, isHomeRoot) &&
-          !MANIFEST_SKIP_SUBDIRS_LOWER.has(e.name.toLowerCase()),
+          !MANIFEST_SKIP_SUBDIRS_LOWER.has(e.name.toLowerCase()) &&
+          !(rootIgnoreRules.length > 0 && isGitignored(e.name, true, rootIgnoreRules)),
       )
       .sort((a, b) => a.name.localeCompare(b.name))
       .slice(0, 8);
@@ -1916,7 +2030,7 @@ export async function buildWorkspaceSnapshot(
         res.value.filter((e) => !e.isDirectory()).map((e) => e.name),
       );
       return raceWithDeadline(
-        detectManifestsInDir(workspaceDir, "", rootKnownFiles),
+        detectManifestsInDir(workspaceDir, "", rootKnownFiles, scanDeadline),
         scanDeadline,
       );
     },
@@ -1925,6 +2039,18 @@ export async function buildWorkspaceSnapshot(
     isHomeOrSystemRoot(workspaceDir, scanDeadline),
     topResPromise,
   ]);
+
+  let rootIgnoreRules: GitignoreRule[] = [];
+  if (
+    !isHomeRoot &&
+    topRes.ok &&
+    topRes.value.some((e) => !e.isDirectory() && e.name === ".gitignore")
+  ) {
+    const rawIgnore = await readBoundedTextFile(path.join(workspaceDir, ".gitignore"), scanDeadline);
+    if (rawIgnore) {
+      rootIgnoreRules = parseGitignoreRules(rawIgnore, "");
+    }
+  }
 
   // Share 1-level subdir readdir promises between Layout and Project/Env inspection
   // so each top-level child directory is scanned at most once per snapshot.
@@ -1960,7 +2086,7 @@ export async function buildWorkspaceSnapshot(
 
   const [gitSummary, treeAndRules, projectAndEnv] = await Promise.all([
     gitPromise,
-    getTwoLevelTree(workspaceDir, topRes, isHomeRoot, readTopSubdir, scanDeadline),
+    getTwoLevelTree(workspaceDir, topRes, isHomeRoot, readTopSubdir, scanDeadline, rootIgnoreRules),
     getProjectAndEnvSummary(
       workspaceDir,
       topRes,
@@ -1968,6 +2094,7 @@ export async function buildWorkspaceSnapshot(
       isHomeRoot,
       scanDeadline,
       readTopSubdir,
+      rootIgnoreRules,
     ),
   ]);
   const { treeSummary, rulesSummary } = treeAndRules;
@@ -2056,21 +2183,22 @@ export async function buildWorkspaceSnapshot(
     budgetLeft -= Buffer.byteLength(gitPart, "utf8");
   }
 
-  if (workspacesSummary && budgetLeft > 0) {
-    const wsBytes = Buffer.byteLength(workspacesSummary, "utf8");
-    const minTreeReserve = treeSummary ? 64 : 0;
-    if (wsBytes + minTreeReserve <= budgetLeft) {
-      workspacesPart = workspacesSummary;
-      budgetLeft -= wsBytes;
-    }
-  }
-
+  // Keep Rules: prioritized ahead of Workspaces: under tight budgets.
   if (rulesSummary && budgetLeft > 0) {
     const rulesBytes = Buffer.byteLength(rulesSummary, "utf8");
     const minTreeReserve = treeSummary ? 64 : 0;
     if (rulesBytes + minTreeReserve <= budgetLeft) {
       rulesPart = rulesSummary;
       budgetLeft -= rulesBytes;
+    }
+  }
+
+  if (workspacesSummary && budgetLeft > 0) {
+    const wsBytes = Buffer.byteLength(workspacesSummary, "utf8");
+    const minTreeReserve = treeSummary ? 64 : 0;
+    if (wsBytes + minTreeReserve <= budgetLeft) {
+      workspacesPart = workspacesSummary;
+      budgetLeft -= wsBytes;
     }
   }
 
