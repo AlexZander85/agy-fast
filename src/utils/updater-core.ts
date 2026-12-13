@@ -24,6 +24,8 @@ export const UPDATER_RUNTIME_FILES = [
   "assets/logo.svg",
   "dist/mcp-server.mjs",
   "dist/session-start.mjs",
+  "dist/pre-tool-slim.mjs",
+  "dist/slim-runner.mjs",
   "dist/benchmark.mjs",
   "dist/updater.mjs",
   "scripts/install.mjs",
@@ -868,6 +870,35 @@ export async function applyToolLoadingToMcpConfig(
   return true;
 }
 
+function collectHookHandlers(
+  cfg: Record<string, unknown>,
+): Array<{ eventName: string; handler: Record<string, unknown> }> {
+  const results: Array<{ eventName: string; handler: Record<string, unknown> }> = [];
+  for (const hookGroup of Object.values(cfg)) {
+    if (!hookGroup || typeof hookGroup !== "object" || Array.isArray(hookGroup)) continue;
+    for (const [eventName, entries] of Object.entries(hookGroup as Record<string, unknown>)) {
+      if (!Array.isArray(entries)) continue;
+      for (const entry of entries) {
+        if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+        const obj = entry as Record<string, unknown>;
+        if (typeof obj.command === "string") {
+          results.push({ eventName, handler: obj });
+        }
+        if (Array.isArray(obj.hooks)) {
+          for (const nested of obj.hooks) {
+            if (!nested || typeof nested !== "object" || Array.isArray(nested)) continue;
+            const nestedObj = nested as Record<string, unknown>;
+            if (typeof nestedObj.command === "string") {
+              results.push({ eventName, handler: nestedObj });
+            }
+          }
+        }
+      }
+    }
+  }
+  return results;
+}
+
 export async function applyNodeCommandToHooksConfig(
   pluginDir: string,
   nodeCommand: string,
@@ -875,24 +906,24 @@ export async function applyNodeCommandToHooksConfig(
   const hooksPath = path.join(pluginDir, "hooks.json");
   const cfg = await readJsonFile<Record<string, unknown>>(hooksPath);
   if (!cfg) return false;
-  const snapshot = cfg["agy-fast-snapshot"];
-  if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)) {
-    return false;
-  }
-  const sessionStart = (snapshot as Record<string, unknown>).SessionStart;
-  if (!Array.isArray(sessionStart) || sessionStart.length === 0) {
+  const handlers = collectHookHandlers(cfg);
+  if (handlers.length === 0) {
     return false;
   }
   let changed = false;
-  for (const entry of sessionStart) {
-    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
-    const obj = entry as Record<string, unknown>;
-    if (typeof obj.command !== "string") continue;
-    const nodeArgs = extractSessionStartNodeArgs(obj.command);
+  for (const { eventName, handler } of handlers) {
+    if (typeof handler.command !== "string") continue;
+    const nodeArgs = extractSessionStartNodeArgs(handler.command);
     if (!nodeArgs) continue;
-    const nextCmd = renderSessionStartHookCommand(nodeArgs, nodeCommand);
-    if (nextCmd !== obj.command) {
-      obj.command = nextCmd;
+    const fallbackOutput = eventName === "PreToolUse" ? '{"decision":"allow"}' : "{}";
+    const nextCmd = renderSessionStartHookCommand(
+      nodeArgs,
+      nodeCommand,
+      process.platform,
+      fallbackOutput,
+    );
+    if (nextCmd !== handler.command) {
+      handler.command = nextCmd;
       changed = true;
     }
   }

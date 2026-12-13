@@ -811,6 +811,7 @@ function escapePosixSingleQuoted(str) {
 }
 var POSIX_HOOK_TAIL_MARKER = '; [ -n "$N" ] && exec "$N" ';
 var POSIX_HOOK_END_SUFFIX = " || printf '{}'";
+var POSIX_HOOK_END_RE = /\s+\|\|\s+printf\s+'[^']*'$/;
 function extractSessionStartNodeArgs(command) {
   if (typeof command !== "string") return null;
   const trimmed = command.trim();
@@ -823,16 +824,23 @@ function extractSessionStartNodeArgs(command) {
     return winMatch[1];
   }
   const markerIdx = trimmed.indexOf(POSIX_HOOK_TAIL_MARKER);
-  if (markerIdx !== -1 && trimmed.endsWith(POSIX_HOOK_END_SUFFIX)) {
+  if (markerIdx !== -1) {
     const start = markerIdx + POSIX_HOOK_TAIL_MARKER.length;
-    const end = trimmed.length - POSIX_HOOK_END_SUFFIX.length;
-    if (end > start) {
-      return trimmed.slice(start, end);
+    if (trimmed.endsWith(POSIX_HOOK_END_SUFFIX)) {
+      const end = trimmed.length - POSIX_HOOK_END_SUFFIX.length;
+      if (end > start) {
+        return trimmed.slice(start, end);
+      }
+    } else {
+      const suffixMatch = POSIX_HOOK_END_RE.exec(trimmed);
+      if (suffixMatch && suffixMatch.index > start) {
+        return trimmed.slice(start, suffixMatch.index);
+      }
     }
   }
   return null;
 }
-function renderSessionStartHookCommand(nodeArgs, nodeCommand, platform = process.platform) {
+function renderSessionStartHookCommand(nodeArgs, nodeCommand, platform = process.platform, fallbackOutput = "{}") {
   if (nodeCommand === "node") {
     return `node ${nodeArgs}`;
   }
@@ -846,7 +854,8 @@ function renderSessionStartHookCommand(nodeArgs, nodeCommand, platform = process
     return `call "${nodeCommand}" ${nodeArgs}`;
   }
   const quoted = `'${escapePosixSingleQuoted(nodeCommand)}'`;
-  return `N=${quoted}; [ -f "$N" ] && [ -x "$N" ] || { N=''; for c in "$(command -v node 2>/dev/null || true)" /opt/homebrew/bin/node /usr/local/bin/node /home/linuxbrew/.linuxbrew/bin/node /opt/local/bin/node /usr/bin/node "\${HOME:+$HOME/.local/bin/node}" "\${HOME:+$HOME/.volta/bin/node}" "\${HOME:+$HOME/.local/share/fnm/aliases/default/bin/node}" "\${HOME:+$HOME/.nvm/current/bin/node}" "\${ANTIGRAVITY_NODE_PATH:-}" "\${HOME:+$HOME/Library/Application Support/Antigravity/bin/agy-node}"; do [ -n "$c" ] && [ -f "$c" ] && [ -x "$c" ] && N="$c" && break; done; :; }; [ -n "$N" ] && exec "$N" ${nodeArgs}${POSIX_HOOK_END_SUFFIX}`;
+  const endSuffix = ` || printf '${escapePosixSingleQuoted(fallbackOutput)}'`;
+  return `N=${quoted}; [ -f "$N" ] && [ -x "$N" ] || { N=''; for c in "$(command -v node 2>/dev/null || true)" /opt/homebrew/bin/node /usr/local/bin/node /home/linuxbrew/.linuxbrew/bin/node /opt/local/bin/node /usr/bin/node "\${HOME:+$HOME/.local/bin/node}" "\${HOME:+$HOME/.volta/bin/node}" "\${HOME:+$HOME/.local/share/fnm/aliases/default/bin/node}" "\${HOME:+$HOME/.nvm/current/bin/node}" "\${ANTIGRAVITY_NODE_PATH:-}" "\${HOME:+$HOME/Library/Application Support/Antigravity/bin/agy-node}"; do [ -n "$c" ] && [ -f "$c" ] && [ -x "$c" ] && N="$c" && break; done; :; }; [ -n "$N" ] && exec "$N" ${nodeArgs}${endSuffix}`;
 }
 
 // src/utils/updater-core.ts
@@ -861,6 +870,8 @@ var UPDATER_RUNTIME_FILES = [
   "assets/logo.svg",
   "dist/mcp-server.mjs",
   "dist/session-start.mjs",
+  "dist/pre-tool-slim.mjs",
+  "dist/slim-runner.mjs",
   "dist/benchmark.mjs",
   "dist/updater.mjs",
   "scripts/install.mjs",
@@ -1428,28 +1439,54 @@ async function applyToolLoadingToMcpConfig(pluginDir, mode, profile = "full", no
   await writeJsonAtomically(mcpPath, cfg);
   return true;
 }
+function collectHookHandlers(cfg) {
+  const results = [];
+  for (const hookGroup of Object.values(cfg)) {
+    if (!hookGroup || typeof hookGroup !== "object" || Array.isArray(hookGroup)) continue;
+    for (const [eventName, entries] of Object.entries(hookGroup)) {
+      if (!Array.isArray(entries)) continue;
+      for (const entry of entries) {
+        if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+        const obj = entry;
+        if (typeof obj.command === "string") {
+          results.push({ eventName, handler: obj });
+        }
+        if (Array.isArray(obj.hooks)) {
+          for (const nested of obj.hooks) {
+            if (!nested || typeof nested !== "object" || Array.isArray(nested)) continue;
+            const nestedObj = nested;
+            if (typeof nestedObj.command === "string") {
+              results.push({ eventName, handler: nestedObj });
+            }
+          }
+        }
+      }
+    }
+  }
+  return results;
+}
 async function applyNodeCommandToHooksConfig(pluginDir, nodeCommand) {
   const hooksPath = path3.join(pluginDir, "hooks.json");
   const cfg = await readJsonFile(hooksPath);
   if (!cfg) return false;
-  const snapshot = cfg["agy-fast-snapshot"];
-  if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)) {
-    return false;
-  }
-  const sessionStart = snapshot.SessionStart;
-  if (!Array.isArray(sessionStart) || sessionStart.length === 0) {
+  const handlers = collectHookHandlers(cfg);
+  if (handlers.length === 0) {
     return false;
   }
   let changed = false;
-  for (const entry of sessionStart) {
-    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
-    const obj = entry;
-    if (typeof obj.command !== "string") continue;
-    const nodeArgs = extractSessionStartNodeArgs(obj.command);
+  for (const { eventName, handler } of handlers) {
+    if (typeof handler.command !== "string") continue;
+    const nodeArgs = extractSessionStartNodeArgs(handler.command);
     if (!nodeArgs) continue;
-    const nextCmd = renderSessionStartHookCommand(nodeArgs, nodeCommand);
-    if (nextCmd !== obj.command) {
-      obj.command = nextCmd;
+    const fallbackOutput = eventName === "PreToolUse" ? '{"decision":"allow"}' : "{}";
+    const nextCmd = renderSessionStartHookCommand(
+      nodeArgs,
+      nodeCommand,
+      process.platform,
+      fallbackOutput
+    );
+    if (nextCmd !== handler.command) {
+      handler.command = nextCmd;
       changed = true;
     }
   }

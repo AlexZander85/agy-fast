@@ -520,6 +520,7 @@ function escapePosixSingleQuoted(str: string): string {
 
 const POSIX_HOOK_TAIL_MARKER = '; [ -n "$N" ] && exec "$N" ';
 const POSIX_HOOK_END_SUFFIX = " || printf '{}'";
+const POSIX_HOOK_END_RE = /\s+\|\|\s+printf\s+'[^']*'$/;
 
 /**
  * Extracts the Node CLI arguments (e.g. `-e "..."`) from either the repository's bare
@@ -537,26 +538,34 @@ export function extractSessionStartNodeArgs(command: string): string | null {
     return winMatch[1];
   }
   const markerIdx = trimmed.indexOf(POSIX_HOOK_TAIL_MARKER);
-  if (markerIdx !== -1 && trimmed.endsWith(POSIX_HOOK_END_SUFFIX)) {
+  if (markerIdx !== -1) {
     const start = markerIdx + POSIX_HOOK_TAIL_MARKER.length;
-    const end = trimmed.length - POSIX_HOOK_END_SUFFIX.length;
-    if (end > start) {
-      return trimmed.slice(start, end);
+    if (trimmed.endsWith(POSIX_HOOK_END_SUFFIX)) {
+      const end = trimmed.length - POSIX_HOOK_END_SUFFIX.length;
+      if (end > start) {
+        return trimmed.slice(start, end);
+      }
+    } else {
+      const suffixMatch = POSIX_HOOK_END_RE.exec(trimmed);
+      if (suffixMatch && suffixMatch.index > start) {
+        return trimmed.slice(start, suffixMatch.index);
+      }
     }
   }
   return null;
 }
 
 /**
- * Renders the `SessionStart` hook shell command for a copied install using `nodeCommand`:
+ * Renders a hook shell command for a copied install using `nodeCommand`:
  * - `"node"` emits bare `node <args>`
  * - Windows emits `call "<nodeCommand>" <args>` (avoiding `cmd /c` outer-quote stripping)
- * - POSIX tries the pinned executable first, then common Node paths / `$ANTIGRAVITY_NODE_PATH`, failing open with `{}`
+ * - POSIX tries the pinned executable first, then common Node paths / `$ANTIGRAVITY_NODE_PATH`, failing open with `fallbackOutput`
  */
 export function renderSessionStartHookCommand(
   nodeArgs: string,
   nodeCommand: string,
   platform: NodeJS.Platform = process.platform,
+  fallbackOutput = "{}",
 ): string {
   if (nodeCommand === "node") {
     return `node ${nodeArgs}`;
@@ -571,6 +580,7 @@ export function renderSessionStartHookCommand(
     return `call "${nodeCommand}" ${nodeArgs}`;
   }
   const quoted = `'${escapePosixSingleQuoted(nodeCommand)}'`;
+  const endSuffix = ` || printf '${escapePosixSingleQuoted(fallbackOutput)}'`;
   return (
     `N=${quoted}; ` +
     `[ -f "$N" ] && [ -x "$N" ] || { ` +
@@ -578,6 +588,6 @@ export function renderSessionStartHookCommand(
     `for c in "$(command -v node 2>/dev/null || true)" /opt/homebrew/bin/node /usr/local/bin/node /home/linuxbrew/.linuxbrew/bin/node /opt/local/bin/node /usr/bin/node "\${HOME:+$HOME/.local/bin/node}" "\${HOME:+$HOME/.volta/bin/node}" "\${HOME:+$HOME/.local/share/fnm/aliases/default/bin/node}" "\${HOME:+$HOME/.nvm/current/bin/node}" "\${ANTIGRAVITY_NODE_PATH:-}" "\${HOME:+$HOME/Library/Application Support/Antigravity/bin/agy-node}"; do ` +
     `[ -n "$c" ] && [ -f "$c" ] && [ -x "$c" ] && N="$c" && break; ` +
     `done; :; }; ` +
-    `[ -n "$N" ] && exec "$N" ${nodeArgs}${POSIX_HOOK_END_SUFFIX}`
+    `[ -n "$N" ] && exec "$N" ${nodeArgs}${endSuffix}`
   );
 }

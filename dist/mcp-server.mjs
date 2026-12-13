@@ -6069,22 +6069,22 @@ function getPrivateHomeDir(env = process.env, platform = process.platform) {
 function hasUnsafeControlChars(p) {
   return p.includes("\n") || p.includes("\r") || p.includes("\0");
 }
-function resolveDefaultSpillPaths(env = process.env, platform = process.platform) {
+function resolveDefaultCacheSubdirPaths(subDirName, env = process.env, platform = process.platform) {
   const home = getPrivateHomeDir(env, platform);
   if (!home || hasUnsafeControlChars(home)) return null;
   const base = path6.join(path6.resolve(home), ".gemini");
   const cacheParent = path6.join(base, "cache");
   const cacheDir = path6.join(cacheParent, "agy-fast");
-  const spillDir = path6.join(cacheDir, "spills");
-  return { cacheDir, spillDir, strictDirs: [cacheParent, cacheDir, spillDir] };
+  const subDir = path6.join(cacheDir, subDirName);
+  return { cacheDir, subDir, subDirName, strictDirs: [cacheParent, cacheDir, subDir] };
 }
-function resolveSpillPaths(env = process.env, platform = process.platform) {
+function resolveCacheSubdirPaths(subDirName, env = process.env, platform = process.platform) {
   const customCache = getEnvValue(env, "AGY_FAST_CACHE_DIR", platform)?.trim();
   if (customCache) {
     if (hasUnsafeControlChars(customCache)) return null;
     const cacheDir = path6.resolve(customCache);
-    const spillDir = path6.join(cacheDir, "spills");
-    return { cacheDir, spillDir, strictDirs: [cacheDir, spillDir] };
+    const subDir = path6.join(cacheDir, subDirName);
+    return { cacheDir, subDir, subDirName, strictDirs: [cacheDir, subDir] };
   }
   const geminiHome = getEnvValue(env, "GEMINI_HOME", platform)?.trim();
   if (geminiHome) {
@@ -6092,10 +6092,10 @@ function resolveSpillPaths(env = process.env, platform = process.platform) {
     const base = path6.resolve(geminiHome);
     const cacheParent = path6.join(base, "cache");
     const cacheDir = path6.join(cacheParent, "agy-fast");
-    const spillDir = path6.join(cacheDir, "spills");
-    return { cacheDir, spillDir, strictDirs: [base, cacheParent, cacheDir, spillDir] };
+    const subDir = path6.join(cacheDir, subDirName);
+    return { cacheDir, subDir, subDirName, strictDirs: [base, cacheParent, cacheDir, subDir] };
   }
-  return resolveDefaultSpillPaths(env, platform);
+  return resolveDefaultCacheSubdirPaths(subDirName, env, platform);
 }
 function formatSpillByteSize(bytes) {
   const safe = Number.isFinite(bytes) && bytes > 0 ? Math.trunc(bytes) : 0;
@@ -6150,7 +6150,7 @@ function verifyRealDir(dirPath, platform, checkOwner) {
     return false;
   }
 }
-function readSafeSpillFlagFromCacheDir(cacheDir, strictDirs, platform) {
+function readSafeConfigFlagFromCacheDir(cacheDir, strictDirs, configKey, platform) {
   for (const dir of strictDirs) {
     if (!verifyRealDir(dir, platform, true)) return null;
   }
@@ -6195,7 +6195,7 @@ function readSafeSpillFlagFromCacheDir(cacheDir, strictDirs, platform) {
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
       return null;
     }
-    return parseSpillConfigValue(parsed.spill);
+    return parseSpillConfigValue(parsed[configKey]);
   } catch {
     return null;
   } finally {
@@ -6207,37 +6207,43 @@ function readSafeSpillFlagFromCacheDir(cacheDir, strictDirs, platform) {
     }
   }
 }
-function readSpillConfigEnabled(env, platform) {
-  const paths = resolveSpillPaths(env, platform);
-  if (!paths) return true;
-  const primaryFlag = readSafeSpillFlagFromCacheDir(
+function readCacheConfigFlag(configKey, env = process.env, platform = process.platform) {
+  const paths = resolveCacheSubdirPaths("spills", env, platform);
+  if (!paths) return null;
+  const primaryFlag = readSafeConfigFlagFromCacheDir(
     paths.cacheDir,
     paths.strictDirs.slice(0, -1),
+    configKey,
     platform
   );
   if (primaryFlag !== null) return primaryFlag;
   const hasCustomCache = Boolean(getEnvValue(env, "AGY_FAST_CACHE_DIR", platform)?.trim());
   const hasGeminiHome = Boolean(getEnvValue(env, "GEMINI_HOME", platform)?.trim());
   if (!hasCustomCache && hasGeminiHome) {
-    const canonicalPaths = resolveDefaultSpillPaths(env, platform);
+    const canonicalPaths = resolveDefaultCacheSubdirPaths("spills", env, platform);
     if (canonicalPaths) {
       const caseInsensitive = platform === "win32" || platform === "darwin";
       const canonicalKey = caseInsensitive ? canonicalPaths.cacheDir.toLowerCase() : canonicalPaths.cacheDir;
       const primaryKey = caseInsensitive ? paths.cacheDir.toLowerCase() : paths.cacheDir;
       if (canonicalKey !== primaryKey) {
-        const fallbackFlag = readSafeSpillFlagFromCacheDir(
+        const fallbackFlag = readSafeConfigFlagFromCacheDir(
           canonicalPaths.cacheDir,
           canonicalPaths.strictDirs.slice(0, -1),
+          configKey,
           platform
         );
         if (fallbackFlag !== null) return fallbackFlag;
       }
     }
   }
-  return true;
+  return null;
 }
-function ensureSafeSpillDir(paths, platform) {
-  const { cacheDir, spillDir, strictDirs } = paths;
+function readSpillConfigEnabled(env, platform) {
+  const flag = readCacheConfigFlag("spill", env, platform);
+  return flag !== null ? flag : true;
+}
+function ensureSafeCacheSubdirPaths(paths, platform) {
+  const { cacheDir, subDir, subDirName, strictDirs } = paths;
   const strictSet = new Set(strictDirs);
   for (const dir of strictDirs) {
     try {
@@ -6250,7 +6256,7 @@ function ensureSafeSpillDir(paths, platform) {
     }
   }
   const missing = [];
-  let cur = spillDir;
+  let cur = subDir;
   while (true) {
     try {
       const st = fs6.lstatSync(cur);
@@ -6294,19 +6300,19 @@ function ensureSafeSpillDir(paths, platform) {
   }
   if (platform !== "win32") {
     try {
-      fs6.chmodSync(spillDir, 448);
+      fs6.chmodSync(subDir, 448);
     } catch {
       return null;
     }
   }
   try {
     const realCache = fs6.realpathSync(cacheDir);
-    const realSpill = fs6.realpathSync(spillDir);
-    if (path6.dirname(realSpill) !== realCache || path6.basename(realSpill) !== "spills") {
+    const realSubDir = fs6.realpathSync(subDir);
+    if (path6.dirname(realSubDir) !== realCache || path6.basename(realSubDir) !== subDirName) {
       return null;
     }
-    if (!verifyRealDir(realSpill, platform, true)) return null;
-    return realSpill;
+    if (!verifyRealDir(realSubDir, platform, true)) return null;
+    return realSubDir;
   } catch {
     return null;
   }
@@ -6403,13 +6409,13 @@ function reserveSpill(options) {
   const env = options.env ?? process.env;
   const platform = options.platform ?? process.platform;
   if (!isSpillEnabled(env, platform)) return null;
-  const paths = resolveSpillPaths(env, platform);
+  const paths = resolveCacheSubdirPaths("spills", env, platform);
   if (!paths) return null;
   const capped = capSpillContent(options.rawContent, SPILL_MAX_FILE_BYTES);
   const nowMs = options.nowMs !== void 0 && Number.isFinite(options.nowMs) ? Math.max(0, Math.trunc(options.nowMs)) : Date.now();
   const initialRandomHex = crypto.randomBytes(6).toString("hex");
   const candidateName = buildSpillFileName(options.tool, nowMs, initialRandomHex);
-  const candidatePath = path6.join(paths.spillDir, candidateName);
+  const candidatePath = path6.join(paths.subDir, candidateName);
   const candidateFooter = formatSpillFooter(candidatePath, capped.bytes);
   const footerChars = candidateFooter.length;
   const footerBytes = Buffer.byteLength(candidateFooter, "utf8");
@@ -6433,7 +6439,7 @@ function reserveSpill(options) {
       if (committed) return null;
       committed = true;
       try {
-        const realSpillDir = ensureSafeSpillDir(paths, platform);
+        const realSpillDir = ensureSafeCacheSubdirPaths(paths, platform);
         if (!realSpillDir) return null;
         const writtenName = writeExclusiveSpillFile(
           realSpillDir,
@@ -6445,7 +6451,7 @@ function reserveSpill(options) {
         );
         if (!writtenName) return null;
         rotateSpillFiles(realSpillDir, writtenName, nowMs);
-        return formatSpillFooter(path6.join(paths.spillDir, writtenName), capped.bytes);
+        return formatSpillFooter(path6.join(paths.subDir, writtenName), capped.bytes);
       } catch {
         return null;
       }
