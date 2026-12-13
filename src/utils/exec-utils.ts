@@ -3075,10 +3075,93 @@ export function resolveRipgrepBinary(
   return resolved;
 }
 
+const TERMUX_DEFAULT_PREFIX = "/data/data/com.termux/files/usr";
+const TERMUX_DEFAULT_SH = `${TERMUX_DEFAULT_PREFIX}/bin/sh`;
+const NON_POSIX_SHELL_RE = /(?:^|\/)(?:fish|nu|nushell|csh|tcsh|pwsh)$/i;
+
+/**
+ * Resolves the `shell` option passed to Node's `child_process.spawn` on POSIX/Android.
+ *
+ * On standard macOS/Linux (`shell: true` -> `/bin/sh`), returns `true` unchanged when
+ * `/bin/sh` exists. On Android, Termux-compiled Node patches `shell: true` to spawn
+ * `/data/data/com.termux/files/usr/bin/sh`, which fails with `ENOENT` under non-standard
+ * Android prefixes such as `PREFIX=/data/user/0/com.agy/files/usr` (#196).
+ */
+export function resolvePosixShellOption(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+  checkExecutable: (filePath: string) => boolean = (p) => isExecutableFileSync(p, platform),
+): boolean | string {
+  if (platform === "win32") return true;
+
+  const isAndroid = platform === "android";
+  const rawPrefix = env.PREFIX?.trim() ?? "";
+  const prefix =
+    rawPrefix && path.posix.isAbsolute(rawPrefix)
+      ? path.posix.normalize(rawPrefix).replace(/\/+$/, "")
+      : "";
+  const hasAndroidPrefix = Boolean(
+    prefix &&
+      (isAndroid ||
+        Boolean(env.TERMUX_VERSION) ||
+        /^\/data\/(?:data|user\/\d+)\//.test(prefix)),
+  );
+
+  // Fast path on healthy standard macOS/Linux hosts: keep `shell: true` unchanged.
+  if (!isAndroid && !hasAndroidPrefix) {
+    if (checkExecutable("/bin/sh")) {
+      return true;
+    }
+  } else if (!prefix || prefix === TERMUX_DEFAULT_PREFIX) {
+    // Standard com.termux prefix: keep `shell: true` when Node's patched default exists.
+    if (checkExecutable(TERMUX_DEFAULT_SH)) {
+      return true;
+    }
+  }
+
+  // Resolve an existing POSIX `sh` in deterministic order (never prefer non-POSIX $SHELL).
+  const candidates: string[] = [];
+  if (prefix) {
+    candidates.push(path.posix.join(prefix, "bin", "sh"));
+  }
+  const { value: rawPath } = getEnvPathKeyAndValue(env, platform);
+  if (rawPath) {
+    for (const rawDir of rawPath.split(":")) {
+      const dir = rawDir.trim();
+      if (dir && path.posix.isAbsolute(dir)) {
+        candidates.push(path.posix.join(dir, "sh"));
+      }
+    }
+  }
+  candidates.push("/bin/sh", "/system/bin/sh", TERMUX_DEFAULT_SH);
+
+  const seen = new Set<string>();
+  for (const cand of candidates) {
+    if (seen.has(cand)) continue;
+    seen.add(cand);
+    if (checkExecutable(cand)) {
+      return cand;
+    }
+  }
+
+  // Last-resort fallback: $SHELL only if absolute, executable, and POSIX-compatible.
+  const envShell = env.SHELL?.trim() ?? "";
+  if (
+    envShell &&
+    path.posix.isAbsolute(envShell) &&
+    !NON_POSIX_SHELL_RE.test(envShell) &&
+    checkExecutable(envShell)
+  ) {
+    return envShell;
+  }
+
+  return true;
+}
+
 function spawnAndCollect(
   commandOrBin: string,
   args: string[],
-  shell: boolean,
+  shell: boolean | string,
   options: ExecOptions,
 ): Promise<ExecResult> {
   if (options.signal?.aborted) {
@@ -3109,15 +3192,21 @@ function spawnAndCollect(
     const stdoutChunks: Buffer[] = [];
     const stderrChunks: Buffer[] = [];
 
+    const spawnEnv = options.env !== undefined ? options.env : buildSpawnEnv(process.env);
+    const effectiveShell: boolean | string =
+      shell === true && process.platform !== "win32"
+        ? resolvePosixShellOption(spawnEnv, process.platform)
+        : shell;
+
     let child;
     try {
       child = spawn(commandOrBin, args, {
         cwd: options.cwd,
-        shell,
+        shell: effectiveShell,
         detached,
         windowsHide: true,
         stdio: ["ignore", "pipe", "pipe"],
-        env: options.env !== undefined ? options.env : buildSpawnEnv(process.env),
+        env: spawnEnv,
       });
     } catch (err) {
       resolve({

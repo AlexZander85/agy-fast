@@ -4541,6 +4541,54 @@ function resolveRipgrepBinary(env = process.env, platform = process.platform) {
   cachedRgBinaryValue = resolved;
   return resolved;
 }
+var TERMUX_DEFAULT_PREFIX = "/data/data/com.termux/files/usr";
+var TERMUX_DEFAULT_SH = `${TERMUX_DEFAULT_PREFIX}/bin/sh`;
+var NON_POSIX_SHELL_RE = /(?:^|\/)(?:fish|nu|nushell|csh|tcsh|pwsh)$/i;
+function resolvePosixShellOption(env = process.env, platform = process.platform, checkExecutable = (p) => isExecutableFileSync(p, platform)) {
+  if (platform === "win32") return true;
+  const isAndroid = platform === "android";
+  const rawPrefix = env.PREFIX?.trim() ?? "";
+  const prefix = rawPrefix && path3.posix.isAbsolute(rawPrefix) ? path3.posix.normalize(rawPrefix).replace(/\/+$/, "") : "";
+  const hasAndroidPrefix = Boolean(
+    prefix && (isAndroid || Boolean(env.TERMUX_VERSION) || /^\/data\/(?:data|user\/\d+)\//.test(prefix))
+  );
+  if (!isAndroid && !hasAndroidPrefix) {
+    if (checkExecutable("/bin/sh")) {
+      return true;
+    }
+  } else if (!prefix || prefix === TERMUX_DEFAULT_PREFIX) {
+    if (checkExecutable(TERMUX_DEFAULT_SH)) {
+      return true;
+    }
+  }
+  const candidates = [];
+  if (prefix) {
+    candidates.push(path3.posix.join(prefix, "bin", "sh"));
+  }
+  const { value: rawPath } = getEnvPathKeyAndValue(env, platform);
+  if (rawPath) {
+    for (const rawDir of rawPath.split(":")) {
+      const dir = rawDir.trim();
+      if (dir && path3.posix.isAbsolute(dir)) {
+        candidates.push(path3.posix.join(dir, "sh"));
+      }
+    }
+  }
+  candidates.push("/bin/sh", "/system/bin/sh", TERMUX_DEFAULT_SH);
+  const seen = /* @__PURE__ */ new Set();
+  for (const cand of candidates) {
+    if (seen.has(cand)) continue;
+    seen.add(cand);
+    if (checkExecutable(cand)) {
+      return cand;
+    }
+  }
+  const envShell = env.SHELL?.trim() ?? "";
+  if (envShell && path3.posix.isAbsolute(envShell) && !NON_POSIX_SHELL_RE.test(envShell) && checkExecutable(envShell)) {
+    return envShell;
+  }
+  return true;
+}
 function spawnAndCollect(commandOrBin, args, shell, options) {
   if (options.signal?.aborted) {
     return Promise.resolve({
@@ -4567,15 +4615,17 @@ function spawnAndCollect(commandOrBin, args, shell, options) {
     let settled = false;
     const stdoutChunks = [];
     const stderrChunks = [];
+    const spawnEnv = options.env !== void 0 ? options.env : buildSpawnEnv(process.env);
+    const effectiveShell = shell === true && process.platform !== "win32" ? resolvePosixShellOption(spawnEnv, process.platform) : shell;
     let child;
     try {
       child = spawn(commandOrBin, args, {
         cwd: options.cwd,
-        shell,
+        shell: effectiveShell,
         detached,
         windowsHide: true,
         stdio: ["ignore", "pipe", "pipe"],
-        env: options.env !== void 0 ? options.env : buildSpawnEnv(process.env)
+        env: spawnEnv
       });
     } catch (err) {
       resolve({

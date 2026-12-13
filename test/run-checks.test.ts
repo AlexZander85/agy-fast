@@ -37,6 +37,7 @@ import {
   resetWindowsShellCache,
   resolveBundledRipgrepBinary,
   resolveExplicitWindowsPowerShellExecPath,
+  resolvePosixShellOption,
   resolveRipgrepBinary,
   resolveWindowsCommandPathSync,
   resolveWindowsPowerShell,
@@ -4633,6 +4634,119 @@ describe("run_checks", () => {
       }
     } finally {
       await fs.rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("resolves POSIX shell explicitly for non-standard Android/Termux PREFIX (#196)", async () => {
+    // 1. Windows always keeps `shell: true`
+    assert.equal(resolvePosixShellOption({ PREFIX: "/data/user/0/com.agy/files/usr" }, "win32", () => false), true);
+
+    // 2. Standard macOS/Linux keeps `shell: true` when /bin/sh exists
+    assert.equal(
+      resolvePosixShellOption({ PATH: "/usr/bin:/bin", SHELL: "/bin/zsh" }, "darwin", (p) => p === "/bin/sh"),
+      true,
+    );
+    assert.equal(
+      resolvePosixShellOption({ PATH: "/usr/bin:/bin" }, "linux", (p) => p === "/bin/sh"),
+      true,
+    );
+
+    // 3. Standard Termux prefix keeps `shell: true` when default com.termux sh exists
+    assert.equal(
+      resolvePosixShellOption(
+        { PREFIX: "/data/data/com.termux/files/usr" },
+        "android",
+        (p) => p === "/data/data/com.termux/files/usr/bin/sh",
+      ),
+      true,
+    );
+
+    // 4. Non-standard Android PREFIX (e.g. com.agy) resolves $PREFIX/bin/sh instead of hardcoded com.termux sh
+    assert.equal(
+      resolvePosixShellOption(
+        {
+          PREFIX: "/data/user/0/com.agy/files/usr/",
+          SHELL: "/data/user/0/com.agy/files/usr/bin/fish",
+          PATH: "/data/user/0/com.agy/files/usr/bin:/system/bin",
+        },
+        "android",
+        (p) => p === "/data/user/0/com.agy/files/usr/bin/sh" || p === "/system/bin/sh",
+      ),
+      "/data/user/0/com.agy/files/usr/bin/sh",
+    );
+
+    // 5. Linux-reported Termux/Android sandbox with /data/user/0/... PREFIX also resolves $PREFIX/bin/sh
+    assert.equal(
+      resolvePosixShellOption(
+        {
+          PREFIX: "/data/user/0/com.agy/files/usr",
+          PATH: "/data/user/0/com.agy/files/usr/bin",
+        },
+        "linux",
+        (p) => p === "/data/user/0/com.agy/files/usr/bin/sh",
+      ),
+      "/data/user/0/com.agy/files/usr/bin/sh",
+    );
+
+    // 6. Falls back to PATH sh -> /system/bin/sh -> POSIX $SHELL, skipping non-POSIX shells (fish) and relative paths
+    assert.equal(
+      resolvePosixShellOption(
+        { PREFIX: "relative/prefix", PATH: "./rel:/custom/bin", SHELL: "/usr/bin/fish" },
+        "android",
+        (p) => p === "./rel/sh" || p === "/custom/bin/sh" || p === "/usr/bin/fish",
+      ),
+      "/custom/bin/sh",
+    );
+    assert.equal(
+      resolvePosixShellOption(
+        { PATH: "", SHELL: "/usr/bin/fish" },
+        "android",
+        (p) => p === "/system/bin/sh" || p === "/usr/bin/fish",
+      ),
+      "/system/bin/sh",
+    );
+    assert.equal(
+      resolvePosixShellOption(
+        { PATH: "", SHELL: "/custom/bin/bash" },
+        "android",
+        (p) => p === "/custom/bin/bash",
+      ),
+      "/custom/bin/bash",
+    );
+    assert.equal(
+      resolvePosixShellOption(
+        { PATH: "", SHELL: "/custom/bin/fish" },
+        "android",
+        (p) => p === "/custom/bin/fish",
+      ),
+      true,
+    );
+
+    // 7. Live POSIX execution smoke test with custom /data/user/0-style or TERMUX_VERSION PREFIX
+    if (process.platform !== "win32") {
+      const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-posix-sh-"));
+      try {
+        const fakePrefixBin = path.join(tmp, "bin");
+        const fakeSh = path.join(fakePrefixBin, "sh");
+        await fs.mkdir(fakePrefixBin, { recursive: true });
+        await fs.writeFile(fakeSh, "#!/bin/sh\necho CUSTOM_PREFIX_SH_ACTIVE\nexec /bin/sh \"$@\"\n", "utf8");
+        await fs.chmod(fakeSh, 0o755);
+
+        const res = await runShellCommandAsync("echo INNER_OK", {
+          cwd: tmp,
+          timeoutMs: 10_000,
+          env: {
+            ...process.env,
+            PREFIX: tmp,
+            TERMUX_VERSION: "0.118.0",
+          },
+        });
+        assert.equal(res.exitCode, 0, res.stderr);
+        assert.match(res.stdout, /CUSTOM_PREFIX_SH_ACTIVE/);
+        assert.match(res.stdout, /INNER_OK/);
+      } finally {
+        await fs.rm(tmp, { recursive: true, force: true });
+      }
     }
   });
 });

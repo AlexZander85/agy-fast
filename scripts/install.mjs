@@ -5941,7 +5941,7 @@ function renderGenericRulesTemplate(selectedTools, mcpEntryPosix) {
   const rows = [];
   if (enabled.has("quick_outline")) {
     rows.push(
-      "| Map symbol/section line ranges in unknown large files (>800 lines, or >=3 >300-line files; prefer 5–8 medium/large, more for small/`skeleton`, max 40) | `quick_outline` | `mode: \"skeleton\"` for signatures/APIs without bodies |",
+      "| Map symbol/section line ranges in unknown-length or large files (>800 lines, or >=3 files to explore; prefer 5–8 medium/large, more for small/`skeleton`, max 40) | `quick_outline` | `mode: \"skeleton\"` before ranged reads; avoid blind whole-file dumps |",
     );
   }
   if (enabled.has("read_slices")) {
@@ -5961,7 +5961,7 @@ function renderGenericRulesTemplate(selectedTools, mcpEntryPosix) {
   }
   if (enabled.has("run_checks")) {
     rows.push(
-      "| Run >=2 independent non-interactive shell commands concurrently | `run_checks` | Default `compact`; optional `failFast`; shared 150s budget |",
+      "| Run >=2 independent tests, builds, lints, or pass/fail checks concurrently | `run_checks` | Default `compact`; parallel native shell for stdout probes; shared 150s budget |",
     );
   }
 
@@ -5970,7 +5970,7 @@ function renderGenericRulesTemplate(selectedTools, mcpEntryPosix) {
   ];
   if (enabled.has("quick_outline")) {
     bullets.push(
-      "- **Outline before reading**: For unknown files >800 lines (or >=3 >300-line files), run `quick_outline` first (prefer 5–8 medium/large files, more for small/`skeleton`, max 40; use `mode: \"skeleton\"` for signatures/APIs without bodies), then fetch targeted ranges.",
+      "- **Outline before reading**: For unknown-length or large (>800-line) files (or >=3 files to explore), run `quick_outline` (`mode: \"skeleton\"` for signatures/APIs without bodies; prefer 5–8 medium/large, max 40) or `batch_search` first before reading ranges—never fire blind whole-file read fan-outs.",
     );
   }
   if (enabled.has("read_slices")) {
@@ -5990,7 +5990,7 @@ function renderGenericRulesTemplate(selectedTools, mcpEntryPosix) {
   }
   if (enabled.has("run_checks")) {
     bullets.push(
-      "- **Use `run_checks` for >=2 commands**: Keep single lightweight commands in the native shell (or use `run_checks` when 1 command emits >10 KB noisy logs); default to `outputMode: \"compact\"` (use `\"full\"` only when passing stdout is needed), use `failFast: true` when you want to stop on the first failure, and stay within the shared `150`s MCP budget.",
+      "- **Use `run_checks` for >=2 pass/fail checks**: Keep single lightweight commands and multi-command full-stdout probes in the native shell (or use `run_checks` when 1 command emits >10 KB noisy logs); default to `outputMode: \"compact\"` (use `\"full\"` only for exit-0 warnings), use `failFast: true` when you want to stop on the first failure, and stay within the shared `150`s MCP budget.",
     );
   }
   if (enabled.has("batch_search") || enabled.has("apply_edits") || enabled.has("run_checks")) {
