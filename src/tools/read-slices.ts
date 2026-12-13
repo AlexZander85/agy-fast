@@ -815,7 +815,7 @@ export async function runReadSlices(
             !checkedOutlineCache && statConsistent && stat
               ? getCachedOutline(absPath, stat)?.symbols
               : undefined;
-          const symbols = cachedSymbols ?? extractSymbolsFromLines(absPath, lines);
+          const symbols = cachedSymbols ?? extractSymbolsFromLines(absPath, lines, baseCwd);
           if (!cachedSymbols && statConsistent && stat) {
             setCachedOutline(absPath, stat, {
               lineCount: lines.length,
@@ -972,7 +972,7 @@ export async function runReadSlices(
           const statConsistent = Boolean(stat && rawBytes === stat.size);
           const cachedSymbols =
             statConsistent && stat ? getCachedOutline(absPath, stat)?.symbols : undefined;
-          const allSymbols = cachedSymbols ?? extractSymbolsFromLines(absPath, lines);
+          const allSymbols = cachedSymbols ?? extractSymbolsFromLines(absPath, lines, baseCwd);
           if (!cachedSymbols && statConsistent && stat) {
             setCachedOutline(absPath, stat, {
               lineCount: totalLines,

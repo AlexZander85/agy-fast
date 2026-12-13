@@ -55,7 +55,11 @@ function cLikeDialectForExt(ext: string): CLikeDialect {
   }
 }
 
-export function extractSymbolsFromLines(filePath: string, lines: string[]): SymbolEntry[] {
+export function extractSymbolsFromLines(
+  filePath: string,
+  lines: string[],
+  workspaceRoot?: string,
+): SymbolEntry[] {
   const base = path.basename(filePath).toLowerCase();
   const ext = path.extname(filePath).toLowerCase();
 
@@ -75,6 +79,7 @@ export function extractSymbolsFromLines(filePath: string, lines: string[]): Symb
     case ".tsx":
     case ".mts":
     case ".cts":
+      return extractTsJsSymbols(lines, { filePath, workspaceRoot });
     case ".js":
     case ".jsx":
     case ".mjs":
@@ -146,16 +151,24 @@ export function extractSymbolsFromLines(filePath: string, lines: string[]): Symb
   }
 }
 
-export function extractSymbols(filePath: string, content: string): SymbolEntry[] {
+export function extractSymbols(
+  filePath: string,
+  content: string,
+  workspaceRoot?: string,
+): SymbolEntry[] {
   const normalized = content.startsWith("\uFEFF") ? content.slice(1) : content;
   const lines = normalized.replace(/\r\n/g, "\n").split("\n");
-  return extractSymbolsFromLines(filePath, lines);
+  return extractSymbolsFromLines(filePath, lines, workspaceRoot);
 }
 
-export function extractSkeleton(filePath: string, content: string): string {
+export function extractSkeleton(
+  filePath: string,
+  content: string,
+  workspaceRoot?: string,
+): string {
   const normalized = content.startsWith("\uFEFF") ? content.slice(1) : content;
   const lines = normalized.replace(/\r\n/g, "\n").split("\n");
-  const symbols = extractSymbolsFromLines(filePath, lines);
+  const symbols = extractSymbolsFromLines(filePath, lines, workspaceRoot);
   const relPath = filePath.replace(/\\/g, "/");
   return buildSkeletonSection(relPath, filePath, lines, symbols).fullText;
 }
