@@ -8791,6 +8791,382 @@ import { isUtf8 as isUtf82 } from "node:buffer";
 import { promises as fs9 } from "node:fs";
 import path11 from "node:path";
 
+// src/utils/compact-wire.ts
+var LINE_NUMBER_PREFIX_RE = /^\s*\d+:(?: |$)/;
+var LEADING_MODIFIER_RE = /^(?:(?:export|default|declare|async|abstract|public|private|protected|static|readonly|override|unsafe|extern|final|virtual|pub(?:\([^)\s]{1,32}\))?)\s+)/;
+var DECLARATION_START_RE = /^(?:export(?:\s|\{)|function(?:\s|\*|\()|class\s|interface\s|type\s|def\s|fn\s|func(?:\s|\()|struct\s|impl(?:\s|<)|enum\s)/;
+var CONTROL_FLOW_RE = /\b(?:if(?:\s|\()|else\b|elif(?:\s|\()|switch\b|case\s|for(?:\s|\()|while(?:\s|\()|try\b|catch\b|except\b|finally\b|return\b|throw\b|raise\b|await\s|assert\b|expect\s*\()/;
+var ANNOTATION_RE = /\b(?:TODO|FIXME|INVARIANT)\b/;
+var STRUCTURAL_BRACE_RE = /^[{}()[\];,]+$/;
+var WORD_TOKEN_RE = /[A-Za-z0-9_]+/g;
+var PATH_TOKEN_RE = /(?:[A-Za-z][A-Za-z0-9+.-]*:\/\/[^\s"'`<>()[\]{},;]+)|(?:@[0-9]+\/[^\s"'`<>()[\]{},;]+)|(?:[A-Za-z]:[\\/][^\s"'`<>()[\]{},;]+)|(?:\/[^\s"'`<>()[\]{},;]+)|([A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.@-]+){2,}\/?)/g;
+var MIN_PRUNE_LINES = 16;
+var MIN_ELIDE_RUN = 3;
+var MIN_PREFIX_LEN = 14;
+var MIN_PREFIX_SLASHES = 2;
+var MIN_PREFIX_OCCURRENCES = 3;
+var MAX_PATH_ALIASES = 6;
+function formatElidedMarker(count) {
+  return `  \u2026 ${count} low-signal lines elided \u2026`;
+}
+function stripLeadingModifiers(trimmed) {
+  let cur = trimmed;
+  for (let steps = 0; steps < 8; steps++) {
+    const match = LEADING_MODIFIER_RE.exec(cur);
+    if (!match) break;
+    const rest = cur.slice(match[0].length);
+    if (match[0].startsWith("export") && !DECLARATION_START_RE.test(rest) && !LEADING_MODIFIER_RE.test(rest)) {
+      return cur;
+    }
+    cur = rest;
+  }
+  return cur;
+}
+function isPrimaryKeystone(codeLine) {
+  const trimmed = codeLine.trim();
+  if (!trimmed) return false;
+  if (ANNOTATION_RE.test(trimmed)) return true;
+  if (CONTROL_FLOW_RE.test(trimmed)) return true;
+  if (DECLARATION_START_RE.test(trimmed)) return true;
+  const afterModifiers = stripLeadingModifiers(trimmed);
+  if (afterModifiers !== trimmed && DECLARATION_START_RE.test(afterModifiers)) {
+    return true;
+  }
+  return false;
+}
+function isBlankOrStructuralBrace(codeLine) {
+  const trimmed = codeLine.trim();
+  return trimmed.length === 0 || STRUCTURAL_BRACE_RE.test(trimmed);
+}
+function scoreLineEntropy(codeLine) {
+  const len = codeLine.length;
+  if (len === 0) return 0;
+  const tokens = codeLine.match(WORD_TOKEN_RE);
+  if (!tokens || tokens.length <= 1) return 0;
+  const counts = /* @__PURE__ */ new Map();
+  for (const tok of tokens) {
+    counts.set(tok, (counts.get(tok) ?? 0) + 1);
+  }
+  const total = tokens.length;
+  let entropy = 0;
+  for (const c of counts.values()) {
+    const p = c / total;
+    entropy -= p * Math.log2(p);
+  }
+  return entropy * Math.log2(len + 1);
+}
+function computeJoinedLengths(lines) {
+  if (lines.length === 0) return { chars: 0, bytes: 0 };
+  let chars = lines.length - 1;
+  let bytes = lines.length - 1;
+  for (const line of lines) {
+    chars += line.length;
+    bytes += Buffer.byteLength(line, "utf8");
+  }
+  return { chars, bytes };
+}
+function pruneLowSignalLines(lines, targetMaxChars) {
+  const n = lines.length;
+  if (n < MIN_PRUNE_LINES || !Number.isFinite(targetMaxChars) || targetMaxChars <= 0) {
+    return { lines, pruned: false };
+  }
+  const original = computeJoinedLengths(lines);
+  if (original.chars <= targetMaxChars) {
+    return { lines, pruned: false };
+  }
+  const lineBytes = lines.map((l) => Buffer.byteLength(l, "utf8"));
+  let numberedCount = 0;
+  let nonEmptyCount = 0;
+  for (const l of lines) {
+    if (l.trim().length > 0) {
+      nonEmptyCount++;
+      if (LINE_NUMBER_PREFIX_RE.test(l)) numberedCount++;
+    }
+  }
+  const hasLineNumbers = nonEmptyCount > 0 && numberedCount * 5 >= nonEmptyCount * 4;
+  const codeLines = hasLineNumbers ? lines.map((l) => l.replace(LINE_NUMBER_PREFIX_RE, "")) : lines;
+  const primary = new Uint8Array(n);
+  for (let i = 0; i < n; i++) {
+    if (i < 3 || i >= n - 2 || isPrimaryKeystone(codeLines[i])) {
+      primary[i] = 1;
+    }
+  }
+  const keep = new Uint8Array(n);
+  for (let i = 0; i < n; i++) {
+    if (primary[i] === 1) {
+      keep[i] = 1;
+    } else if (isBlankOrStructuralBrace(codeLines[i]) && (i > 0 && primary[i - 1] === 1 || i + 1 < n && primary[i + 1] === 1)) {
+      keep[i] = 1;
+    }
+  }
+  let idx = 0;
+  while (idx < n) {
+    if (keep[idx] === 1) {
+      idx++;
+      continue;
+    }
+    const start = idx;
+    while (idx < n && keep[idx] === 0) idx++;
+    const runLen = idx - start;
+    if (runLen < MIN_ELIDE_RUN) {
+      for (let k = start; k < idx; k++) keep[k] = 1;
+      continue;
+    }
+    let runChars = runLen - 1;
+    let runBytes = runLen - 1;
+    for (let k = start; k < idx; k++) {
+      runChars += lines[k].length;
+      runBytes += lineBytes[k];
+    }
+    const marker = formatElidedMarker(runLen);
+    if (marker.length >= runChars || Buffer.byteLength(marker, "utf8") >= runBytes) {
+      for (let k = start; k < idx; k++) keep[k] = 1;
+    }
+  }
+  let usedChars = 0;
+  let hasAnyOutputLine = false;
+  const addRenderedLine = (len) => {
+    if (hasAnyOutputLine) usedChars += 1;
+    usedChars += len;
+    hasAnyOutputLine = true;
+  };
+  const candidates = [];
+  let scan = 0;
+  while (scan < n) {
+    if (keep[scan] === 1) {
+      addRenderedLine(lines[scan].length);
+      scan++;
+    } else {
+      const start = scan;
+      while (scan < n && keep[scan] === 0) {
+        candidates.push({
+          index: scan,
+          score: scoreLineEntropy(codeLines[scan])
+        });
+        scan++;
+      }
+      addRenderedLine(formatElidedMarker(scan - start).length);
+    }
+  }
+  if (candidates.length === 0) {
+    return { lines, pruned: false };
+  }
+  candidates.sort((a, b) => b.score - a.score || a.index - b.index);
+  const maxMarkerLineChars = formatElidedMarker(n).length + 1;
+  for (const cand of candidates) {
+    const i = cand.index;
+    if (keep[i] === 1) continue;
+    let leftDist = 0;
+    while (leftDist < MIN_ELIDE_RUN && i - 1 - leftDist >= 0 && keep[i - 1 - leftDist] === 0) {
+      leftDist++;
+    }
+    let rightDist = 0;
+    while (rightDist < MIN_ELIDE_RUN && i + 1 + rightDist < n && keep[i + 1 + rightDist] === 0) {
+      rightDist++;
+    }
+    const leftStaysRun = leftDist >= MIN_ELIDE_RUN;
+    const rightStaysRun = rightDist >= MIN_ELIDE_RUN;
+    const fromIdx = leftStaysRun ? i : i - leftDist;
+    const toIdx = rightStaysRun ? i : i + rightDist;
+    let addedLinesChars = 0;
+    for (let k = fromIdx; k <= toIdx; k++) {
+      addedLinesChars += lines[k].length + 1;
+    }
+    let delta;
+    if (leftStaysRun && rightStaysRun) {
+      delta = addedLinesChars + maxMarkerLineChars;
+    } else if (!leftStaysRun && !rightStaysRun) {
+      const oldRunLen = leftDist + 1 + rightDist;
+      delta = addedLinesChars - (formatElidedMarker(oldRunLen).length + 1);
+    } else {
+      delta = addedLinesChars;
+    }
+    if (usedChars + delta <= targetMaxChars) {
+      for (let k = fromIdx; k <= toIdx; k++) {
+        keep[k] = 1;
+      }
+      usedChars += delta;
+    }
+  }
+  const out = [];
+  let didElide = false;
+  let pos = 0;
+  while (pos < n) {
+    if (keep[pos] === 1) {
+      out.push(lines[pos]);
+      pos++;
+      continue;
+    }
+    const start = pos;
+    while (pos < n && keep[pos] === 0) pos++;
+    const runLen = pos - start;
+    if (runLen >= MIN_ELIDE_RUN) {
+      const marker = formatElidedMarker(runLen);
+      const markerBytes = Buffer.byteLength(marker, "utf8");
+      let runChars = runLen - 1;
+      let runBytes = runLen - 1;
+      for (let k = start; k < pos; k++) {
+        runChars += lines[k].length;
+        runBytes += lineBytes[k];
+      }
+      if (marker.length < runChars && markerBytes < runBytes) {
+        out.push(marker);
+        didElide = true;
+        continue;
+      }
+    }
+    for (let k = start; k < pos; k++) {
+      out.push(lines[k]);
+    }
+  }
+  if (!didElide) {
+    return { lines, pruned: false };
+  }
+  const emitted = computeJoinedLengths(out);
+  if (emitted.chars < original.chars && emitted.bytes < original.bytes) {
+    return { lines: out, pruned: true };
+  }
+  return { lines, pruned: false };
+}
+function isDisallowedPrevChar(ch) {
+  return ch === "/" || ch === "\\" || ch === "@" || ch === ":" || ch >= "A" && ch <= "Z" || ch >= "a" && ch <= "z" || ch >= "0" && ch <= "9" || ch === "_";
+}
+function extractDirPrefixes(token) {
+  const prefixes = [];
+  let slashCount = 0;
+  for (let i = 0; i < token.length; i++) {
+    if (token.charCodeAt(i) === 47) {
+      slashCount++;
+      const end = i + 1;
+      if (slashCount >= MIN_PREFIX_SLASHES && end >= MIN_PREFIX_LEN) {
+        prefixes.push(token.slice(0, end));
+      }
+    }
+  }
+  return prefixes;
+}
+function internRepeatedPathsSections(sections, separator, minSavingsRatio = 0.15) {
+  if (sections.length === 0) {
+    return { header: "", sections, interned: false };
+  }
+  if (sections[0].startsWith("[paths: ")) {
+    return { header: "", sections, interned: false };
+  }
+  const threshold = Number.isFinite(minSavingsRatio) ? Math.max(0, minSavingsRatio) : 0.15;
+  const occurrences = [];
+  for (let sIdx = 0; sIdx < sections.length; sIdx++) {
+    const text = sections[sIdx];
+    if (!text.includes("/")) continue;
+    PATH_TOKEN_RE.lastIndex = 0;
+    let match;
+    while ((match = PATH_TOKEN_RE.exec(text)) !== null) {
+      const token = match[1];
+      if (!token) continue;
+      const start = match.index;
+      if (start > 0 && isDisallowedPrevChar(text[start - 1])) {
+        continue;
+      }
+      const prefixes = extractDirPrefixes(token);
+      if (prefixes.length > 0) {
+        occurrences.push({
+          sectionIdx: sIdx,
+          start,
+          token,
+          prefixes,
+          assignedAlias: 0
+        });
+      }
+    }
+  }
+  if (occurrences.length < MIN_PREFIX_OCCURRENCES) {
+    return { header: "", sections, interned: false };
+  }
+  const selectedPrefixes = [];
+  for (let aliasNum = 1; aliasNum <= MAX_PATH_ALIASES; aliasNum++) {
+    const counts = /* @__PURE__ */ new Map();
+    for (const occ of occurrences) {
+      if (occ.assignedAlias !== 0) continue;
+      for (const prefix of occ.prefixes) {
+        counts.set(prefix, (counts.get(prefix) ?? 0) + 1);
+      }
+    }
+    let bestPrefix = "";
+    let bestNetSavings = 0;
+    let bestBytes = 0;
+    const legendOverhead = aliasNum === 1 ? 13 : 4;
+    const replacementBytes = 3;
+    for (const [prefix, count] of counts) {
+      if (count < MIN_PREFIX_OCCURRENCES) continue;
+      let overlaps = false;
+      for (const existing of selectedPrefixes) {
+        if (existing.startsWith(prefix) || prefix.startsWith(existing)) {
+          overlaps = true;
+          break;
+        }
+      }
+      if (overlaps) continue;
+      const pBytes = Buffer.byteLength(prefix, "utf8");
+      const netSavings = count * (pBytes - replacementBytes) - (legendOverhead + pBytes);
+      if (netSavings <= 0) continue;
+      if (netSavings > bestNetSavings || netSavings === bestNetSavings && pBytes > bestBytes || netSavings === bestNetSavings && pBytes === bestBytes && prefix < bestPrefix) {
+        bestPrefix = prefix;
+        bestNetSavings = netSavings;
+        bestBytes = pBytes;
+      }
+    }
+    if (!bestPrefix) break;
+    selectedPrefixes.push(bestPrefix);
+    for (const occ of occurrences) {
+      if (occ.assignedAlias === 0 && occ.token.startsWith(bestPrefix)) {
+        occ.assignedAlias = aliasNum;
+      }
+    }
+  }
+  if (selectedPrefixes.length === 0) {
+    return { header: "", sections, interned: false };
+  }
+  const legendEntries = selectedPrefixes.map((p, i) => `@${i + 1}=${p}`).join(" ");
+  const header = `[paths: ${legendEntries}]
+`;
+  const bySection = /* @__PURE__ */ new Map();
+  for (const occ of occurrences) {
+    if (occ.assignedAlias === 0) continue;
+    let list = bySection.get(occ.sectionIdx);
+    if (!list) {
+      list = [];
+      bySection.set(occ.sectionIdx, list);
+    }
+    list.push(occ);
+  }
+  const outSections = sections.map((orig, sIdx) => {
+    const list = bySection.get(sIdx);
+    if (!list || list.length === 0) return orig;
+    let rebuilt = "";
+    let cursor = 0;
+    for (const occ of list) {
+      const prefix = selectedPrefixes[occ.assignedAlias - 1];
+      rebuilt += orig.slice(cursor, occ.start);
+      rebuilt += `@${occ.assignedAlias}/`;
+      cursor = occ.start + prefix.length;
+    }
+    rebuilt += orig.slice(cursor);
+    return rebuilt;
+  });
+  const sepBytes = sections.length > 1 ? Buffer.byteLength(separator, "utf8") * (sections.length - 1) : 0;
+  let inputBytes = sepBytes;
+  for (const s of sections) inputBytes += Buffer.byteLength(s, "utf8");
+  let outputBytes = Buffer.byteLength(header, "utf8") + sepBytes;
+  for (const s of outSections) outputBytes += Buffer.byteLength(s, "utf8");
+  if (outputBytes >= inputBytes) {
+    return { header: "", sections, interned: false };
+  }
+  const savingsRatio = inputBytes > 0 ? (inputBytes - outputBytes) / inputBytes : 0;
+  if (savingsRatio < threshold) {
+    return { header: "", sections, interned: false };
+  }
+  return { header, sections: outSections, interned: true };
+}
+
 // src/utils/smart-search.ts
 import { promises as fs8 } from "node:fs";
 import path8 from "node:path";
@@ -19386,6 +19762,22 @@ ${formatFileMatches(
         return ex.text;
       });
     }
+    const joinedFinal = finalSections.join(separator);
+    if (joinedFinal.length > targetMaxChars || Buffer.byteLength(joinedFinal, "utf8") > targetMaxBytes) {
+      const interned = internRepeatedPathsSections(finalSections, separator);
+      if (interned.interned) {
+        const headerChars = interned.header.length;
+        const headerBytes = Buffer.byteLength(interned.header, "utf8");
+        if (targetMaxChars > headerChars + 40 && targetMaxBytes > headerBytes + 40) {
+          return `${interned.header}${fitSectionsToByteBudget(
+            interned.sections,
+            targetMaxChars - headerChars,
+            targetMaxBytes - headerBytes,
+            separator
+          )}`;
+        }
+      }
+    }
     return fitSectionsToByteBudget(finalSections, targetMaxChars, targetMaxBytes, separator);
   };
   const hasInlineFilesModeHint = (text) => text.includes('use outputMode: "files_with_matches"]');
@@ -20172,41 +20564,52 @@ ERROR: 'ranges' must be a non-empty array of [startLine, endLine] pairs`
           const blocks = [];
           for (const range of req.ranges) {
             if (!Array.isArray(range) || range.length < 2) {
-              blocks.push("ERROR: each range must be [startLine, endLine]");
+              blocks.push({ fullText: "ERROR: each range must be [startLine, endLine]" });
               continue;
             }
             const rawStart = Math.trunc(Number(range[0]));
             const rawEnd = Math.trunc(Number(range[1]));
             if (!Number.isFinite(rawStart) || !Number.isFinite(rawEnd)) {
-              blocks.push(`ERROR: invalid range [${String(range[0])}, ${String(range[1])}]`);
+              blocks.push({
+                fullText: `ERROR: invalid range [${String(range[0])}, ${String(range[1])}]`
+              });
               continue;
             }
             const start = Math.max(1, rawStart);
             const end = Math.min(totalLines, rawEnd);
             if (start > totalLines) {
-              blocks.push(
-                `--- L${rawStart}-L${rawEnd} (out of bounds; file has ${totalLines} lines) ---`
-              );
+              blocks.push({
+                fullText: `--- L${rawStart}-L${rawEnd} (out of bounds; file has ${totalLines} lines) ---`
+              });
               continue;
             }
             if (end < start) {
-              blocks.push(
-                `ERROR: startLine (${rawStart}) > endLine (${rawEnd})`
-              );
+              blocks.push({
+                fullText: `ERROR: startLine (${rawStart}) > endLine (${rawEnd})`
+              });
               continue;
             }
             const width = String(end).length;
-            const snippet = [`--- L${start}-L${end} (of ${totalLines}) ---`];
+            const blockHeader = `--- L${start}-L${end} (of ${totalLines}) ---`;
+            const bodyLines = [];
             for (let ln = start; ln <= end; ln++) {
               const num = String(ln).padStart(width, " ");
-              snippet.push(`${num}: ${lines[ln - 1] ?? ""}`);
+              bodyLines.push(`${num}: ${lines[ln - 1] ?? ""}`);
             }
-            blocks.push(snippet.join("\n"));
+            blocks.push({
+              header: blockHeader,
+              lines: bodyLines,
+              fullText: `${blockHeader}
+${bodyLines.join("\n")}`
+            });
           }
+          const sectionHeader = `## Slice: ${relPath} (${totalLines} lines)${formatEncodingTag(encoding)}`;
           return {
-            kind: "static",
-            fullText: `## Slice: ${relPath} (${totalLines} lines)${formatEncodingTag(encoding)}
-${blocks.join("\n")}`
+            kind: "prunable",
+            header: sectionHeader,
+            blocks,
+            fullText: `${sectionHeader}
+${blocks.map((b) => b.fullText).join("\n")}`
           };
         } catch (err) {
           const hint = await maybeDidYouMean(err, absPath);
@@ -20329,10 +20732,10 @@ ERROR: ${err instanceof Error ? err.message : String(err)}${hint}`
             }
             if (hits.length === 0) {
               const sample = qualified.slice(0, 12).map((x) => `${x.qualifiedName}(L${x.sym.startLine})`).join(", ");
-              blocks.push(
-                `--- Symbol '${q}' NOT FOUND ---
+              blocks.push({
+                fullText: `--- Symbol '${q}' NOT FOUND ---
 Available symbols: ${sample || "(none)"}`
-              );
+              });
               continue;
             }
             const shownHits = hits.slice(0, 3);
@@ -20341,25 +20744,32 @@ Available symbols: ${sample || "(none)"}`
               const end = Math.min(totalLines, hit.sym.endLine);
               const width = String(end).length;
               const detailTag = hit.sym.detail ? ` ${hit.sym.detail}` : "";
-              const snippet = [
-                `--- [${hit.sym.kind}] ${hit.qualifiedName}${detailTag} L${start}-L${end} (of ${totalLines}) ---`
-              ];
+              const blockHeader = `--- [${hit.sym.kind}] ${hit.qualifiedName}${detailTag} L${start}-L${end} (of ${totalLines}) ---`;
+              const bodyLines = [];
               for (let ln = start; ln <= end; ln++) {
                 const num = String(ln).padStart(width, " ");
-                snippet.push(`${num}: ${lines[ln - 1] ?? ""}`);
+                bodyLines.push(`${num}: ${lines[ln - 1] ?? ""}`);
               }
-              blocks.push(snippet.join("\n"));
+              blocks.push({
+                header: blockHeader,
+                lines: bodyLines,
+                fullText: `${blockHeader}
+${bodyLines.join("\n")}`
+              });
             }
             if (hits.length > shownHits.length) {
-              blocks.push(
-                `... (+${hits.length - shownHits.length} more matches for '${q}')`
-              );
+              blocks.push({
+                fullText: `... (+${hits.length - shownHits.length} more matches for '${q}')`
+              });
             }
           }
+          const sectionHeader = `## Symbols: ${relPath} (${totalLines} lines)${formatEncodingTag(encoding)}`;
           return {
-            kind: "static",
-            fullText: `## Symbols: ${relPath} (${totalLines} lines)${formatEncodingTag(encoding)}
-${blocks.join("\n")}`
+            kind: "prunable",
+            header: sectionHeader,
+            blocks,
+            fullText: `${sectionHeader}
+${blocks.map((b) => b.fullText).join("\n")}`
           };
         } catch (err) {
           const hint = await maybeDidYouMean(err, absPath);
@@ -20429,17 +20839,79 @@ ERROR: ${err instanceof Error ? err.message : String(err)}${hint}`
       }
       return packed.text;
     }
+    if (entry.kind === "prunable" && exceedsBudget) {
+      const charBudget = charBudgets[idx];
+      const byteBudget = byteBudgets[idx];
+      const rawCharsSec = charSizes[idx];
+      const rawBytesSec = byteSizes[idx];
+      const effectiveCharBudget = rawBytesSec > byteBudget && rawBytesSec > 0 ? Math.min(charBudget, Math.floor(byteBudget * rawCharsSec / rawBytesSec)) : charBudget;
+      const blocksSepChars = Math.max(0, entry.blocks.length - 1);
+      const blocksAvail = Math.max(
+        0,
+        effectiveCharBudget - entry.header.length - 1 - blocksSepChars
+      );
+      const blockBudgets = computeWaterFillBudgets(
+        entry.blocks.map((b) => b.fullText.length),
+        blocksAvail
+      );
+      let anyPruned = false;
+      const renderedBlocks = entry.blocks.map((block, bIdx) => {
+        const bBudget = blockBudgets[bIdx] ?? 0;
+        if (block.lines && block.header && block.fullText.length > bBudget) {
+          const bodyTarget = Math.max(1, bBudget - block.header.length - 1);
+          const pruned = pruneLowSignalLines(block.lines, bodyTarget);
+          if (pruned.pruned) {
+            anyPruned = true;
+            return `${block.header}
+${pruned.lines.join("\n")}`;
+          }
+        }
+        return block.fullText;
+      });
+      if (anyPruned) {
+        return `${entry.header}
+${renderedBlocks.join("\n")}`;
+      }
+      return entry.fullText;
+    }
     if (isOutlineSection && exceedsBudget) {
       truncatedOutlineCount++;
     }
     return entry.fullText;
   });
-  const body = fitSectionsToByteBudget(
-    sections,
-    bodyMaxChars,
-    bodyMaxBytes,
-    separator
-  );
+  const joinedAfterPrune = sections.join(separator);
+  let body;
+  if (joinedAfterPrune.length > bodyMaxChars || Buffer.byteLength(joinedAfterPrune, "utf8") > bodyMaxBytes) {
+    const interned = internRepeatedPathsSections(sections, separator);
+    if (interned.interned) {
+      const headerChars = interned.header.length;
+      const headerBytes = Buffer.byteLength(interned.header, "utf8");
+      if (bodyMaxChars > headerChars + 40 && bodyMaxBytes > headerBytes + 40) {
+        body = `${interned.header}${fitSectionsToByteBudget(
+          interned.sections,
+          bodyMaxChars - headerChars,
+          bodyMaxBytes - headerBytes,
+          separator
+        )}`;
+      } else {
+        body = fitSectionsToByteBudget(
+          sections,
+          bodyMaxChars,
+          bodyMaxBytes,
+          separator
+        );
+      }
+    } else {
+      body = fitSectionsToByteBudget(
+        sections,
+        bodyMaxChars,
+        bodyMaxBytes,
+        separator
+      );
+    }
+  } else {
+    body = joinedAfterPrune;
+  }
   let actualFooter = "";
   if (canReserveFooter) {
     if (hasSlicesOrSymbols) {
