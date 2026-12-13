@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { toPosixPath } from "./fs-utils.js";
 import { sliceSafeChars } from "./output-filter.js";
+import { extractCheckIdentity } from "./post-compact-anchor.js";
 
 export const LEDGER_VERSION = 1;
 export const LEDGER_MAX_CHANGED = 24;
@@ -467,7 +468,8 @@ function mergeUniqueTail(
 
 function extractVerifiedKey(entry: string): string {
   const arrowIdx = entry.lastIndexOf(" -> ");
-  return arrowIdx > 0 ? entry.slice(0, arrowIdx).trim() : entry.trim();
+  const cmd = arrowIdx > 0 ? entry.slice(0, arrowIdx).trim() : entry.trim();
+  return extractCheckIdentity(cmd) || cmd;
 }
 
 function upsertVerifiedEntries(
@@ -605,7 +607,10 @@ export function autoRecordLedgerEvent(
       );
     }
     if (input.clearUnverifiedOnPass) {
-      base.unverified = [];
+      const hasUnresolvedFail = base.verified.some((v) => / -> FAIL\b/.test(v));
+      if (!hasUnresolvedFail) {
+        base.unverified = [];
+      }
     }
     if (normUnverified.length > 0) {
       base.unverified = mergeUniqueTail(

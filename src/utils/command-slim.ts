@@ -1,11 +1,14 @@
 import fs from "node:fs";
 import path from "node:path";
+import { compactFailureWithErrorAnchors } from "./failure-anchors.js";
+import { tryCrushStructuredJson } from "./json-crusher.js";
 import {
   normalizeTerminalOutput,
   sliceSafeChars,
   sliceUtf8Bytes,
   truncateHeadTailWithByteNotice,
 } from "./output-filter.js";
+import { scrubPemPrivateKeys } from "./output-pem-filter.js";
 import { formatSpillByteSize, readCacheConfigFlag } from "./spill.js";
 
 export const DEFAULT_SLIM_THRESHOLD_BYTES = 8_500;
@@ -1009,11 +1012,14 @@ export function compressCommandOutput(
       : rawBytes;
 
   if (origBytes <= thresholdBytes && !options.logCapHit) {
+    const safeText = rawText.includes("PRIVATE KEY")
+      ? scrubPemPrivateKeys(rawText)
+      : rawText;
     return {
-      text: rawText,
+      text: safeText,
       slimmed: false,
       origBytes,
-      slimBytes: rawBytes,
+      slimBytes: Buffer.byteLength(safeText, "utf8"),
     };
   }
 
@@ -1042,8 +1048,25 @@ export function compressCommandOutput(
   const footerReserve = Buffer.byteLength(worstFooter, "utf8") + 4;
   const bodyBudget = Math.max(256, maxOutputBytes - footerReserve);
 
-  // 3. Build head + high-signal middle + tail within bodyBudget
-  const body = selectHeadSignalTail(lines, bodyBudget);
+  // 3. Build body: prefer anomaly-preserving JSON/JSONL crush, then error-anchor
+  //    compaction on failing outputs, falling back to head + high-signal + tail.
+  let body: string | null = null;
+  const trimmedNorm = normalized.trimStart();
+  if (trimmedNorm.startsWith("{") || trimmedNorm.startsWith("[")) {
+    const crushed = tryCrushStructuredJson(normalized, bodyBudget);
+    if (crushed.crushed && Buffer.byteLength(crushed.text, "utf8") <= bodyBudget) {
+      body = crushed.text;
+    }
+  }
+  if (body === null && options.exitCode !== 0) {
+    const anchored = compactFailureWithErrorAnchors(lines.join("\n"), bodyBudget);
+    if (anchored.anchored && Buffer.byteLength(anchored.text, "utf8") <= bodyBudget) {
+      body = anchored.text;
+    }
+  }
+  if (body === null) {
+    body = selectHeadSignalTail(lines, bodyBudget);
+  }
 
   // 4. Compute exact slimmed byte count and attach concise 1-line footer
   let assembledBody = body;
