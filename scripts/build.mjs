@@ -20,6 +20,17 @@ const entrypoints = [
     banner: "// agy-fast SessionStart Hook (bundled zero-dependency ESM)\n",
   },
   {
+    in: path.join(rootDir, "src", "pre-tool-slim.ts"),
+    out: path.join(distDir, "pre-tool-slim.mjs"),
+    banner: "// agy-fast PreToolUse run_command Output Slimming Hook (bundled zero-dependency ESM)\n",
+  },
+  {
+    in: path.join(rootDir, "src", "slim-runner.ts"),
+    out: path.join(distDir, "slim-runner.mjs"),
+    banner: "#!/usr/bin/env node\n// agy-fast Bounded Command Output Slimming Runner (bundled zero-dependency ESM)\n",
+    executable: true,
+  },
+  {
     in: path.join(rootDir, "src", "benchmark.ts"),
     out: path.join(distDir, "benchmark.mjs"),
     banner: "#!/usr/bin/env node\n// agy-fast Offline Transcript Benchmark CLI\n",

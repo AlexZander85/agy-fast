@@ -83,6 +83,8 @@ const RUNTIME_FILES = [
   "assets/logo.svg",
   "dist/mcp-server.mjs",
   "dist/session-start.mjs",
+  "dist/pre-tool-slim.mjs",
+  "dist/slim-runner.mjs",
   "dist/benchmark.mjs",
   "dist/updater.mjs",
   "scripts/install.mjs",
@@ -262,6 +264,7 @@ const EPHEMERAL_NODE_PATH_RE = /(?:^|[\\/])fnm_multishells?(?:[_\\/]|$)/i;
 const HOMEBREW_CELLAR_NODE_RE = /^(.*)\/Cellar\/(node(?:@[^/]+)?)\/[^/]+\/bin\/node$/;
 const POSIX_HOOK_TAIL_MARKER = '; [ -n "$N" ] && exec "$N" ';
 const POSIX_HOOK_END_SUFFIX = " || printf '{}'";
+const POSIX_HOOK_END_RE = /\s+\|\|\s+printf\s+'[^']*'$/;
 
 function getEnvValueCaseAware(env, key, platform = process.platform) {
   if (env[key] !== undefined) return env[key];
@@ -656,11 +659,18 @@ function extractSessionStartNodeArgs(command) {
     return winMatch[1];
   }
   const markerIdx = trimmed.indexOf(POSIX_HOOK_TAIL_MARKER);
-  if (markerIdx !== -1 && trimmed.endsWith(POSIX_HOOK_END_SUFFIX)) {
+  if (markerIdx !== -1) {
     const start = markerIdx + POSIX_HOOK_TAIL_MARKER.length;
-    const end = trimmed.length - POSIX_HOOK_END_SUFFIX.length;
-    if (end > start) {
-      return trimmed.slice(start, end);
+    if (trimmed.endsWith(POSIX_HOOK_END_SUFFIX)) {
+      const end = trimmed.length - POSIX_HOOK_END_SUFFIX.length;
+      if (end > start) {
+        return trimmed.slice(start, end);
+      }
+    } else {
+      const suffixMatch = POSIX_HOOK_END_RE.exec(trimmed);
+      if (suffixMatch && suffixMatch.index > start) {
+        return trimmed.slice(start, suffixMatch.index);
+      }
     }
   }
   return null;
@@ -682,7 +692,12 @@ function extractPinnedHookNodePath(command) {
   return null;
 }
 
-function renderSessionStartHookCommand(nodeArgs, nodeCommand, platform = process.platform) {
+function renderSessionStartHookCommand(
+  nodeArgs,
+  nodeCommand,
+  platform = process.platform,
+  fallbackOutput = "{}",
+) {
   if (nodeCommand === "node") {
     return `node ${nodeArgs}`;
   }
@@ -696,6 +711,7 @@ function renderSessionStartHookCommand(nodeArgs, nodeCommand, platform = process
     return `call "${nodeCommand}" ${nodeArgs}`;
   }
   const quoted = `'${escapePosixSingleQuoted(nodeCommand)}'`;
+  const endSuffix = ` || printf '${escapePosixSingleQuoted(fallbackOutput)}'`;
   return (
     `N=${quoted}; ` +
     `[ -f "$N" ] && [ -x "$N" ] || { ` +
@@ -703,7 +719,7 @@ function renderSessionStartHookCommand(nodeArgs, nodeCommand, platform = process
     `for c in "$(command -v node 2>/dev/null || true)" /opt/homebrew/bin/node /usr/local/bin/node /home/linuxbrew/.linuxbrew/bin/node /opt/local/bin/node /usr/bin/node "\${HOME:+$HOME/.local/bin/node}" "\${HOME:+$HOME/.volta/bin/node}" "\${HOME:+$HOME/.local/share/fnm/aliases/default/bin/node}" "\${HOME:+$HOME/.nvm/current/bin/node}" "\${ANTIGRAVITY_NODE_PATH:-}" "\${HOME:+$HOME/Library/Application Support/Antigravity/bin/agy-node}"; do ` +
     `[ -n "$c" ] && [ -f "$c" ] && [ -x "$c" ] && N="$c" && break; ` +
     `done; :; }; ` +
-    `[ -n "$N" ] && exec "$N" ${nodeArgs}${POSIX_HOOK_END_SUFFIX}`
+    `[ -n "$N" ] && exec "$N" ${nodeArgs}${endSuffix}`
   );
 }
 
@@ -2852,6 +2868,32 @@ async function applyToolLoadingToCopiedPluginDir(
   return { applied: true, reason: null, enabledTools };
 }
 
+function collectHookHandlers(cfg) {
+  const results = [];
+  if (!cfg || typeof cfg !== "object" || Array.isArray(cfg)) return results;
+  for (const hookGroup of Object.values(cfg)) {
+    if (!hookGroup || typeof hookGroup !== "object" || Array.isArray(hookGroup)) continue;
+    for (const [eventName, entries] of Object.entries(hookGroup)) {
+      if (!Array.isArray(entries)) continue;
+      for (const entry of entries) {
+        if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+        if (typeof entry.command === "string") {
+          results.push({ eventName, handler: entry });
+        }
+        if (Array.isArray(entry.hooks)) {
+          for (const nested of entry.hooks) {
+            if (!nested || typeof nested !== "object" || Array.isArray(nested)) continue;
+            if (typeof nested.command === "string") {
+              results.push({ eventName, handler: nested });
+            }
+          }
+        }
+      }
+    }
+  }
+  return results;
+}
+
 async function applyNodeCommandToCopiedHooks(pluginDir, nodeCommand) {
   if (typeof nodeCommand !== "string" || !nodeCommand.trim()) {
     return { applied: false, reason: "no-node-command" };
@@ -2864,19 +2906,24 @@ async function applyNodeCommandToCopiedHooks(pluginDir, nodeCommand) {
   }
   const hooksPath = path.join(pluginDir, "hooks.json");
   const cfg = await readJsonSafe(hooksPath);
-  const sessionStart = cfg?.["agy-fast-snapshot"]?.SessionStart;
-  if (!Array.isArray(sessionStart) || sessionStart.length === 0) {
+  const handlers = collectHookHandlers(cfg);
+  if (handlers.length === 0) {
     return { applied: false, reason: "invalid-hooks-config" };
   }
   let changed = false;
-  for (const entry of sessionStart) {
-    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
-    if (typeof entry.command !== "string") continue;
-    const nodeArgs = extractSessionStartNodeArgs(entry.command);
+  for (const { eventName, handler } of handlers) {
+    if (typeof handler.command !== "string") continue;
+    const nodeArgs = extractSessionStartNodeArgs(handler.command);
     if (!nodeArgs) continue;
-    const nextCmd = renderSessionStartHookCommand(nodeArgs, nodeCommand.trim());
-    if (nextCmd !== entry.command) {
-      entry.command = nextCmd;
+    const fallbackOutput = eventName === "PreToolUse" ? '{"decision":"allow"}' : "{}";
+    const nextCmd = renderSessionStartHookCommand(
+      nodeArgs,
+      nodeCommand.trim(),
+      process.platform,
+      fallbackOutput,
+    );
+    if (nextCmd !== handler.command) {
+      handler.command = nextCmd;
       changed = true;
     }
   }
@@ -5736,20 +5783,23 @@ async function runUpdate(opts) {
       existingCommand,
     }).command;
     const existingHooks = await readJsonSafe(path.join(resolvedDst, "hooks.json"));
-    const existingHookCmd = existingHooks?.["agy-fast-snapshot"]?.SessionStart?.[0]?.command;
+    const existingHookCommands = collectHookHandlers(existingHooks).map((h) => h.handler.command);
     const existingMcpCmd =
       typeof existingMcp?.mcpServers?.fast?.command === "string"
         ? existingMcp.mcpServers.fast.command.trim()
         : "";
-    const existingPinnedHookNode =
-      typeof existingHookCmd === "string" ? extractPinnedHookNodePath(existingHookCmd) : null;
+    const anyHookNeedsNodeHeal = existingHookCommands.some((cmd) => {
+      if (typeof cmd !== "string") return false;
+      if (/^node\s+/.test(cmd.trim())) return true;
+      const pinned = extractPinnedHookNodePath(cmd);
+      return pinned !== null && !isExecutableFileSync(pinned);
+    });
     const needsAutoNodeHeal =
       effectiveNodePathForUpdate === "auto" &&
       resolvedUpdateNodeCommand !== "node" &&
       (existingMcpCmd === "node" ||
         (existingMcpCmd !== "" && !isExecutableFileSync(existingMcpCmd)) ||
-        (typeof existingHookCmd === "string" && /^node\s+/.test(existingHookCmd.trim())) ||
-        (existingPinnedHookNode !== null && !isExecutableFileSync(existingPinnedHookNode)));
+        anyHookNeedsNodeHeal);
     if (opts.toolLoading || opts.toolProfile || opts.nodePath || opts.force || needsAutoNodeHeal) {
       const effectiveMode = await resolveEffectiveToolLoading(opts.toolLoading);
       const effectiveProfile = await resolveEffectiveToolProfile(opts.toolProfile);

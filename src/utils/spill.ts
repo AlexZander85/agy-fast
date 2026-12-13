@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { sliceUtf8Bytes } from "./output-filter.js";
 
-export type SpillToolName = "run_checks" | "apply_edits" | "batch_search";
+export type SpillToolName = "run_checks" | "apply_edits" | "batch_search" | "run_command";
 
 export const SPILL_MAX_FILE_BYTES = 2 * 1024 * 1024;
 export const SPILL_MAX_FILES = 20;
@@ -82,9 +82,10 @@ function getPrivateHomeDir(
   }
 }
 
-interface ResolvedSpillPaths {
+interface ResolvedCacheSubdirPaths {
   cacheDir: string;
-  spillDir: string;
+  subDir: string;
+  subDirName: string;
   /** Directories we own that MUST be real directories (never symlinks) owned by current user. */
   strictDirs: string[];
 }
@@ -93,29 +94,31 @@ function hasUnsafeControlChars(p: string): boolean {
   return p.includes("\n") || p.includes("\r") || p.includes("\0");
 }
 
-function resolveDefaultSpillPaths(
+function resolveDefaultCacheSubdirPaths(
+  subDirName: string,
   env: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
-): ResolvedSpillPaths | null {
+): ResolvedCacheSubdirPaths | null {
   const home = getPrivateHomeDir(env, platform);
   if (!home || hasUnsafeControlChars(home)) return null;
   const base = path.join(path.resolve(home), ".gemini");
   const cacheParent = path.join(base, "cache");
   const cacheDir = path.join(cacheParent, "agy-fast");
-  const spillDir = path.join(cacheDir, "spills");
-  return { cacheDir, spillDir, strictDirs: [cacheParent, cacheDir, spillDir] };
+  const subDir = path.join(cacheDir, subDirName);
+  return { cacheDir, subDir, subDirName, strictDirs: [cacheParent, cacheDir, subDir] };
 }
 
-function resolveSpillPaths(
+function resolveCacheSubdirPaths(
+  subDirName: string,
   env: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
-): ResolvedSpillPaths | null {
+): ResolvedCacheSubdirPaths | null {
   const customCache = getEnvValue(env, "AGY_FAST_CACHE_DIR", platform)?.trim();
   if (customCache) {
     if (hasUnsafeControlChars(customCache)) return null;
     const cacheDir = path.resolve(customCache);
-    const spillDir = path.join(cacheDir, "spills");
-    return { cacheDir, spillDir, strictDirs: [cacheDir, spillDir] };
+    const subDir = path.join(cacheDir, subDirName);
+    return { cacheDir, subDir, subDirName, strictDirs: [cacheDir, subDir] };
   }
 
   const geminiHome = getEnvValue(env, "GEMINI_HOME", platform)?.trim();
@@ -124,18 +127,26 @@ function resolveSpillPaths(
     const base = path.resolve(geminiHome);
     const cacheParent = path.join(base, "cache");
     const cacheDir = path.join(cacheParent, "agy-fast");
-    const spillDir = path.join(cacheDir, "spills");
-    return { cacheDir, spillDir, strictDirs: [base, cacheParent, cacheDir, spillDir] };
+    const subDir = path.join(cacheDir, subDirName);
+    return { cacheDir, subDir, subDirName, strictDirs: [base, cacheParent, cacheDir, subDir] };
   }
 
-  return resolveDefaultSpillPaths(env, platform);
+  return resolveDefaultCacheSubdirPaths(subDirName, env, platform);
+}
+
+export function resolveCacheSubdir(
+  subDirName: string,
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): string | null {
+  return resolveCacheSubdirPaths(subDirName, env, platform)?.subDir ?? null;
 }
 
 export function resolveSpillDir(
   env: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
 ): string | null {
-  return resolveSpillPaths(env, platform)?.spillDir ?? null;
+  return resolveCacheSubdir("spills", env, platform);
 }
 
 export function formatSpillByteSize(bytes: number): string {
@@ -207,9 +218,10 @@ function verifyRealDir(
   }
 }
 
-function readSafeSpillFlagFromCacheDir(
+function readSafeConfigFlagFromCacheDir(
   cacheDir: string,
   strictDirs: string[],
+  configKey: string,
   platform: NodeJS.Platform,
 ): boolean | null {
   for (const dir of strictDirs) {
@@ -267,7 +279,7 @@ function readSafeSpillFlagFromCacheDir(
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
       return null;
     }
-    return parseSpillConfigValue((parsed as Record<string, unknown>).spill);
+    return parseSpillConfigValue((parsed as Record<string, unknown>)[configKey]);
   } catch {
     return null;
   } finally {
@@ -281,16 +293,18 @@ function readSafeSpillFlagFromCacheDir(
   }
 }
 
-function readSpillConfigEnabled(
-  env: NodeJS.ProcessEnv,
-  platform: NodeJS.Platform,
-): boolean {
-  const paths = resolveSpillPaths(env, platform);
-  if (!paths) return true;
+export function readCacheConfigFlag(
+  configKey: string,
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): boolean | null {
+  const paths = resolveCacheSubdirPaths("spills", env, platform);
+  if (!paths) return null;
 
-  const primaryFlag = readSafeSpillFlagFromCacheDir(
+  const primaryFlag = readSafeConfigFlagFromCacheDir(
     paths.cacheDir,
     paths.strictDirs.slice(0, -1),
+    configKey,
     platform,
   );
   if (primaryFlag !== null) return primaryFlag;
@@ -298,7 +312,7 @@ function readSpillConfigEnabled(
   const hasCustomCache = Boolean(getEnvValue(env, "AGY_FAST_CACHE_DIR", platform)?.trim());
   const hasGeminiHome = Boolean(getEnvValue(env, "GEMINI_HOME", platform)?.trim());
   if (!hasCustomCache && hasGeminiHome) {
-    const canonicalPaths = resolveDefaultSpillPaths(env, platform);
+    const canonicalPaths = resolveDefaultCacheSubdirPaths("spills", env, platform);
     if (canonicalPaths) {
       const caseInsensitive = platform === "win32" || platform === "darwin";
       const canonicalKey = caseInsensitive
@@ -308,9 +322,10 @@ function readSpillConfigEnabled(
         ? paths.cacheDir.toLowerCase()
         : paths.cacheDir;
       if (canonicalKey !== primaryKey) {
-        const fallbackFlag = readSafeSpillFlagFromCacheDir(
+        const fallbackFlag = readSafeConfigFlagFromCacheDir(
           canonicalPaths.cacheDir,
           canonicalPaths.strictDirs.slice(0, -1),
+          configKey,
           platform,
         );
         if (fallbackFlag !== null) return fallbackFlag;
@@ -318,14 +333,22 @@ function readSpillConfigEnabled(
     }
   }
 
-  return true;
+  return null;
 }
 
-function ensureSafeSpillDir(
-  paths: ResolvedSpillPaths,
+function readSpillConfigEnabled(
+  env: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform,
+): boolean {
+  const flag = readCacheConfigFlag("spill", env, platform);
+  return flag !== null ? flag : true;
+}
+
+function ensureSafeCacheSubdirPaths(
+  paths: ResolvedCacheSubdirPaths,
   platform: NodeJS.Platform,
 ): string | null {
-  const { cacheDir, spillDir, strictDirs } = paths;
+  const { cacheDir, subDir, subDirName, strictDirs } = paths;
   const strictSet = new Set(strictDirs);
 
   // 1. Reject immediately if any existing owned component is a symlink, non-dir, or wrong uid.
@@ -340,9 +363,9 @@ function ensureSafeSpillDir(
     }
   }
 
-  // 2. Collect missing directory chain from spillDir upward so we create step-by-step with 0o700.
+  // 2. Collect missing directory chain from subDir upward so we create step-by-step with 0o700.
   const missing: string[] = [];
-  let cur = spillDir;
+  let cur = subDir;
   while (true) {
     try {
       const st = fs.lstatSync(cur);
@@ -384,30 +407,40 @@ function ensureSafeSpillDir(
     }
   }
 
-  // 3. Re-verify all owned components and enforce 0o700 on spillDir against permissive umasks.
+  // 3. Re-verify all owned components and enforce 0o700 on subDir against permissive umasks.
   for (const dir of strictDirs) {
     if (!verifyRealDir(dir, platform, true)) return null;
   }
   if (platform !== "win32") {
     try {
-      fs.chmodSync(spillDir, 0o700);
+      fs.chmodSync(subDir, 0o700);
     } catch {
       return null;
     }
   }
 
-  // 4. TOCTOU realpath check: ensure spillDir truly lives directly under cacheDir.
+  // 4. TOCTOU realpath check: ensure subDir truly lives directly under cacheDir.
   try {
     const realCache = fs.realpathSync(cacheDir);
-    const realSpill = fs.realpathSync(spillDir);
-    if (path.dirname(realSpill) !== realCache || path.basename(realSpill) !== "spills") {
+    const realSubDir = fs.realpathSync(subDir);
+    if (path.dirname(realSubDir) !== realCache || path.basename(realSubDir) !== subDirName) {
       return null;
     }
-    if (!verifyRealDir(realSpill, platform, true)) return null;
-    return realSpill;
+    if (!verifyRealDir(realSubDir, platform, true)) return null;
+    return realSubDir;
   } catch {
     return null;
   }
+}
+
+export function ensureSafeCacheSubdir(
+  subDirName: string,
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): string | null {
+  const paths = resolveCacheSubdirPaths(subDirName, env, platform);
+  if (!paths) return null;
+  return ensureSafeCacheSubdirPaths(paths, platform);
 }
 
 export function rotateSpillFiles(
@@ -563,7 +596,7 @@ export function reserveSpill(options: ReserveSpillOptions): SpillReservation | n
   const platform = options.platform ?? process.platform;
   if (!isSpillEnabled(env, platform)) return null;
 
-  const paths = resolveSpillPaths(env, platform);
+  const paths = resolveCacheSubdirPaths("spills", env, platform);
   if (!paths) return null;
 
   const capped = capSpillContent(options.rawContent, SPILL_MAX_FILE_BYTES);
@@ -573,7 +606,7 @@ export function reserveSpill(options: ReserveSpillOptions): SpillReservation | n
       : Date.now();
   const initialRandomHex = crypto.randomBytes(6).toString("hex");
   const candidateName = buildSpillFileName(options.tool, nowMs, initialRandomHex);
-  const candidatePath = path.join(paths.spillDir, candidateName);
+  const candidatePath = path.join(paths.subDir, candidateName);
   const candidateFooter = formatSpillFooter(candidatePath, capped.bytes);
   const footerChars = candidateFooter.length;
   const footerBytes = Buffer.byteLength(candidateFooter, "utf8");
@@ -605,7 +638,7 @@ export function reserveSpill(options: ReserveSpillOptions): SpillReservation | n
       if (committed) return null;
       committed = true;
       try {
-        const realSpillDir = ensureSafeSpillDir(paths, platform);
+        const realSpillDir = ensureSafeCacheSubdirPaths(paths, platform);
         if (!realSpillDir) return null;
 
         const writtenName = writeExclusiveSpillFile(
@@ -619,7 +652,7 @@ export function reserveSpill(options: ReserveSpillOptions): SpillReservation | n
         if (!writtenName) return null;
 
         rotateSpillFiles(realSpillDir, writtenName, nowMs);
-        return formatSpillFooter(path.join(paths.spillDir, writtenName), capped.bytes);
+        return formatSpillFooter(path.join(paths.subDir, writtenName), capped.bytes);
       } catch {
         return null;
       }
@@ -653,11 +686,11 @@ export function writeSpillFile(options: WriteSpillOptions): WriteSpillResult | n
   const platform = options.platform ?? process.platform;
   if (!isSpillEnabled(env, platform)) return null;
 
-  const paths = resolveSpillPaths(env, platform);
+  const paths = resolveCacheSubdirPaths("spills", env, platform);
   if (!paths) return null;
 
   try {
-    const realSpillDir = ensureSafeSpillDir(paths, platform);
+    const realSpillDir = ensureSafeCacheSubdirPaths(paths, platform);
     if (!realSpillDir) return null;
 
     const capped = capSpillContent(options.rawContent, options.maxFileBytes ?? SPILL_MAX_FILE_BYTES);
@@ -683,7 +716,7 @@ export function writeSpillFile(options: WriteSpillOptions): WriteSpillResult | n
       options.maxFiles ?? SPILL_MAX_FILES,
       options.ttlMs ?? SPILL_TTL_MS,
     );
-    const filePath = path.join(paths.spillDir, writtenName);
+    const filePath = path.join(paths.subDir, writtenName);
     return {
       filePath,
       fileName: writtenName,
