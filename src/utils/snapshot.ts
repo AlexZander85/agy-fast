@@ -1808,9 +1808,9 @@ async function formatWorkspacesAndPathsSummary(
           samplePkgDirs.map(async (dirAbs) => {
             if (performance.now() >= deadlineMs) return;
             const pkgJsonPath = path.join(dirAbs, "package.json");
-            const realPkgRes = await raceWithDeadline(fs.realpath(dirAbs), deadlineMs);
+            const realPkgRes = await raceWithDeadline(fs.realpath(pkgJsonPath), deadlineMs);
             if (!realPkgRes.ok || !isStrictlyInsideDir(realPkgRes.value, realWorkspace)) return;
-            const raw = await readBoundedTextFile(pkgJsonPath, deadlineMs, 16 * 1024);
+            const raw = await readBoundedTextFile(realPkgRes.value, deadlineMs, 16 * 1024);
             if (!raw) return;
             try {
               const parsed = JSON.parse(raw) as { name?: unknown };
