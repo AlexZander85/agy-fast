@@ -37,6 +37,7 @@ import {
   fitSectionsToByteBudget,
   sliceSafeChars,
 } from "../utils/output-filter.js";
+import { internRepeatedPathsSections } from "../utils/compact-wire.js";
 import { formatDidYouMeanSuffix, isEnoentError } from "../utils/path-suggest.js";
 import { formatSearchVerdict } from "../utils/search-verdict.js";
 import { reserveSpill } from "../utils/spill.js";
@@ -4569,6 +4570,26 @@ export async function runBatchSearch(
         }
         return activeTexts[idx]!;
       });
+    }
+
+    const joinedFinal = finalSections.join(separator);
+    if (
+      joinedFinal.length > targetMaxChars ||
+      Buffer.byteLength(joinedFinal, "utf8") > targetMaxBytes
+    ) {
+      const interned = internRepeatedPathsSections(finalSections, separator);
+      if (interned.interned) {
+        const headerChars = interned.header.length;
+        const headerBytes = Buffer.byteLength(interned.header, "utf8");
+        if (targetMaxChars > headerChars + 40 && targetMaxBytes > headerBytes + 40) {
+          return `${interned.header}${fitSectionsToByteBudget(
+            interned.sections,
+            targetMaxChars - headerChars,
+            targetMaxBytes - headerBytes,
+            separator,
+          )}`;
+        }
+      }
     }
 
     // Allocate budget fairly across queries via water-filling within targetMaxChars & UTF-8 byte ceiling

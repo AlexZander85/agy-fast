@@ -22,6 +22,10 @@ import {
   computeWaterFillBudgets,
   fitSectionsToByteBudget,
 } from "../utils/output-filter.js";
+import {
+  internRepeatedPathsSections,
+  pruneLowSignalLines,
+} from "../utils/compact-wire.js";
 import { formatDidYouMeanSuffix, isEnoentError } from "../utils/path-suggest.js";
 import { getCachedOutline, setCachedOutline } from "../utils/workspace-cache.js";
 import {
@@ -777,9 +781,16 @@ export async function runReadSlices(
   const formatEncodingTag = (encoding: TextFileEncoding): string =>
     encoding === "gb18030" ? " [encoding: gb18030 (read-only)]" : "";
 
+  interface PrunableBlock {
+    header?: string;
+    lines?: string[];
+    fullText: string;
+  }
+
   type RenderedSection =
     | { kind: "outline"; header: string; symbols: SymbolEntry[]; fullText: string }
     | { kind: "skeleton"; header: string; blocks: SkeletonBlock[]; fullText: string }
+    | { kind: "prunable"; header: string; blocks: PrunableBlock[]; fullText: string }
     | { kind: "static"; fullText: string };
 
   const sectionEntries: RenderedSection[] = [];
@@ -865,46 +876,56 @@ export async function runReadSlices(
         try {
           const { lines, encoding } = await loadLines(absPath);
           const totalLines = lines.length;
-          const blocks: string[] = [];
+          const blocks: PrunableBlock[] = [];
 
           for (const range of req.ranges) {
             if (!Array.isArray(range) || range.length < 2) {
-              blocks.push("ERROR: each range must be [startLine, endLine]");
+              blocks.push({ fullText: "ERROR: each range must be [startLine, endLine]" });
               continue;
             }
             const rawStart = Math.trunc(Number(range[0]));
             const rawEnd = Math.trunc(Number(range[1]));
             if (!Number.isFinite(rawStart) || !Number.isFinite(rawEnd)) {
-              blocks.push(`ERROR: invalid range [${String(range[0])}, ${String(range[1])}]`);
+              blocks.push({
+                fullText: `ERROR: invalid range [${String(range[0])}, ${String(range[1])}]`,
+              });
               continue;
             }
             const start = Math.max(1, rawStart);
             const end = Math.min(totalLines, rawEnd);
             if (start > totalLines) {
-              blocks.push(
-                `--- L${rawStart}-L${rawEnd} (out of bounds; file has ${totalLines} lines) ---`,
-              );
+              blocks.push({
+                fullText: `--- L${rawStart}-L${rawEnd} (out of bounds; file has ${totalLines} lines) ---`,
+              });
               continue;
             }
             if (end < start) {
-              blocks.push(
-                `ERROR: startLine (${rawStart}) > endLine (${rawEnd})`,
-              );
+              blocks.push({
+                fullText: `ERROR: startLine (${rawStart}) > endLine (${rawEnd})`,
+              });
               continue;
             }
 
             const width = String(end).length;
-            const snippet: string[] = [`--- L${start}-L${end} (of ${totalLines}) ---`];
+            const blockHeader = `--- L${start}-L${end} (of ${totalLines}) ---`;
+            const bodyLines: string[] = [];
             for (let ln = start; ln <= end; ln++) {
               const num = String(ln).padStart(width, " ");
-              snippet.push(`${num}: ${lines[ln - 1] ?? ""}`);
+              bodyLines.push(`${num}: ${lines[ln - 1] ?? ""}`);
             }
-            blocks.push(snippet.join("\n"));
+            blocks.push({
+              header: blockHeader,
+              lines: bodyLines,
+              fullText: `${blockHeader}\n${bodyLines.join("\n")}`,
+            });
           }
 
+          const sectionHeader = `## Slice: ${relPath} (${totalLines} lines)${formatEncodingTag(encoding)}`;
           return {
-            kind: "static",
-            fullText: `## Slice: ${relPath} (${totalLines} lines)${formatEncodingTag(encoding)}\n${blocks.join("\n")}`,
+            kind: "prunable",
+            header: sectionHeader,
+            blocks,
+            fullText: `${sectionHeader}\n${blocks.map((b) => b.fullText).join("\n")}`,
           };
         } catch (err) {
           const hint = await maybeDidYouMean(err, absPath);
@@ -1037,7 +1058,7 @@ export async function runReadSlices(
             }
           }
 
-          const blocks: string[] = [];
+          const blocks: PrunableBlock[] = [];
           for (const rawQuery of req.names) {
             const q = rawQuery.trim();
             const qNorm = normalizeQualifiedSep(q);
@@ -1074,9 +1095,9 @@ export async function runReadSlices(
                 .slice(0, 12)
                 .map((x) => `${x.qualifiedName}(L${x.sym.startLine})`)
                 .join(", ");
-              blocks.push(
-                `--- Symbol '${q}' NOT FOUND ---\nAvailable symbols: ${sample || "(none)"}`,
-              );
+              blocks.push({
+                fullText: `--- Symbol '${q}' NOT FOUND ---\nAvailable symbols: ${sample || "(none)"}`,
+              });
               continue;
             }
             const shownHits = hits.slice(0, 3);
@@ -1085,25 +1106,31 @@ export async function runReadSlices(
               const end = Math.min(totalLines, hit.sym.endLine);
               const width = String(end).length;
               const detailTag = hit.sym.detail ? ` ${hit.sym.detail}` : "";
-              const snippet: string[] = [
-                `--- [${hit.sym.kind}] ${hit.qualifiedName}${detailTag} L${start}-L${end} (of ${totalLines}) ---`,
-              ];
+              const blockHeader = `--- [${hit.sym.kind}] ${hit.qualifiedName}${detailTag} L${start}-L${end} (of ${totalLines}) ---`;
+              const bodyLines: string[] = [];
               for (let ln = start; ln <= end; ln++) {
                 const num = String(ln).padStart(width, " ");
-                snippet.push(`${num}: ${lines[ln - 1] ?? ""}`);
+                bodyLines.push(`${num}: ${lines[ln - 1] ?? ""}`);
               }
-              blocks.push(snippet.join("\n"));
+              blocks.push({
+                header: blockHeader,
+                lines: bodyLines,
+                fullText: `${blockHeader}\n${bodyLines.join("\n")}`,
+              });
             }
             if (hits.length > shownHits.length) {
-              blocks.push(
-                `... (+${hits.length - shownHits.length} more matches for '${q}')`,
-              );
+              blocks.push({
+                fullText: `... (+${hits.length - shownHits.length} more matches for '${q}')`,
+              });
             }
           }
 
+          const sectionHeader = `## Symbols: ${relPath} (${totalLines} lines)${formatEncodingTag(encoding)}`;
           return {
-            kind: "static",
-            fullText: `## Symbols: ${relPath} (${totalLines} lines)${formatEncodingTag(encoding)}\n${blocks.join("\n")}`,
+            kind: "prunable",
+            header: sectionHeader,
+            blocks,
+            fullText: `${sectionHeader}\n${blocks.map((b) => b.fullText).join("\n")}`,
           };
         } catch (err) {
           const hint = await maybeDidYouMean(err, absPath);
@@ -1202,18 +1229,84 @@ export async function runReadSlices(
       }
       return packed.text;
     }
+    if (entry.kind === "prunable" && exceedsBudget) {
+      const charBudget = charBudgets[idx]!;
+      const byteBudget = byteBudgets[idx]!;
+      const rawCharsSec = charSizes[idx]!;
+      const rawBytesSec = byteSizes[idx]!;
+      const effectiveCharBudget =
+        rawBytesSec > byteBudget && rawBytesSec > 0
+          ? Math.min(charBudget, Math.floor((byteBudget * rawCharsSec) / rawBytesSec))
+          : charBudget;
+      const blocksSepChars = Math.max(0, entry.blocks.length - 1);
+      const blocksAvail = Math.max(
+        0,
+        effectiveCharBudget - entry.header.length - 1 - blocksSepChars,
+      );
+      const blockBudgets = computeWaterFillBudgets(
+        entry.blocks.map((b) => b.fullText.length),
+        blocksAvail,
+      );
+      let anyPruned = false;
+      const renderedBlocks = entry.blocks.map((block, bIdx) => {
+        const bBudget = blockBudgets[bIdx] ?? 0;
+        if (block.lines && block.header && block.fullText.length > bBudget) {
+          const bodyTarget = Math.max(1, bBudget - block.header.length - 1);
+          const pruned = pruneLowSignalLines(block.lines, bodyTarget);
+          if (pruned.pruned) {
+            anyPruned = true;
+            return `${block.header}\n${pruned.lines.join("\n")}`;
+          }
+        }
+        return block.fullText;
+      });
+      if (anyPruned) {
+        return `${entry.header}\n${renderedBlocks.join("\n")}`;
+      }
+      return entry.fullText;
+    }
     if (isOutlineSection && exceedsBudget) {
       truncatedOutlineCount++;
     }
     return entry.fullText;
   });
 
-  const body = fitSectionsToByteBudget(
-    sections,
-    bodyMaxChars,
-    bodyMaxBytes,
-    separator,
-  );
+  const joinedAfterPrune = sections.join(separator);
+  let body: string;
+  if (
+    joinedAfterPrune.length > bodyMaxChars ||
+    Buffer.byteLength(joinedAfterPrune, "utf8") > bodyMaxBytes
+  ) {
+    const interned = internRepeatedPathsSections(sections, separator);
+    if (interned.interned) {
+      const headerChars = interned.header.length;
+      const headerBytes = Buffer.byteLength(interned.header, "utf8");
+      if (bodyMaxChars > headerChars + 40 && bodyMaxBytes > headerBytes + 40) {
+        body = `${interned.header}${fitSectionsToByteBudget(
+          interned.sections,
+          bodyMaxChars - headerChars,
+          bodyMaxBytes - headerBytes,
+          separator,
+        )}`;
+      } else {
+        body = fitSectionsToByteBudget(
+          sections,
+          bodyMaxChars,
+          bodyMaxBytes,
+          separator,
+        );
+      }
+    } else {
+      body = fitSectionsToByteBudget(
+        sections,
+        bodyMaxChars,
+        bodyMaxBytes,
+        separator,
+      );
+    }
+  } else {
+    body = joinedAfterPrune;
+  }
 
   let actualFooter = "";
   if (canReserveFooter) {
