@@ -62,6 +62,7 @@ const CONFIG_PREFERENCE_KEYS = [
   "toolProfile",
   "nodePath",
   "spill",
+  "compactAnchor",
 ];
 const KNOWN_COMMANDS = new Set([
   "install",
@@ -83,6 +84,7 @@ const RUNTIME_FILES = [
   "assets/logo.svg",
   "dist/mcp-server.mjs",
   "dist/session-start.mjs",
+  "dist/pre-invocation-compact-anchor.mjs",
   "dist/benchmark.mjs",
   "dist/updater.mjs",
   "scripts/install.mjs",
@@ -2825,21 +2827,31 @@ async function applyNodeCommandToCopiedHooks(pluginDir, nodeCommand) {
   }
   const hooksPath = path.join(pluginDir, "hooks.json");
   const cfg = await readJsonSafe(hooksPath);
-  const sessionStart = cfg?.["agy-fast-snapshot"]?.SessionStart;
-  if (!Array.isArray(sessionStart) || sessionStart.length === 0) {
+  if (!cfg || typeof cfg !== "object" || Array.isArray(cfg)) {
     return { applied: false, reason: "invalid-hooks-config" };
   }
+  let foundEntries = 0;
   let changed = false;
-  for (const entry of sessionStart) {
-    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
-    if (typeof entry.command !== "string") continue;
-    const nodeArgs = extractSessionStartNodeArgs(entry.command);
-    if (!nodeArgs) continue;
-    const nextCmd = renderSessionStartHookCommand(nodeArgs, nodeCommand.trim());
-    if (nextCmd !== entry.command) {
-      entry.command = nextCmd;
-      changed = true;
+  for (const group of Object.values(cfg)) {
+    if (!group || typeof group !== "object" || Array.isArray(group)) continue;
+    for (const hookList of Object.values(group)) {
+      if (!Array.isArray(hookList)) continue;
+      for (const entry of hookList) {
+        if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+        if (typeof entry.command !== "string") continue;
+        const nodeArgs = extractSessionStartNodeArgs(entry.command);
+        if (!nodeArgs) continue;
+        foundEntries++;
+        const nextCmd = renderSessionStartHookCommand(nodeArgs, nodeCommand.trim());
+        if (nextCmd !== entry.command) {
+          entry.command = nextCmd;
+          changed = true;
+        }
+      }
     }
+  }
+  if (foundEntries === 0) {
+    return { applied: false, reason: "invalid-hooks-config" };
   }
   if (!changed) {
     return { applied: true, reason: null };

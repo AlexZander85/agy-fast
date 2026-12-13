@@ -861,6 +861,7 @@ var UPDATER_RUNTIME_FILES = [
   "assets/logo.svg",
   "dist/mcp-server.mjs",
   "dist/session-start.mjs",
+  "dist/pre-invocation-compact-anchor.mjs",
   "dist/benchmark.mjs",
   "dist/updater.mjs",
   "scripts/install.mjs",
@@ -1431,28 +1432,29 @@ async function applyToolLoadingToMcpConfig(pluginDir, mode, profile = "full", no
 async function applyNodeCommandToHooksConfig(pluginDir, nodeCommand) {
   const hooksPath = path3.join(pluginDir, "hooks.json");
   const cfg = await readJsonFile(hooksPath);
-  if (!cfg) return false;
-  const snapshot = cfg["agy-fast-snapshot"];
-  if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)) {
-    return false;
-  }
-  const sessionStart = snapshot.SessionStart;
-  if (!Array.isArray(sessionStart) || sessionStart.length === 0) {
-    return false;
-  }
+  if (!cfg || typeof cfg !== "object" || Array.isArray(cfg)) return false;
+  let foundEntries = 0;
   let changed = false;
-  for (const entry of sessionStart) {
-    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
-    const obj = entry;
-    if (typeof obj.command !== "string") continue;
-    const nodeArgs = extractSessionStartNodeArgs(obj.command);
-    if (!nodeArgs) continue;
-    const nextCmd = renderSessionStartHookCommand(nodeArgs, nodeCommand);
-    if (nextCmd !== obj.command) {
-      obj.command = nextCmd;
-      changed = true;
+  for (const group of Object.values(cfg)) {
+    if (!group || typeof group !== "object" || Array.isArray(group)) continue;
+    for (const hookList of Object.values(group)) {
+      if (!Array.isArray(hookList)) continue;
+      for (const entry of hookList) {
+        if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+        const obj = entry;
+        if (typeof obj.command !== "string") continue;
+        const nodeArgs = extractSessionStartNodeArgs(obj.command);
+        if (!nodeArgs) continue;
+        foundEntries++;
+        const nextCmd = renderSessionStartHookCommand(nodeArgs, nodeCommand);
+        if (nextCmd !== obj.command) {
+          obj.command = nextCmd;
+          changed = true;
+        }
+      }
     }
   }
+  if (foundEntries === 0) return false;
   if (!changed) return true;
   await writeJsonAtomically(hooksPath, cfg);
   return true;
