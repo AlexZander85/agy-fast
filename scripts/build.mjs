@@ -41,6 +41,11 @@ const entrypoints = [
     banner: "// agy-fast PreInvocation Session Handoff Hook (bundled zero-dependency ESM)\n",
   },
   {
+    in: path.join(rootDir, "src", "pre-invocation-idle-guard.ts"),
+    out: path.join(distDir, "pre-invocation-idle-guard.mjs"),
+    banner: "// agy-fast PreInvocation Idle-Wakeup Guard Hook (bundled zero-dependency ESM)\n",
+  },
+  {
     in: path.join(rootDir, "src", "benchmark.ts"),
     out: path.join(distDir, "benchmark.mjs"),
     banner: "#!/usr/bin/env node\n// agy-fast Offline Transcript Benchmark CLI\n",

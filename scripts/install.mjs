@@ -87,6 +87,7 @@ const RUNTIME_FILES = [
   "dist/slim-runner.mjs",
   "dist/pre-invocation-media.mjs",
   "dist/pre-invocation-handoff.mjs",
+  "dist/pre-invocation-idle-guard.mjs",
   "dist/benchmark.mjs",
   "dist/updater.mjs",
   "scripts/install.mjs",
