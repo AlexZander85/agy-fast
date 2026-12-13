@@ -1,3 +1,15 @@
+import {
+  compactFailureWithErrorAnchors,
+  isErrorAnchorLine,
+  stripZeroErrorClauses,
+} from "./failure-anchors.js";
+import { tryCrushStructuredJson } from "./json-crusher.js";
+import { scrubPemPrivateKeys } from "./output-pem-filter.js";
+
+export { compactFailureWithErrorAnchors } from "./failure-anchors.js";
+export { tryCrushStructuredJson } from "./json-crusher.js";
+export { createPemStreamFilter, scrubPemPrivateKeys } from "./output-pem-filter.js";
+
 // Matches standard ANSI CSI / OSC escape sequences
 const ANSI_REGEX =
   // eslint-disable-next-line no-control-regex
@@ -61,7 +73,10 @@ export function normalizeTerminalOutput(raw: string): string {
     normalizedLines.push(currentFrame);
   }
 
-  return normalizedLines.join("\n").trimEnd();
+  const normalized = normalizedLines.join("\n").trimEnd();
+  return normalized.includes("PRIVATE KEY")
+    ? scrubPemPrivateKeys(normalized)
+    : normalized;
 }
 
 /**
@@ -442,24 +457,8 @@ export function fitSectionsToByteBudget(
  * preserving zero-indexed entity failures ("Worker 0 failed") and prefix
  * failures ("FAIL: 0/5 checks passed", "FAILED: 0 tests matched").
  */
-const ZERO_INDEXED_ENTITY_RE =
-  /\b(?:worker|task|step|job|shard|rank|stage|attempt|node|process|test|check|thread|agent|container|pod|case|suite|phase|index|slot|cpu|gpu|core|port|channel|client|server|host|peer)(?:\s+#?|-)\s*$/i;
-
-const BENIGN_ZERO_COUNT_LEADING_RE =
-  /\b(?:0|no)\s+(?:errors?|warnings?|fail(?:ed|ures?|ing)?)(?:\(s\))?(?=$|[\s,;.)\]|])/gi;
-
-const BENIGN_ZERO_COUNT_TRAILING_RE =
-  /\b(?:errors|error\(s\)|warnings|warning\(s\)|failures|failure\(s\)|failed|failing)\s*(?:(?::|=)\s*0(?=$|\s*(?:$|[,;)\]|]|\.(?!\d)|(?:\b(?:skipped|warnings?|errors?|failures?|total|ignored|pending)\b)))|\(\s*0\s*\))/gi;
-
 function stripBenignZeroCounts(line: string): string {
-  const afterLeading = line.replace(
-    BENIGN_ZERO_COUNT_LEADING_RE,
-    (match, offset: number, full: string) => {
-      const prefix = full.slice(Math.max(0, offset - 24), offset);
-      return ZERO_INDEXED_ENTITY_RE.test(prefix) ? match : " ";
-    },
-  );
-  return afterLeading.replace(BENIGN_ZERO_COUNT_TRAILING_RE, " ");
+  return stripZeroErrorClauses(line);
 }
 
 const ERROR_LINE_PATTERN =
@@ -863,7 +862,10 @@ function compactLongFailureLines(lines: string[], maxChars: number): string {
       for (let j = from; j <= to; j++) keepIndices.add(j);
     } else if (
       isErrorLine(line) ||
-      (monoInner.length > 0 && !/\s/.test(monoMatch![0].trimEnd()) && isErrorLine(monoInner))
+      isErrorAnchorLine(line) ||
+      (monoInner.length > 0 &&
+        !/\s/.test(monoMatch![0].trimEnd()) &&
+        (isErrorLine(monoInner) || isErrorAnchorLine(monoInner)))
     ) {
       if (firstErrorLineIdx === -1) firstErrorLineIdx = i;
       const from = Math.max(0, i - 1);
@@ -878,8 +880,12 @@ function compactLongFailureLines(lines: string[], maxChars: number): string {
     keepIndices.add(i);
   }
 
-  // No real error markers found: fill backward from the very end across all lines
+  // No real error markers found: try anchor compactor before generic tail-only packing
   if (firstErrorLineIdx === -1) {
+    const anchored = compactFailureWithErrorAnchors(fullText, limit);
+    if (anchored.anchored && anchored.text.length <= limit) {
+      return anchored.text;
+    }
     const allIndices = Array.from({ length: lines.length }, (_, idx) => idx);
     const tailPacked = packTailIndices(lines, allIndices, limit, true, true);
     if (tailPacked.text) return tailPacked.text;
@@ -1128,6 +1134,7 @@ export interface PreparedCompactCommandOutput {
   passBaseText?: string;
   passSignals?: string;
   foldedLines?: string[];
+  rawJsonCandidate?: string;
   collapsedLines: number;
   rawLines: number;
   rawChars: number;
@@ -1381,13 +1388,21 @@ export function prepareCompactCommandOutput(
   const out = normalizeTerminalOutput(params.stdout);
   const err = normalizeTerminalOutput(params.stderr);
   const combined = [out, err].filter(Boolean).join("\n");
+  const trimmedCombined = combined.trimStart();
+  const rawJsonCandidate =
+    trimmedCombined.startsWith("{") || trimmedCombined.startsWith("[")
+      ? combined
+      : undefined;
   const rawChars = combined.length;
   const rawLines = combined ? combined.split("\n").length : 0;
 
   if (params.error) {
+    const safeError = params.error.includes("PRIVATE KEY")
+      ? scrubPemPrivateKeys(params.error)
+      : params.error;
     return {
       kind: "error",
-      bodyText: `spawn error: ${params.error}`,
+      bodyText: `spawn error: ${safeError}`,
       collapsedLines: 0,
       rawLines,
       rawChars,
@@ -1425,6 +1440,7 @@ export function prepareCompactCommandOutput(
       ...(summarized.passSignals !== undefined
         ? { passSignals: summarized.passSignals }
         : {}),
+      ...(rawJsonCandidate !== undefined ? { rawJsonCandidate } : {}),
       collapsedLines: 0,
       rawLines,
       rawChars,
@@ -1456,6 +1472,7 @@ export function prepareCompactCommandOutput(
     kind: "fail-lines",
     bodyText: foldedLines.join("\n"),
     foldedLines,
+    ...(rawJsonCandidate !== undefined ? { rawJsonCandidate } : {}),
     collapsedLines,
     rawLines,
     rawChars,
@@ -1500,6 +1517,21 @@ export function renderPreparedCompactCommandOutput(
   }
 
   if (prepared.kind === "pass-summary") {
+    if (
+      prepared.rawJsonCandidate &&
+      Buffer.byteLength(prepared.rawJsonCandidate, "utf8") > maxChars
+    ) {
+      const crushed = tryCrushStructuredJson(prepared.rawJsonCandidate, maxChars);
+      if (crushed.crushed && crushed.text.length <= maxChars) {
+        return {
+          text: crushed.text,
+          collapsedLines: 0,
+          truncated: true,
+          rawLines: prepared.rawLines,
+          rawChars: prepared.rawChars,
+        };
+      }
+    }
     const cap = Math.min(maxChars, 320);
     if (prepared.bodyText.length <= cap) {
       return {
@@ -1558,6 +1590,22 @@ export function renderPreparedCompactCommandOutput(
       rawLines: prepared.rawLines,
       rawChars: prepared.rawChars,
     };
+  }
+
+  if (
+    prepared.rawJsonCandidate &&
+    Buffer.byteLength(prepared.rawJsonCandidate, "utf8") > maxChars
+  ) {
+    const crushed = tryCrushStructuredJson(prepared.rawJsonCandidate, maxChars);
+    if (crushed.crushed && crushed.text.length <= maxChars) {
+      return {
+        text: crushed.text,
+        collapsedLines: prepared.collapsedLines,
+        truncated: true,
+        rawLines: prepared.rawLines,
+        rawChars: prepared.rawChars,
+      };
+    }
   }
 
   const text = compactLongFailureLines(prepared.foldedLines ?? [], maxChars);

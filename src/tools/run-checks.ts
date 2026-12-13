@@ -20,6 +20,7 @@ import {
 import { resolvePath } from "../utils/fs-utils.js";
 import {
   DEFAULT_INLINE_MAX_BYTES,
+  compactFailureWithErrorAnchors,
   computeWaterFillBudgets,
   fitSectionsToByteBudget,
   formatExitFailureLabel,
@@ -32,6 +33,7 @@ import {
   truncateHeadTailWithNotice,
   truncateWithByteNotice,
   truncateWithNotice,
+  tryCrushStructuredJson,
   type PreparedCompactCommandOutput,
 } from "../utils/output-filter.js";
 import { reserveSpill } from "../utils/spill.js";
@@ -945,6 +947,19 @@ export async function runChecks(
           byteShare - Buffer.byteLength(prefix, "utf8"),
         );
         let body = entry.rawBody;
+        const trimmedBody = body.trimStart();
+        if (
+          (trimmedBody.startsWith("{") || trimmedBody.startsWith("[")) &&
+          (Buffer.byteLength(body, "utf8") > allowedBytes || body.length > allowedChars)
+        ) {
+          const crushed = tryCrushStructuredJson(
+            body,
+            Math.min(allowedBytes, allowedChars),
+          );
+          if (crushed.crushed) {
+            body = crushed.text;
+          }
+        }
         if (Buffer.byteLength(body, "utf8") > allowedBytes) {
           body = truncateHeadTailWithByteNotice(body, allowedBytes);
         }
@@ -1133,10 +1148,13 @@ export async function runChecks(
           }
 
           if (Buffer.byteLength(compactedBody, "utf8") > allowedBodyBytes) {
-            compactedBody = truncateHeadTailWithByteNotice(
+            const anchored = compactFailureWithErrorAnchors(
               compactedBody,
               allowedBodyBytes,
             );
+            compactedBody = anchored.anchored
+              ? anchored.text
+              : truncateHeadTailWithByteNotice(compactedBody, allowedBodyBytes);
           }
           if (compactedBody.length > allowedBodyChars) {
             compactedBody = truncateHeadTailWithNotice(

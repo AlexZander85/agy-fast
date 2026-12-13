@@ -6,6 +6,14 @@ import { promises as fs5 } from "node:fs";
 import path7 from "node:path";
 import { fileURLToPath } from "node:url";
 
+// src/utils/failure-anchors.ts
+var ZERO_ERROR_SRC = "\\b(?:(?:0|no|zero)\\s+(?:errors?|warnings?|fail(?:ed|ures?|ing)?)(?:\\(s\\))?(?:\\s+found)?(?=$|[\\s,;.)\\]|])|errors?[- ]free(?=$|[\\s,;.)\\]|])|without\\s+(?:any\\s+)?errors?(?=$|[\\s,;.)\\]|])|exit\\s+(?:code|status)\\s*[:=]?\\s*0(?=$|[\\s,;.)\\]|])|(?:errors|error\\(s\\)|warnings|warning\\(s\\)|failures|failure\\(s\\)|failed|failing)\\s*(?:(?::|=)\\s*0(?=$|\\s*(?:$|[,;)\\]|]|\\.(?!\\d)|\\b(?:skipped|warnings?|errors?|failures?|total|ignored|pending)\\b))|\\(\\s*0\\s*\\)))";
+var ZERO_ERROR_CLAUSE_RE = new RegExp(ZERO_ERROR_SRC, "i");
+var ZERO_ERROR_G = new RegExp(ZERO_ERROR_SRC, "gi");
+
+// src/utils/json-crusher.ts
+var MAX_JSON_BYTES = 2 * 1024 * 1024;
+
 // src/utils/output-filter.ts
 var DEFAULT_INLINE_MAX_BYTES = 8800;
 function sliceUtf8Bytes(text, maxBytes) {

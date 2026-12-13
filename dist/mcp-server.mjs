@@ -758,6 +758,425 @@ async function walkFiles(rootDir, options = {}) {
   };
 }
 
+// src/utils/failure-anchors.ts
+var ZERO_INDEXED_ENTITY_RE = /\b(?:worker|task|step|job|shard|rank|stage|attempt|node|process|test|check|thread|agent|container|pod|case|suite|phase|index|slot|cpu|gpu|core|port|channel|client|server|host|peer)(?:\s+#?|-)\s*$/i;
+var ZERO_ERROR_SRC = "\\b(?:(?:0|no|zero)\\s+(?:errors?|warnings?|fail(?:ed|ures?|ing)?)(?:\\(s\\))?(?:\\s+found)?(?=$|[\\s,;.)\\]|])|errors?[- ]free(?=$|[\\s,;.)\\]|])|without\\s+(?:any\\s+)?errors?(?=$|[\\s,;.)\\]|])|exit\\s+(?:code|status)\\s*[:=]?\\s*0(?=$|[\\s,;.)\\]|])|(?:errors|error\\(s\\)|warnings|warning\\(s\\)|failures|failure\\(s\\)|failed|failing)\\s*(?:(?::|=)\\s*0(?=$|\\s*(?:$|[,;)\\]|]|\\.(?!\\d)|\\b(?:skipped|warnings?|errors?|failures?|total|ignored|pending)\\b))|\\(\\s*0\\s*\\)))";
+var ZERO_ERROR_CLAUSE_RE = new RegExp(ZERO_ERROR_SRC, "i");
+var ZERO_ERROR_G = new RegExp(ZERO_ERROR_SRC, "gi");
+var PASS_LINE_RE = /^\s*(?:[✓✔]\s+(?!built\b|done\b|\d+\s+modules?\s+transformed\b)\S|PASS\s+\S|---\s+PASS:\s+\S|ok\t\S|ok\s+\d+\s+-\s+\S|test\s+\S+\s+\.\.\.\s+ok\s*$)/;
+var HIGH_ANCHOR_RE = /(?:\b(?:TypeError|SyntaxError|ReferenceError|RangeError|AssertionError|UnhandledPromiseRejection)\b|(?:^|[\s([:])(?:[A-Za-z_]*Error|Exception)\s*:|\bTraceback\b|\bpanic\s*:|\bFATAL\b|\berror\[E\d+\]|\berror\s+TS\d{4}\b|\bCaused by:|^E\s{2,}(?:assert\b|\w+Error\b))/;
+var STD_ANCHOR_RE = /(?:(?:^|\s)FAIL\s+\S|\bFAILED\b|\b[1-9]\d*\s+failed\b|\bexit\s+(?:code|status)\s*[:=]?\s*[1-9]\d*\b|\bexited\s+with\s+(?:code|status)\s+[1-9]\d*\b|\bnon-zero\b|\bERR!|^\s*not ok\b|^={3,}\s*(?:FAILURES|ERRORS)\s*={3,}\s*$)/i;
+function stripZeroErrorClauses(line) {
+  return line.replace(
+    ZERO_ERROR_G,
+    (m, off, full) => ZERO_INDEXED_ENTITY_RE.test(full.slice(Math.max(0, off - 24), off)) ? m : " "
+  );
+}
+function classifyAnchor(line) {
+  if (!line || PASS_LINE_RE.test(line)) return 0;
+  const cleaned = stripZeroErrorClauses(line);
+  return HIGH_ANCHOR_RE.test(cleaned) ? 2 : STD_ANCHOR_RE.test(cleaned) ? 1 : 0;
+}
+function isErrorAnchorLine(line) {
+  return classifyAnchor(line) > 0;
+}
+function sliceUtf8(text, maxBytes, tail = false) {
+  if (maxBytes <= 0) return "";
+  const buf = Buffer.from(text, "utf8");
+  if (buf.length <= maxBytes) return text;
+  if (tail) {
+    let s = buf.length - maxBytes;
+    while (s < buf.length && (buf[s] & 192) === 128) s++;
+    return buf.subarray(s).toString("utf8");
+  }
+  let i = maxBytes - 1;
+  while (i >= 0 && (buf[i] & 192) === 128) i--;
+  if (i < 0) return "";
+  const b = buf[i];
+  const need = (b & 128) === 0 ? 1 : (b & 224) === 192 ? 2 : (b & 240) === 224 ? 3 : 4;
+  return buf.subarray(0, maxBytes - i < need ? i : maxBytes).toString("utf8");
+}
+function foldMiddleBytes(text, maxBytes) {
+  const total = Buffer.byteLength(text, "utf8");
+  if (total <= maxBytes) return text;
+  if (maxBytes < 64) {
+    return maxBytes <= 3 ? sliceUtf8(text, maxBytes) : `${sliceUtf8(text, maxBytes - 3)}...`;
+  }
+  const avail = maxBytes - Buffer.byteLength(`
+... [truncated: folded ${total} middle bytes] ...
+`, "utf8");
+  if (avail < 20) return sliceUtf8(text, maxBytes);
+  const head = sliceUtf8(text, Math.max(8, Math.floor(avail * 0.4)));
+  const tail = sliceUtf8(text, Math.max(12, avail - Buffer.byteLength(head, "utf8")), true);
+  const omitted = Math.max(1, total - Buffer.byteLength(head, "utf8") - Buffer.byteLength(tail, "utf8"));
+  const out = `${head}
+... [truncated: folded ${omitted} middle bytes] ...
+${tail}`;
+  return Buffer.byteLength(out, "utf8") <= maxBytes ? out : sliceUtf8(out, maxBytes);
+}
+function renderLines(lines, indices) {
+  const out = [];
+  if (indices[0] > 0) out.push(`... [truncated: ${indices[0]} lines omitted] ...`);
+  let prev = -1;
+  for (const idx of indices) {
+    if (prev !== -1 && idx > prev + 1) out.push(`... [truncated: ${idx - prev - 1} lines omitted] ...`);
+    out.push(lines[idx]);
+    prev = idx;
+  }
+  const last = indices[indices.length - 1];
+  if (last < lines.length - 1) out.push(`... [truncated: ${lines.length - 1 - last} lines omitted] ...`);
+  return out.join("\n");
+}
+function compactFailureWithErrorAnchors(text, maxBytes) {
+  if (!Number.isFinite(maxBytes) || maxBytes <= 0) return { text: "", anchored: false, anchorCount: 0 };
+  const limit = Math.trunc(maxBytes);
+  if (Buffer.byteLength(text, "utf8") <= limit) return { text, anchored: false, anchorCount: 0 };
+  const lines = text.split("\n");
+  const anchors = [];
+  for (let i = 0; i < lines.length; i++) {
+    const lv = classifyAnchor(lines[i]);
+    if (lv > 0) anchors.push({ idx: i, high: lv === 2 });
+  }
+  if (anchors.length === 0) return { text: foldMiddleBytes(text, limit), anchored: false, anchorCount: 0 };
+  if (lines.length === 1 || limit < 120) {
+    return { text: foldMiddleBytes(lines[anchors[0].idx], limit), anchored: true, anchorCount: anchors.length };
+  }
+  const prio = /* @__PURE__ */ new Map();
+  const mark = (idx, s) => {
+    if (idx >= 0 && idx < lines.length && (prio.get(idx) ?? -1) < s) prio.set(idx, s);
+  };
+  const markWin = (c, core, near, after, before) => {
+    mark(c, core);
+    for (let d = 1; d <= 3; d++) {
+      mark(c + d, d === 1 ? near : after - (d - 2));
+      mark(c - d, d === 1 ? near - 1 : before - (d - 2));
+    }
+  };
+  for (let i = 0; i < Math.min(3, lines.length); i++) mark(i, 35 - i);
+  for (let i = Math.max(0, lines.length - 5); i < lines.length; i++) mark(i, i >= lines.length - 2 ? 82 : 56);
+  const first = anchors[0].idx;
+  const last = anchors[anchors.length - 1].idx;
+  markWin(first, 100, 91, 78, 72);
+  markWin(last, 98, 89, 76, 70);
+  let midPicked = 0;
+  let prevMid = first;
+  for (let k = 1; k < anchors.length - 1 && midPicked < 2; k++) {
+    const a = anchors[k];
+    if (!a.high || a.idx - prevMid <= 6 || last - a.idx <= 6) continue;
+    markWin(a.idx, 68, 52, 46, 42);
+    prevMid = a.idx;
+    midPicked++;
+  }
+  const keep = new Set(prio.keys());
+  const renderNow = () => renderLines(lines, [...keep].sort((a, b) => a - b));
+  let rendered = renderNow();
+  while (Buffer.byteLength(rendered, "utf8") > limit && keep.size > 1) {
+    let drop = -1;
+    let minP = Infinity;
+    for (const idx of keep) {
+      const p = prio.get(idx) ?? 0;
+      if (p < minP || p === minP && idx < drop) {
+        minP = p;
+        drop = idx;
+      }
+    }
+    if (drop === -1) break;
+    keep.delete(drop);
+    rendered = renderNow();
+  }
+  if (Buffer.byteLength(rendered, "utf8") > limit) {
+    rendered = foldMiddleBytes(lines[[...keep][0] ?? first], limit);
+  }
+  return { text: rendered, anchored: true, anchorCount: anchors.length };
+}
+
+// src/utils/json-crusher.ts
+var MAX_JSON_BYTES = 2 * 1024 * 1024;
+var PROFILES = [
+  [3, 2, 8, 160, 16, true],
+  [2, 2, 6, 100, 12, true],
+  [2, 1, 5, 72, 10, true],
+  [1, 1, 4, 56, 8, true],
+  [1, 1, 3, 40, 6, true],
+  [1, 1, 2, 32, 5, false],
+  [1, 1, 1, 24, 4, false],
+  [0, 0, 1, 20, 3, false],
+  [0, 0, 0, 16, 2, false]
+];
+var STATUS_RE = /^(?:status|status_?code|http_?status)$/i;
+var HEALTH_RE = /^(?:ok|success|passed|healthy)$/i;
+var LEVEL_RE = /^(?:level|severity|log_?level)$/i;
+var ERR_RE = /^(?:error|err|exception)$/i;
+var HOT_RE = /^(?:status|status_?code|http_?status|ok|success|passed|healthy|level|severity|log_?level|error|err|exception|message|msg|code|id)$/i;
+var BAD_LV_RE = /^(?:error|err|fatal|panic|critical)$/i;
+var BENIGN_RE = /^(?:none|null|ok|0|false|-|n\/a)$/i;
+function isObj(v) {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+function isBenignErr(val) {
+  const t = val.trim();
+  return !t || BENIGN_RE.test(t) || stripZeroErrorClauses(t).replace(/[\s.,;:!?-]+/g, "").length === 0;
+}
+function inferSchema(items) {
+  const stats = /* @__PURE__ */ new Map();
+  let objCount = 0;
+  for (const item of items) {
+    if (!isObj(item)) continue;
+    objCount++;
+    for (const [k, v] of Object.entries(item)) {
+      let s = stats.get(k);
+      if (!s) {
+        s = { types: /* @__PURE__ */ new Set(), nonNull: 0, nulls: 0 };
+        stats.set(k, s);
+      }
+      if (v === null) s.nulls++;
+      else {
+        s.nonNull++;
+        s.types.add(Array.isArray(v) ? "array" : typeof v);
+      }
+    }
+  }
+  const schema = {};
+  const mostlyNonNull = /* @__PURE__ */ new Set();
+  let n = 0;
+  for (const [k, s] of stats) {
+    if (objCount >= 5 && s.nulls > 0 && s.nonNull / objCount >= 0.8 && s.nulls / objCount <= 0.15) {
+      mostlyNonNull.add(k);
+    }
+    if (n < 24) {
+      const parts = [...s.types].sort();
+      if (s.nulls > 0) parts.push(`null(${s.nulls})`);
+      schema[k] = parts.join("|") || "unknown";
+      n++;
+    }
+  }
+  return { schema, mostlyNonNull };
+}
+function scoreAnomaly(item, mostlyNonNull) {
+  let score = 0;
+  const reasons = [];
+  const add = (pts, tag) => {
+    score += pts;
+    if (reasons.length < 4 && !reasons.includes(tag)) reasons.push(tag);
+  };
+  const visit = (node, prefix, depth) => {
+    if (depth > 3 || !isObj(node)) return;
+    for (const [k, v] of Object.entries(node)) {
+      const p = prefix ? `${prefix}.${k}` : k;
+      if (depth === 0 && v === null && mostlyNonNull.has(k)) {
+        add(5, `null:${k}`);
+        continue;
+      }
+      if (STATUS_RE.test(k) && typeof v === "number" && v >= 400) add(10, `${p}=${v}`);
+      else if (HEALTH_RE.test(k) && v === false) add(10, `${p}=false`);
+      else if (LEVEL_RE.test(k) && typeof v === "string" && BAD_LV_RE.test(v.trim())) {
+        add(9, `${p}=${v.trim().toLowerCase()}`);
+      } else if (ERR_RE.test(k) && v !== null && v !== void 0 && v !== false && v !== 0) {
+        if (typeof v === "string") {
+          if (!isBenignErr(v)) add(10, p);
+        } else if (Array.isArray(v)) {
+          if (v.length > 0) add(10, `${p}[${v.length}]`);
+        } else if (!isObj(v) || Object.keys(v).length > 0) {
+          add(10, isObj(v) ? p : `${p}=${String(v)}`);
+        }
+      }
+      if (depth < 3 && isObj(v)) visit(v, p, depth + 1);
+    }
+  };
+  visit(item, "", 0);
+  return { score, reason: reasons.join(", ") };
+}
+function compactVal(v, strLen, maxKeys, depth) {
+  if (typeof v === "string") {
+    if (v.length <= strLen) return v;
+    if (strLen <= 3) return v.slice(0, strLen);
+    let end = strLen - 3;
+    if (v.charCodeAt(end - 1) >= 55296 && v.charCodeAt(end - 1) <= 56319) end--;
+    return `${v.slice(0, end)}...`;
+  }
+  if (v === null || typeof v !== "object") return v;
+  if (depth >= 3) return Array.isArray(v) ? `[Array(${v.length})]` : "{...}";
+  if (Array.isArray(v)) {
+    const out2 = v.slice(0, 3).map((x) => compactVal(x, strLen, maxKeys, depth + 1));
+    if (v.length > 3) out2.push(`...(+${v.length - 3})`);
+    return out2;
+  }
+  const entries = Object.entries(v);
+  if (entries.length > maxKeys) {
+    entries.sort(([a], [b]) => (HOT_RE.test(a) ? 0 : 1) - (HOT_RE.test(b) ? 0 : 1));
+  }
+  const out = {};
+  for (let i = 0; i < Math.min(entries.length, maxKeys); i++) {
+    out[entries[i][0]] = compactVal(entries[i][1], strLen, maxKeys, depth + 1);
+  }
+  return out;
+}
+function crushItems(items, kind, maxBytes, field, idxMap) {
+  if (items.length === 0) return { crushed: false };
+  const { schema, mostlyNonNull } = inferSchema(items);
+  const scored = [];
+  for (let i = 0; i < items.length; i++) {
+    const r = scoreAnomaly(items[i], mostlyNonNull);
+    if (r.score > 0) scored.push({ index: idxMap ? idxMap[i] : i, score: r.score, reason: r.reason, item: items[i] });
+  }
+  scored.sort((a, b) => b.score - a.score || a.index - b.index);
+  for (const [hN, tN, aN, strLen, maxKeys, useSchema] of PROFILES) {
+    const hc = Math.min(hN, items.length);
+    const tc = Math.min(tN, Math.max(0, items.length - hc));
+    const shown = /* @__PURE__ */ new Set();
+    const head = [];
+    for (let i = 0; i < hc; i++) {
+      shown.add(idxMap ? idxMap[i] : i);
+      head.push(compactVal(items[i], strLen, maxKeys, 0));
+    }
+    const tail = [];
+    for (let i = items.length - tc; i < items.length; i++) {
+      shown.add(idxMap ? idxMap[i] : i);
+      tail.push(compactVal(items[i], strLen, maxKeys, 0));
+    }
+    const anomalies = scored.slice(0, aN).map((a) => {
+      shown.add(a.index);
+      return { index: a.index, reason: a.reason, item: compactVal(a.item, strLen, maxKeys, 0) };
+    });
+    const text = JSON.stringify({
+      _crushed: true,
+      kind,
+      ...field ? { field } : {},
+      totalItems: items.length,
+      ...useSchema && Object.keys(schema).length > 0 ? { schema } : {},
+      head,
+      anomalies,
+      tail,
+      omittedItems: Math.max(0, items.length - shown.size)
+    });
+    if (Buffer.byteLength(text, "utf8") <= maxBytes) {
+      return { crushed: true, text, kind, totalItems: items.length, anomalyCount: scored.length };
+    }
+  }
+  return { crushed: false };
+}
+function tryCrushStructuredJson(rawText, maxBytes) {
+  if (!Number.isFinite(maxBytes) || maxBytes <= 0) return { crushed: false };
+  const limit = Math.trunc(maxBytes);
+  const rawBytes = Buffer.byteLength(rawText, "utf8");
+  if (rawBytes <= limit || rawBytes > MAX_JSON_BYTES) return { crushed: false };
+  const trimmed = rawText.trim();
+  if (!trimmed || trimmed[0] !== "{" && trimmed[0] !== "[") return { crushed: false };
+  const last = trimmed[trimmed.length - 1];
+  if (trimmed[0] === "[" && last === "]" || trimmed[0] === "{" && last === "}") {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (Array.isArray(parsed)) return crushItems(parsed, "json", limit);
+      if (isObj(parsed)) {
+        let bestKey = "";
+        let bestArr = null;
+        for (const [k, v] of Object.entries(parsed)) {
+          if (Array.isArray(v) && v.length >= 2 && (!bestArr || v.length > bestArr.length)) {
+            bestKey = k;
+            bestArr = v;
+          }
+        }
+        if (bestArr) return crushItems(bestArr, "json", limit, bestKey);
+        const entries = Object.entries(parsed).map(([key, value]) => ({ key, value }));
+        if (entries.length >= 2) return crushItems(entries, "json", limit);
+      }
+      return { crushed: false };
+    } catch {
+    }
+  }
+  const lines = trimmed.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  if (lines.length < 5) return { crushed: false };
+  const records = [];
+  const idxMap = [];
+  for (let i = 0; i < lines.length; i++) {
+    const l = lines[i];
+    if (l[0] !== "{" || l[l.length - 1] !== "}") continue;
+    try {
+      const v = JSON.parse(l);
+      if (isObj(v)) {
+        records.push(v);
+        idxMap.push(i);
+      }
+    } catch {
+    }
+  }
+  return records.length / lines.length >= 0.9 ? crushItems(records, "jsonl", limit, void 0, idxMap) : { crushed: false };
+}
+
+// src/utils/output-pem-filter.ts
+var PEM_BEGIN_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/;
+var PEM_END_RE = /-----END [A-Z0-9 ]*PRIVATE KEY-----/;
+var PEM_BEGIN_PREFIX = "-----BEGIN ";
+var PEM_BEGIN_TAIL_RE = /^-----BEGIN [A-Z0-9 -]*$/;
+var MAX_CARRY = 96;
+var REDACTED = "[REDACTED_PRIVATE_KEY]";
+function detachCarry(s) {
+  return s.length === 0 ? "" : Buffer.from(s, "utf16le").toString("utf16le");
+}
+function findPartialBeginOffset(buf) {
+  let idx = buf.indexOf("-", Math.max(0, buf.length - MAX_CARRY));
+  while (idx !== -1) {
+    const tail = buf.slice(idx);
+    if (PEM_BEGIN_PREFIX.startsWith(tail) || tail.startsWith(PEM_BEGIN_PREFIX) && PEM_BEGIN_TAIL_RE.test(tail)) {
+      return idx;
+    }
+    idx = buf.indexOf("-", idx + 1);
+  }
+  return buf.length;
+}
+function createPemStreamFilter() {
+  let inKey = false;
+  let carry = "";
+  let redacted = 0;
+  return {
+    push(chunk) {
+      if (!chunk) return "";
+      let buf = carry ? carry + chunk : chunk;
+      carry = "";
+      let out = "";
+      while (buf.length > 0) {
+        if (inKey) {
+          const end = PEM_END_RE.exec(buf);
+          if (!end) {
+            carry = detachCarry(buf.length > MAX_CARRY ? buf.slice(-MAX_CARRY) : buf);
+            break;
+          }
+          inKey = false;
+          buf = buf.slice(end.index + end[0].length);
+          continue;
+        }
+        const beg = PEM_BEGIN_RE.exec(buf);
+        if (!beg) {
+          const splitAt = findPartialBeginOffset(buf);
+          if (splitAt > 0) out += buf.slice(0, splitAt);
+          if (splitAt < buf.length) carry = detachCarry(buf.slice(splitAt));
+          break;
+        }
+        if (beg.index > 0) out += buf.slice(0, beg.index);
+        out += REDACTED;
+        redacted += 1;
+        inKey = true;
+        buf = buf.slice(beg.index + beg[0].length);
+      }
+      return out;
+    },
+    flush() {
+      const rest = inKey ? "" : carry;
+      inKey = false;
+      carry = "";
+      return rest;
+    },
+    redactedCount() {
+      return redacted;
+    }
+  };
+}
+function scrubPemPrivateKeys(text) {
+  if (!text || !text.includes("PRIVATE KEY")) return text;
+  const f = createPemStreamFilter();
+  return f.push(text) + f.flush();
+}
+
 // src/utils/output-filter.ts
 var ANSI_REGEX = (
   // eslint-disable-next-line no-control-regex
@@ -805,7 +1224,8 @@ function normalizeTerminalOutput(raw) {
     }
     normalizedLines.push(currentFrame);
   }
-  return normalizedLines.join("\n").trimEnd();
+  const normalized = normalizedLines.join("\n").trimEnd();
+  return normalized.includes("PRIVATE KEY") ? scrubPemPrivateKeys(normalized) : normalized;
 }
 var DEFAULT_INLINE_MAX_BYTES = 8800;
 function sliceUtf8Bytes(text, maxBytes) {
@@ -1081,18 +1501,8 @@ function fitSectionsToByteBudget(sections, maxChars, maxBytes, separator = "\n\n
   }
   return Buffer.byteLength(fitted, "utf8") <= maxBytes ? fitted : truncateBytes(fitted, maxBytes);
 }
-var ZERO_INDEXED_ENTITY_RE = /\b(?:worker|task|step|job|shard|rank|stage|attempt|node|process|test|check|thread|agent|container|pod|case|suite|phase|index|slot|cpu|gpu|core|port|channel|client|server|host|peer)(?:\s+#?|-)\s*$/i;
-var BENIGN_ZERO_COUNT_LEADING_RE = /\b(?:0|no)\s+(?:errors?|warnings?|fail(?:ed|ures?|ing)?)(?:\(s\))?(?=$|[\s,;.)\]|])/gi;
-var BENIGN_ZERO_COUNT_TRAILING_RE = /\b(?:errors|error\(s\)|warnings|warning\(s\)|failures|failure\(s\)|failed|failing)\s*(?:(?::|=)\s*0(?=$|\s*(?:$|[,;)\]|]|\.(?!\d)|(?:\b(?:skipped|warnings?|errors?|failures?|total|ignored|pending)\b)))|\(\s*0\s*\))/gi;
 function stripBenignZeroCounts(line) {
-  const afterLeading = line.replace(
-    BENIGN_ZERO_COUNT_LEADING_RE,
-    (match, offset, full) => {
-      const prefix = full.slice(Math.max(0, offset - 24), offset);
-      return ZERO_INDEXED_ENTITY_RE.test(prefix) ? match : " ";
-    }
-  );
-  return afterLeading.replace(BENIGN_ZERO_COUNT_TRAILING_RE, " ");
+  return stripZeroErrorClauses(line);
 }
 var ERROR_LINE_PATTERN = /(?:\berr!|\b(?:errors?|fail(?:ed|ing|ure|ures)?|exception|traceback|panic|fatal|assertion|syntaxerror|typeerror|referenceerror|zoderror|validationerror|ts\d{4}|e\d{4}|cannot find|not found|unexpected|undefined)\b|^\s*(?:not ok\b|[✖✕✘✗×]\s+\S|●\s+(?!Console\s*$|\((?:SSG|Static|Dynamic|ISR)\)(?:\s|$))\S)|caused by:|application failed to start|compilation error|<<<\s*(?:failure|error)|找不到符号|符号:|位置:)/i;
 var ROOT_CAUSE_HEADER_PATTERN = /(?:^\s*(?:description|action):|caused by:|application failed to start|⎯\s*failed tests|compilation error|^={3,}\s*(?:FAILURES|ERRORS)\s*={3,}\s*$)/i;
@@ -1386,7 +1796,7 @@ function compactLongFailureLines(lines, maxChars) {
       const from = Math.max(0, i - 1);
       const to = Math.min(lines.length - 1, i + 8);
       for (let j = from; j <= to; j++) keepIndices.add(j);
-    } else if (isErrorLine(line) || monoInner.length > 0 && !/\s/.test(monoMatch[0].trimEnd()) && isErrorLine(monoInner)) {
+    } else if (isErrorLine(line) || isErrorAnchorLine(line) || monoInner.length > 0 && !/\s/.test(monoMatch[0].trimEnd()) && (isErrorLine(monoInner) || isErrorAnchorLine(monoInner))) {
       if (firstErrorLineIdx === -1) firstErrorLineIdx = i;
       const from = Math.max(0, i - 1);
       const to = Math.min(lines.length - 1, i + 3);
@@ -1398,6 +1808,10 @@ function compactLongFailureLines(lines, maxChars) {
     keepIndices.add(i);
   }
   if (firstErrorLineIdx === -1) {
+    const anchored = compactFailureWithErrorAnchors(fullText, limit);
+    if (anchored.anchored && anchored.text.length <= limit) {
+      return anchored.text;
+    }
     const allIndices = Array.from({ length: lines.length }, (_, idx) => idx);
     const tailPacked2 = packTailIndices(lines, allIndices, limit, true, true);
     if (tailPacked2.text) return tailPacked2.text;
@@ -1760,12 +2174,15 @@ function prepareCompactCommandOutput(params) {
   const out = normalizeTerminalOutput(params.stdout);
   const err = normalizeTerminalOutput(params.stderr);
   const combined = [out, err].filter(Boolean).join("\n");
+  const trimmedCombined = combined.trimStart();
+  const rawJsonCandidate = trimmedCombined.startsWith("{") || trimmedCombined.startsWith("[") ? combined : void 0;
   const rawChars = combined.length;
   const rawLines = combined ? combined.split("\n").length : 0;
   if (params.error) {
+    const safeError = params.error.includes("PRIVATE KEY") ? scrubPemPrivateKeys(params.error) : params.error;
     return {
       kind: "error",
-      bodyText: `spawn error: ${params.error}`,
+      bodyText: `spawn error: ${safeError}`,
       collapsedLines: 0,
       rawLines,
       rawChars
@@ -1798,6 +2215,7 @@ ${tail}` : "TIMED OUT (no output)",
       bodyText: summarized.bodyText,
       ...summarized.passBaseText !== void 0 ? { passBaseText: summarized.passBaseText } : {},
       ...summarized.passSignals !== void 0 ? { passSignals: summarized.passSignals } : {},
+      ...rawJsonCandidate !== void 0 ? { rawJsonCandidate } : {},
       collapsedLines: 0,
       rawLines,
       rawChars
@@ -1822,6 +2240,7 @@ ${tail}` : "TIMED OUT (no output)",
     kind: "fail-lines",
     bodyText: foldedLines.join("\n"),
     foldedLines,
+    ...rawJsonCandidate !== void 0 ? { rawJsonCandidate } : {},
     collapsedLines,
     rawLines,
     rawChars
@@ -1859,6 +2278,18 @@ function renderPreparedCompactCommandOutput(prepared, maxChars) {
     };
   }
   if (prepared.kind === "pass-summary") {
+    if (prepared.rawJsonCandidate && Buffer.byteLength(prepared.rawJsonCandidate, "utf8") > maxChars) {
+      const crushed = tryCrushStructuredJson(prepared.rawJsonCandidate, maxChars);
+      if (crushed.crushed && crushed.text.length <= maxChars) {
+        return {
+          text: crushed.text,
+          collapsedLines: 0,
+          truncated: true,
+          rawLines: prepared.rawLines,
+          rawChars: prepared.rawChars
+        };
+      }
+    }
     const cap = Math.min(maxChars, 320);
     if (prepared.bodyText.length <= cap) {
       return {
@@ -1910,6 +2341,18 @@ function renderPreparedCompactCommandOutput(prepared, maxChars) {
       rawLines: prepared.rawLines,
       rawChars: prepared.rawChars
     };
+  }
+  if (prepared.rawJsonCandidate && Buffer.byteLength(prepared.rawJsonCandidate, "utf8") > maxChars) {
+    const crushed = tryCrushStructuredJson(prepared.rawJsonCandidate, maxChars);
+    if (crushed.crushed && crushed.text.length <= maxChars) {
+      return {
+        text: crushed.text,
+        collapsedLines: prepared.collapsedLines,
+        truncated: true,
+        rawLines: prepared.rawLines,
+        rawChars: prepared.rawChars
+      };
+    }
   }
   const text = compactLongFailureLines(prepared.foldedLines ?? [], maxChars);
   return {
@@ -21224,6 +21667,16 @@ ${hints.join("\n")}` } : rawPrepared;
           byteShare - Buffer.byteLength(prefix, "utf8")
         );
         let body = entry.rawBody;
+        const trimmedBody = body.trimStart();
+        if ((trimmedBody.startsWith("{") || trimmedBody.startsWith("[")) && (Buffer.byteLength(body, "utf8") > allowedBytes || body.length > allowedChars)) {
+          const crushed = tryCrushStructuredJson(
+            body,
+            Math.min(allowedBytes, allowedChars)
+          );
+          if (crushed.crushed) {
+            body = crushed.text;
+          }
+        }
         if (Buffer.byteLength(body, "utf8") > allowedBytes) {
           body = truncateHeadTailWithByteNotice(body, allowedBytes);
         }
@@ -21378,10 +21831,11 @@ ${hints.join("\n")}` } : rawPrepared;
             ).text;
           }
           if (Buffer.byteLength(compactedBody, "utf8") > allowedBodyBytes) {
-            compactedBody = truncateHeadTailWithByteNotice(
+            const anchored = compactFailureWithErrorAnchors(
               compactedBody,
               allowedBodyBytes
             );
+            compactedBody = anchored.anchored ? anchored.text : truncateHeadTailWithByteNotice(compactedBody, allowedBodyBytes);
           }
           if (compactedBody.length > allowedBodyChars) {
             compactedBody = truncateHeadTailWithNotice(
