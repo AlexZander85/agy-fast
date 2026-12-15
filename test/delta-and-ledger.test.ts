@@ -434,7 +434,7 @@ describe("passive state ledger, SessionStart recovery, CLI ledger, and MCP schem
     assert.ok(!afterDisabled.changed.includes("src/ignored.ts"));
   });
 
-  it("injects Ledger (recent) in SessionStart ONLY on compact/resume, not cold start", async () => {
+  it("injects Ledger (recent) in SessionStart on fresh primary startup (<=4h) and compact/resume (<=24h), omitting for subagents & stale cold starts", async () => {
     clearLedger(wsDir);
     autoRecordLedgerEvent({
       cwd: wsDir,
@@ -444,16 +444,46 @@ describe("passive state ledger, SessionStart recovery, CLI ledger, and MCP schem
     const ledgerPath = resolveLedgerPath(wsDir);
     assert.ok(ledgerPath);
 
-    // 1. Cold start (no source) -> NO Ledger block
-    const cold = await runSubprocess(HOOK_SCRIPT, [], {
-      stdinText: JSON.stringify({ cwd: wsDir }),
+    // 1. Fresh primary startup (<=4h, no source or source: "startup") -> INCLUDES Ledger (recent)
+    for (const payload of [{ cwd: wsDir }, { cwd: wsDir, source: "startup" }]) {
+      const freshStartup = await runSubprocess(HOOK_SCRIPT, [], {
+        stdinText: JSON.stringify(payload),
+        env: { AGY_FAST_CACHE_DIR: cacheDir },
+      });
+      assert.equal(freshStartup.code, 0, freshStartup.stderr);
+      const msg = JSON.parse(freshStartup.stdout).injectSteps[0].systemMessage
+        .systemMessage as string;
+      assert.ok(Buffer.byteLength(msg, "utf8") <= 1500);
+      assert.match(msg, /Ledger \(recent\):/);
+      assert.match(msg, /Changed \(2\): src\/alpha\.ts, src\/beta\.ts/);
+    }
+
+    // 1b. Subagent startup -> MUST omit Ledger (recent) so Turn-0 prefix stays byte-identical
+    const subagentStart = await runSubprocess(HOOK_SCRIPT, [], {
+      stdinText: JSON.stringify({ cwd: wsDir, source: "startup" }),
+      env: { AGY_FAST_CACHE_DIR: cacheDir, ANTIGRAVITY_PARENT_CONVERSATION_ID: "parent-1" },
+    });
+    assert.equal(subagentStart.code, 0, subagentStart.stderr);
+    const subMsg = JSON.parse(subagentStart.stdout).injectSteps[0].systemMessage
+      .systemMessage as string;
+    assert.doesNotMatch(subMsg, /Ledger \(recent\):/);
+
+    // 1c. Stale (>4h, <24h) ledger -> omitted on cold startup, STILL shown on compact/resume
+    const sixHoursAgoMs = Date.now() - 6 * 60 * 60 * 1000;
+    const rawLedger = JSON.parse(await fs.readFile(ledgerPath, "utf8")) as { updatedAtMs: number };
+    rawLedger.updatedAtMs = sixHoursAgoMs;
+    await fs.writeFile(ledgerPath, JSON.stringify(rawLedger, null, 2), "utf8");
+
+    const staleCold = await runSubprocess(HOOK_SCRIPT, [], {
+      stdinText: JSON.stringify({ cwd: wsDir, source: "startup" }),
       env: { AGY_FAST_CACHE_DIR: cacheDir },
     });
-    assert.equal(cold.code, 0, cold.stderr);
-    const coldMsg = JSON.parse(cold.stdout).injectSteps[0].systemMessage.systemMessage as string;
-    assert.doesNotMatch(coldMsg, /Ledger \(recent\):/);
+    assert.equal(staleCold.code, 0, staleCold.stderr);
+    const staleColdMsg = JSON.parse(staleCold.stdout).injectSteps[0].systemMessage
+      .systemMessage as string;
+    assert.doesNotMatch(staleColdMsg, /Ledger \(recent\):/);
 
-    // 2. source: "compact" -> includes Ledger (recent) block within 1500 bytes
+    // 2. source: "compact" -> includes Ledger (recent) block within 1500 bytes (even when 6h old)
     const compact = await runSubprocess(HOOK_SCRIPT, [], {
       stdinText: JSON.stringify({ cwd: wsDir, source: "compact" }),
       env: { AGY_FAST_CACHE_DIR: cacheDir },
@@ -466,7 +496,7 @@ describe("passive state ledger, SessionStart recovery, CLI ledger, and MCP schem
     assert.match(compactMsg, /Changed \(2\): src\/alpha\.ts, src\/beta\.ts/);
     assert.match(compactMsg, /Verified \(1\): npm test -> PASS/);
 
-    // 3. source: "resume" -> includes Ledger (recent) block
+    // 3. source: "resume" -> includes Ledger (recent) block (even when 6h old)
     const resume = await runSubprocess(HOOK_SCRIPT, [], {
       stdinText: JSON.stringify({ cwd: wsDir, source: "resume" }),
       env: { AGY_FAST_CACHE_DIR: cacheDir },

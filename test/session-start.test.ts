@@ -2323,6 +2323,42 @@ describe("session-start hook", () => {
           payload: { cwd: repoDir },
           env: { AGY_FAST_OMIT_GIT: "1" },
         },
+        {
+          label: "ANTIGRAVITY_PARENT_CONVERSATION_ID",
+          payload: { cwd: repoDir },
+          env: { ANTIGRAVITY_PARENT_CONVERSATION_ID: "parent-uuid-1" },
+        },
+        {
+          label: "ANTIGRAVITY_SUBAGENT=true",
+          payload: { cwd: repoDir },
+          env: { ANTIGRAVITY_SUBAGENT: "true" },
+        },
+        {
+          label: "ANTIGRAVITY_SWARM_WORKER=1",
+          payload: { cwd: repoDir },
+          env: { ANTIGRAVITY_SWARM_WORKER: "1" },
+        },
+        {
+          label: "rootConversationId!=conversationId",
+          payload: {
+            cwd: repoDir,
+            conversationId: "child-conv-1",
+            rootConversationId: "root-conv-1",
+          },
+        },
+        {
+          label: "common.parentConversationId",
+          payload: { cwd: repoDir, common: { parentConversationId: "parent-common-1" } },
+        },
+        {
+          label: "metadata.nestingDepth",
+          payload: { cwd: repoDir, metadata: { nestingDepth: 1 } },
+        },
+        { label: "role=self", payload: { cwd: repoDir, role: "self" } },
+        { label: "agentType=image-generator", payload: { cwd: repoDir, agentType: "image-generator" } },
+        { label: "agentName=uch-video-reviewer", payload: { cwd: repoDir, agentName: "uch-video-reviewer" } },
+        { label: "workerName", payload: { cwd: repoDir, workerName: "worker-1" } },
+        { label: "swarm.isWorker", payload: { cwd: repoDir, swarm: { isWorker: true } } },
       ];
 
       const beforeByCase = new Map<string, string>();
@@ -2369,8 +2405,19 @@ describe("session-start hook", () => {
       for (const payload of [
         { cwd: repoDir, isSubagent: false, parentConversationId: "" },
         { cwd: repoDir, agentRole: "coordinator", sessionType: "main" },
+        {
+          cwd: repoDir,
+          conversationId: "same-root-1",
+          rootConversationId: "same-root-1",
+        },
       ]) {
-        const mainRes = await runHook(JSON.stringify(payload), { AGY_SUBAGENT: "0" });
+        const mainRes = await runHook(JSON.stringify(payload), {
+          AGY_SUBAGENT: "0",
+          ANTIGRAVITY_PARENT_CONVERSATION_ID: "",
+          ANTIGRAVITY_ROOT_CONVERSATION_ID: "",
+          ANTIGRAVITY_SUBAGENT: "",
+          ANTIGRAVITY_SWARM_WORKER: "",
+        });
         assert.equal(mainRes.code, 0);
         const mainMsg: string = JSON.parse(mainRes.stdout)?.injectSteps?.[0]?.systemMessage?.systemMessage;
         assert.ok(mainMsg);

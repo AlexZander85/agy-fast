@@ -1,4 +1,4 @@
-import { promises as fs } from "node:fs";
+import fsSync, { promises as fs } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { truncateWithByteNotice } from "./utils/output-filter.js";
@@ -39,64 +39,216 @@ interface SessionStartPayload {
   model_name?: string;
   hookEventName?: string;
   hook_event_name?: string;
+  conversationId?: unknown;
+  conversation_id?: unknown;
+  sessionId?: unknown;
+  session_id?: unknown;
+  rootConversationId?: unknown;
+  root_conversation_id?: unknown;
+  subagent?: unknown;
   isSubagent?: unknown;
   is_subagent?: unknown;
+  swarmWorker?: unknown;
+  isSwarmWorker?: unknown;
+  is_swarm_worker?: unknown;
+  subagentId?: unknown;
+  subagent_id?: unknown;
+  subagentSpec?: unknown;
+  subagent_spec?: unknown;
+  workerName?: unknown;
+  worker_name?: unknown;
+  rosterName?: unknown;
+  roster_name?: unknown;
+  nestingDepth?: unknown;
+  nesting_depth?: unknown;
   parentConversationId?: unknown;
   parent_conversation_id?: unknown;
   parentSessionId?: unknown;
   parent_session_id?: unknown;
+  role?: unknown;
   agentRole?: unknown;
   agent_role?: unknown;
+  agentType?: unknown;
+  agent_type?: unknown;
+  agentName?: unknown;
+  agent_name?: unknown;
+  swarmRole?: unknown;
+  swarm_role?: unknown;
   sessionType?: unknown;
   session_type?: unknown;
+  sessionKind?: unknown;
+  session_kind?: unknown;
+  swarm?: unknown;
+  common?: unknown;
+  metadata?: unknown;
 }
 
-function hasNonEmptyString(value: unknown): boolean {
-  return typeof value === "string" && value.trim().length > 0;
+const SUBAGENT_ROLE_RE =
+  /(?:^|[-_\s/])(?:sub[-_]?agent|worker|monitor|swarm|research(?:er)?|verifier|review(?:er)?|explor(?:er|e)|audit(?:or)?|investigat(?:or)?|browser|image[-_]?generator|producer|screenwriter|critic|detector|strategist)(?:$|[-_\s/])|^(?:DeepCoder|DeepInvestigator)[A-Za-z0-9_-]*$/i;
+const PRIMARY_HOST_AGENT_NAME_RE =
+  /^(?:antigravity|main|default|primary|chat|user|assistant|cascade|coordinator)$/i;
+
+function nonEmptyString(value: unknown): string {
+  return typeof value === "string" && value.trim().length > 0 ? value.trim() : "";
 }
 
-function isSubagentSessionStart(
+function asPlainObject(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function getEnvString(env: NodeJS.ProcessEnv, key: string): string {
+  const direct = env[key];
+  if (typeof direct === "string") return direct.trim();
+  if (process.platform === "win32") {
+    const lower = key.toLowerCase();
+    for (const [k, v] of Object.entries(env)) {
+      if (k.toLowerCase() === lower && typeof v === "string") {
+        return v.trim();
+      }
+    }
+  }
+  return "";
+}
+
+function isTruthyEnvFlag(val: string): boolean {
+  const norm = val.toLowerCase();
+  return norm === "1" || norm === "true" || norm === "yes" || norm === "on";
+}
+
+export function isSubagentSessionStart(
   payload: SessionStartPayload | null | undefined,
   env: NodeJS.ProcessEnv = process.env,
 ): boolean {
-  if (env.AGY_SUBAGENT === "1" || env.AGY_FAST_OMIT_GIT === "1") {
-    return true;
-  }
-  if (!payload || typeof payload !== "object") {
-    return false;
-  }
-  if (payload.isSubagent === true || payload.is_subagent === true) {
-    return true;
-  }
   if (
-    hasNonEmptyString(payload.parentConversationId) ||
-    hasNonEmptyString(payload.parent_conversation_id) ||
-    hasNonEmptyString(payload.parentSessionId) ||
-    hasNonEmptyString(payload.parent_session_id)
+    getEnvString(env, "AGY_SUBAGENT") === "1" ||
+    getEnvString(env, "AGY_FAST_OMIT_GIT") === "1" ||
+    Boolean(getEnvString(env, "ANTIGRAVITY_PARENT_CONVERSATION_ID")) ||
+    isTruthyEnvFlag(getEnvString(env, "ANTIGRAVITY_SUBAGENT")) ||
+    isTruthyEnvFlag(getEnvString(env, "ANTIGRAVITY_SWARM_WORKER"))
   ) {
     return true;
   }
-  const sessionType =
-    typeof payload.sessionType === "string"
-      ? payload.sessionType
-      : typeof payload.session_type === "string"
-        ? payload.session_type
-        : "";
-  if (sessionType.trim().toLowerCase() === "subagent") {
-    return true;
+
+  const p = asPlainObject(payload);
+  if (!p) {
+    return false;
   }
-  const agentRole =
-    typeof payload.agentRole === "string"
-      ? payload.agentRole
-      : typeof payload.agent_role === "string"
-        ? payload.agent_role
-        : "";
-  if (agentRole.trim()) {
-    if (agentRole.trim().toLowerCase().includes("subagent")) {
+  const common = asPlainObject(p.common);
+  const meta = asPlainObject(p.metadata);
+  const bags = [p, common, meta].filter((b): b is Record<string, unknown> => b !== null);
+
+  for (const bag of bags) {
+    if (
+      bag.subagent === true ||
+      bag.isSubagent === true ||
+      bag.is_subagent === true ||
+      bag.swarmWorker === true ||
+      bag.isSwarmWorker === true ||
+      bag.is_swarm_worker === true
+    ) {
       return true;
     }
-    for (const [key, val] of Object.entries(payload as Record<string, unknown>)) {
-      if (/^parent(?:[A-Z_]|$)/.test(key) && hasNonEmptyString(val)) {
+    if (
+      nonEmptyString(bag.subagentId) ||
+      nonEmptyString(bag.subagent_id) ||
+      nonEmptyString(bag.parentConversationId) ||
+      nonEmptyString(bag.parent_conversation_id) ||
+      nonEmptyString(bag.parentSessionId) ||
+      nonEmptyString(bag.parent_session_id)
+    ) {
+      return true;
+    }
+    const workerName =
+      nonEmptyString(bag.workerName) ||
+      nonEmptyString(bag.worker_name) ||
+      nonEmptyString(bag.rosterName) ||
+      nonEmptyString(bag.roster_name);
+    if (workerName && !PRIMARY_HOST_AGENT_NAME_RE.test(workerName)) {
+      return true;
+    }
+    const swarmObj = asPlainObject(bag.swarm);
+    if (swarmObj) {
+      if (swarmObj.isWorker === true || swarmObj.is_worker === true) {
+        return true;
+      }
+      const swRole = nonEmptyString(swarmObj.role);
+      if (swRole && !PRIMARY_HOST_AGENT_NAME_RE.test(swRole) && SUBAGENT_ROLE_RE.test(swRole)) {
+        return true;
+      }
+      const swName =
+        nonEmptyString(swarmObj.workerName) ||
+        nonEmptyString(swarmObj.worker_name) ||
+        nonEmptyString(swarmObj.name);
+      if (
+        swName &&
+        !PRIMARY_HOST_AGENT_NAME_RE.test(swName) &&
+        swRole.toLowerCase() !== "coordinator"
+      ) {
+        return true;
+      }
+    }
+    const spec = asPlainObject(bag.subagentSpec ?? bag.subagent_spec);
+    if (spec && Object.keys(spec).length > 0) {
+      return true;
+    }
+    const depth = Number(bag.nestingDepth ?? bag.nesting_depth);
+    if (Number.isFinite(depth) && depth > 0) {
+      return true;
+    }
+  }
+
+  // Detect child sessions whose rootConversationId differs from conversationId
+  const rootId =
+    nonEmptyString(p.rootConversationId) ||
+    nonEmptyString(p.root_conversation_id) ||
+    nonEmptyString(common?.rootConversationId) ||
+    nonEmptyString(common?.root_conversation_id) ||
+    nonEmptyString(meta?.rootConversationId) ||
+    nonEmptyString(meta?.root_conversation_id) ||
+    getEnvString(env, "ANTIGRAVITY_ROOT_CONVERSATION_ID");
+  const convId =
+    nonEmptyString(p.conversationId) ||
+    nonEmptyString(p.conversation_id) ||
+    nonEmptyString(common?.conversationId) ||
+    nonEmptyString(common?.conversation_id) ||
+    nonEmptyString(p.sessionId) ||
+    nonEmptyString(p.session_id) ||
+    getEnvString(env, "ANTIGRAVITY_CONVERSATION_ID");
+  if (rootId && convId && rootId.toLowerCase() !== convId.toLowerCase()) {
+    return true;
+  }
+
+  for (const bag of bags) {
+    const roleCandidates = [
+      bag.role,
+      bag.agentRole,
+      bag.agent_role,
+      bag.agentType,
+      bag.agent_type,
+      bag.agentName,
+      bag.agent_name,
+      bag.swarmRole,
+      bag.swarm_role,
+      bag.sessionType,
+      bag.session_type,
+      bag.sessionKind,
+      bag.session_kind,
+    ];
+    for (const candidate of roleCandidates) {
+      const text = nonEmptyString(candidate);
+      if (!text || PRIMARY_HOST_AGENT_NAME_RE.test(text)) continue;
+      if (text.toLowerCase() === "self" || SUBAGENT_ROLE_RE.test(text)) {
+        return true;
+      }
+    }
+  }
+
+  const agentRole = nonEmptyString(p.agentRole) || nonEmptyString(p.agent_role);
+  if (agentRole) {
+    for (const [key, val] of Object.entries(p)) {
+      if (/^parent(?:[A-Z_]|$)/.test(key) && nonEmptyString(val)) {
         return true;
       }
     }
@@ -106,6 +258,7 @@ function isSubagentSessionStart(
 
 const MAX_STDIN_BYTES = 256 * 1024;
 const MAX_SNAPSHOT_BYTES = 1500;
+const STARTUP_LEDGER_MAX_AGE_MS = 4 * 60 * 60 * 1000; // 4 hours for fresh primary startups
 const LOW_CACHE_MEDIUM_MODEL_RE = /gemini-4-(?:carbon|neon|argon)-medium/i;
 const HEAVY_RESUME_TRANSCRIPT_BYTES = 600 * 1024;
 
@@ -389,16 +542,19 @@ async function main(): Promise<void> {
     }
 
     let ledgerNotice: string | null = null;
-    try {
-      const source =
-        typeof payload.source === "string"
-          ? payload.source.trim().toLowerCase()
-          : "";
-      if (source === "compact" || source === "resume") {
-        ledgerNotice = readFreshLedgerSummary(workspaceDir, { env: process.env });
+    if (!omitGit) {
+      try {
+        if (sessionSource === "compact" || sessionSource === "resume") {
+          ledgerNotice = readFreshLedgerSummary(workspaceDir, { env: process.env });
+        } else if (sessionSource === "" || sessionSource === "startup") {
+          ledgerNotice = readFreshLedgerSummary(workspaceDir, {
+            env: process.env,
+            maxAgeMs: STARTUP_LEDGER_MAX_AGE_MS,
+          });
+        }
+      } catch {
+        // Never block SessionStart on ledger inspection
       }
-    } catch {
-      // Never block SessionStart on ledger inspection
     }
 
     const trailingNotices = [
@@ -441,4 +597,27 @@ async function main(): Promise<void> {
   }
 }
 
-void main();
+function shouldAutoRunMain(): boolean {
+  let selfPath: string;
+  try {
+    selfPath = path.resolve(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+  const base = path.basename(selfPath).toLowerCase();
+  if (base !== "session-start.mjs" && base !== "session-start.ts") {
+    return false;
+  }
+  const entry = process.argv[1];
+  if (!entry) return true; // Loaded via hooks.json `node -e "... import(pathToFileURL(s).href) ..."`
+  try {
+    if (path.resolve(entry) === selfPath) return true;
+    return fsSync.realpathSync(entry) === fsSync.realpathSync(selfPath);
+  } catch {
+    return false;
+  }
+}
+
+if (shouldAutoRunMain()) {
+  void main();
+}
