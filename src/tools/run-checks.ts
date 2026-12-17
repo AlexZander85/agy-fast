@@ -42,10 +42,19 @@ import {
   type MaskedRunnerFailure,
   type PreparedCompactCommandOutput,
 } from "../utils/output-filter.js";
+import {
+  clearUnverifiedWorkspaceEdits,
+  computeWorkspaceFingerprint,
+  hasUnverifiedWorkspaceEdits,
+  isCacheableCheckCommand,
+  lookupCachedPass,
+  recordCachedPass,
+} from "../utils/pass-cache.js";
 import { reserveSpill } from "../utils/spill.js";
 import {
   autoRecordLedgerEvent,
   formatLedgerCheckOutcome,
+  readWorkspaceLedger,
 } from "../utils/state-ledger.js";
 
 export interface CheckCommandSpec {
@@ -81,6 +90,7 @@ interface CheckRunOutcome {
   maskedFailure?: MaskedRunnerFailure;
   skippedByFailFast?: boolean;
   cancelledByFailFast?: boolean;
+  cachedPassAgeSec?: number;
 }
 
 async function mapWithConcurrency<T, R>(
@@ -745,12 +755,49 @@ export async function runChecks(
   const deadline = wallStart + safeBudgetMs;
   const abortController = failFast ? new AbortController() : null;
   const checkEnv = buildNonInteractiveCheckEnv();
+  const cacheableFlags = normalized.map((spec) =>
+    outputMode !== "full" &&
+    isCacheableCheckCommand(spec.command, isStandardTestLintCommand(spec.command)),
+  );
+  const fingerprintByCwd = new Map<string, string | null>();
+  const uniqueCacheableCwds = new Set<string>();
+  for (let i = 0; i < normalized.length; i++) {
+    if (cacheableFlags[i]) uniqueCacheableCwds.add(normalized[i]!.cwd);
+  }
+  if (uniqueCacheableCwds.size > 0) {
+    await Promise.all(
+      [...uniqueCacheableCwds].map(async (dir) => {
+        fingerprintByCwd.set(dir, await computeWorkspaceFingerprint(dir));
+      }),
+    );
+  }
   const outcomes = await mapWithConcurrency<NormalizedCommand, CheckRunOutcome>(
     normalized,
     concurrency,
     async (spec) => {
       if (abortController?.signal.aborted) {
         return { spec, result: null, passed: false, skippedByFailFast: true };
+      }
+      const cacheable = Boolean(cacheableFlags[spec.index]);
+      const fp = cacheable ? (fingerprintByCwd.get(spec.cwd) ?? null) : null;
+      if (cacheable && fp) {
+        const hit = lookupCachedPass(spec.cwd, spec.command, fp);
+        if (hit) {
+          return {
+            spec,
+            result: {
+              stdout: hit.summary,
+              stderr: "",
+              exitCode: 0,
+              signal: null,
+              timedOut: false,
+              truncated: false,
+              durationMs: 0,
+            },
+            passed: true,
+            cachedPassAgeSec: hit.ageSec,
+          };
+        }
       }
       const remainingMs = deadline - performance.now();
       // exec-utils clamps timeouts to >=100ms plus kill grace; avoid starting doomed commands
@@ -778,6 +825,18 @@ export async function runChecks(
           exitCode: result.exitCode,
           outputText: combinedForObserve,
         });
+      }
+      if (passed && cacheable && fp) {
+        const prepared = prepareCompactCommandOutput({
+          stdout: result.stdout,
+          stderr: result.stderr,
+          exitCode: result.exitCode,
+          timedOut: result.timedOut,
+          error: result.error,
+        });
+        const renderedSummary = renderPreparedCompactCommandOutput(prepared, 120).text
+          .replace(/\n+/g, " | ");
+        recordCachedPass(spec.cwd, spec.command, fp, renderedSummary);
       }
       if (!passed && abortController && !abortController.signal.aborted) {
         abortController.abort();
@@ -903,6 +962,13 @@ export async function runChecks(
     outcomes.every(
       (o) => o.passed && !o.skippedByFailFast && !o.cancelledByFailFast,
     );
+  const hadUnverifiedEdits =
+    allPassedCleanly &&
+    (hasUnverifiedWorkspaceEdits(baseCwd) ||
+      (readWorkspaceLedger(baseCwd)?.unverified.length ?? 0) > 0);
+  if (allPassedCleanly) {
+    clearUnverifiedWorkspaceEdits(baseCwd);
+  }
 
   const ledgerVerified: string[] = [];
   for (const outcome of outcomes) {
@@ -1079,8 +1145,15 @@ export async function runChecks(
     compactPassPrepared = [];
     compactFailPrepared = [];
     for (let i = 0; i < outcomes.length; i++) {
-      const { spec, result, passed, maskedFailure, skippedByFailFast, cancelledByFailFast } =
-        outcomes[i]!;
+      const {
+        spec,
+        result,
+        passed,
+        maskedFailure,
+        skippedByFailFast,
+        cancelledByFailFast,
+        cachedPassAgeSec,
+      } = outcomes[i]!;
       if (skippedByFailFast) {
         const compactHeader = `- [SKIPPED] ${spec.name}`;
         const safeCmd = capCmdDisplay(sanitizeOneLineCmd(spec.command), 120, 120);
@@ -1108,6 +1181,19 @@ export async function runChecks(
         continue;
       }
       if (!result) continue;
+      if (passed && cachedPassAgeSec !== undefined) {
+        const compactHeader = `- [CACHED PASS] ${spec.name}`;
+        const safePassCmd = capCmdDisplay(sanitizeOneLineCmd(spec.command), 120, 120);
+        const bodyText = `already passed ${cachedPassAgeSec}s ago (0 files changed since)`;
+        compactPassPrepared.push({
+          index: i,
+          compactHeader,
+          body: bodyText,
+          fullBlock: formatPassEntryBlock(compactHeader, safePassCmd, bodyText),
+          truncated: false,
+        });
+        continue;
+      }
       if (passed) {
         const preparedPass = prepareCompactCommandOutput({
           stdout: result.stdout,
@@ -1762,7 +1848,12 @@ export async function runChecks(
     });
     if (hint && !loopHints.includes(hint)) loopHints.push(hint);
   }
-  const loopHintSuffix = loopHints.length > 0 ? `\n${loopHints[0]!}` : "";
+  const loopHintSuffix =
+    loopHints.length > 0
+      ? `\n${loopHints[0]!}`
+      : hadUnverifiedEdits
+        ? "\n[verified: all edited files checked, 0 failures — ready to deliver]"
+        : "";
 
   const appendLoopHintIfFits = (text: string, charLimit: number, byteLimit: number): string => {
     if (!loopHintSuffix) return text;

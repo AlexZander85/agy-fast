@@ -9,7 +9,20 @@ import {
   withValidationExample,
   type CorruptedItem,
 } from "../utils/arg-validation.js";
+import {
+  computeEditGuardWarnings,
+  type EditedFilePair,
+} from "../utils/edit-guards.js";
 import { computeCompactEditImpact } from "../utils/edit-impact.js";
+import {
+  clearUnverifiedWorkspaceEdits,
+  computeWorkspaceFingerprint,
+  invalidatePassCache,
+  isCacheableCheckCommand,
+  markWorkspaceEdited,
+  recordCachedPass,
+} from "../utils/pass-cache.js";
+import { isStandardTestLintCommand } from "./run-checks.js";
 import { observeCommandForEnvFacts } from "../utils/envfacts.js";
 import { hydrateErrorContext } from "../utils/error-hydrate.js";
 import {
@@ -3351,6 +3364,8 @@ export async function runApplyEdits(
     const modifiedAbsPaths = plans.filter((p) => !p.isNoOp).map((p) => p.absPath);
     if (modifiedAbsPaths.length > 0) {
       recordEditedFilesForLoopHint(baseCwd, modifiedAbsPaths);
+      invalidatePassCache(baseCwd);
+      markWorkspaceEdited(baseCwd);
     }
   }
 
@@ -3413,6 +3428,15 @@ export async function runApplyEdits(
         .filter((p) => !p.isNoOp && !p.created)
         .map((p) => p.relPath)
     : [];
+  const editedGuardPairs: EditedFilePair[] = !input.dryRun
+    ? plans
+        .filter((p) => !p.isNoOp && !p.created && p.originalBuffer !== null)
+        .map((p) => ({
+          relPath: p.relPath,
+          beforeContent: p.originalBuffer!.toString("utf8"),
+          afterContent: p.newContent,
+        }))
+    : [];
 
   // Phase 3: optional inline verify
   if (!input.dryRun && validatedVerify) {
@@ -3455,7 +3479,15 @@ export async function runApplyEdits(
             : `FAIL (${formatExitFailureLabel(res.exitCode, res.signal)})`;
     if (status === "PASS") {
       resetUnverifiedEdits(plans);
+      clearUnverifiedWorkspaceEdits(baseCwd);
+      clearUnverifiedWorkspaceEdits(verifyCwd);
       churnedFiles = [];
+      if (isCacheableCheckCommand(verifySpec.command, isStandardTestLintCommand(verifySpec.command))) {
+        const fp = await computeWorkspaceFingerprint(verifyCwd);
+        if (fp) {
+          recordCachedPass(verifyCwd, verifySpec.command, fp, `verified in ${res.durationMs}ms`);
+        }
+      }
     }
     autoRecordLedgerEvent({
       cwd: baseCwd,
@@ -3689,11 +3721,21 @@ export async function runApplyEdits(
       }
     }
 
-    if (impactCandidatePaths.length > 0) {
+    if (impactCandidatePaths.length > 0 || editedGuardPairs.length > 0) {
       const remainingBytes = DEFAULT_INLINE_MAX_BYTES - spillBytes;
       if (remainingBytes - Buffer.byteLength(finalText, "utf8") > 24) {
-        const impactFooter = await computeCompactEditImpact(baseCwd, impactCandidatePaths);
+        const [impactFooter, guardWarnings] = await Promise.all([
+          impactCandidatePaths.length > 0
+            ? computeCompactEditImpact(baseCwd, impactCandidatePaths)
+            : Promise.resolve(null),
+          editedGuardPairs.length > 0
+            ? computeEditGuardWarnings(baseCwd, editedGuardPairs, writtenRelPaths)
+            : Promise.resolve([] as string[]),
+        ]);
         finalText = appendEditImpactFooter(finalText, impactFooter, remainingBytes);
+        for (const warn of guardWarnings) {
+          finalText = appendEditImpactFooter(finalText, warn, remainingBytes);
+        }
       }
     }
     return {
@@ -3713,10 +3755,25 @@ export async function runApplyEdits(
   const churnHint = input.dryRun ? "" : formatChurnHint(churnedFiles);
   const appliedWithChurn = churnHint ? `${appliedFull}\n${churnHint}` : appliedFull;
   const appliedBytes = Buffer.byteLength(appliedWithChurn, "utf8");
-  const impactFooter =
-    impactCandidatePaths.length > 0 && appliedBytes <= DEFAULT_INLINE_MAX_BYTES - 24
-      ? await computeCompactEditImpact(baseCwd, impactCandidatePaths)
-      : null;
+  const canAppendFooters = appliedBytes <= DEFAULT_INLINE_MAX_BYTES - 24;
+  const [impactFooter, guardWarnings] = canAppendFooters
+    ? await Promise.all([
+        impactCandidatePaths.length > 0
+          ? computeCompactEditImpact(baseCwd, impactCandidatePaths)
+          : Promise.resolve(null),
+        editedGuardPairs.length > 0
+          ? computeEditGuardWarnings(baseCwd, editedGuardPairs, writtenRelPaths)
+          : Promise.resolve([] as string[]),
+      ])
+    : [null, [] as string[]];
+
+  const appendImpactAndGuards = (text: string): string => {
+    let out = appendEditImpactFooter(text, impactFooter, DEFAULT_INLINE_MAX_BYTES);
+    for (const warn of guardWarnings) {
+      out = appendEditImpactFooter(out, warn, DEFAULT_INLINE_MAX_BYTES);
+    }
+    return out;
+  };
 
   if (includeDiff) {
     const diffBlocks = plans
@@ -3727,11 +3784,7 @@ export async function runApplyEdits(
       const packedDiff = packCompactDiffsWithinBudget(diffBlocks, remaining);
       if (packedDiff) {
         return {
-          text: appendEditImpactFooter(
-            `${appliedWithChurn}\n\n${packedDiff}`,
-            impactFooter,
-            DEFAULT_INLINE_MAX_BYTES,
-          ),
+          text: appendImpactAndGuards(`${appliedWithChurn}\n\n${packedDiff}`),
           isError: false,
         };
       }
@@ -3742,7 +3795,7 @@ export async function runApplyEdits(
   return {
     text:
       baseOutput === appliedWithChurn
-        ? appendEditImpactFooter(baseOutput, impactFooter, DEFAULT_INLINE_MAX_BYTES)
+        ? appendImpactAndGuards(baseOutput)
         : baseOutput,
     isError: false,
   };
