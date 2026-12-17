@@ -131,15 +131,15 @@ export const isBareIdentifier = (pattern: string): boolean => BARE_IDENTIFIER_RE
 
 /**
  * Bubbles files/lines matching symbol definition patterns to the front of a
- * plain `type: "text"` match list while preserving every exact matched line
- * and keeping every file entry unique.
+ * plain `type: "text"` match list (for 1..N files) while preserving every
+ * exact matched line and keeping every file entry unique.
  */
 export function bubbleDefinitionMatches<T extends SmartFileMatches>(
   files: T[],
   pattern: string,
   caseSensitive = true,
 ): T[] {
-  if (files.length < 3) return files;
+  if (files.length === 0) return files;
   const classify = createSymbolClassifier(pattern, caseSensitive);
   const defFiles: T[] = [];
   const otherFiles: T[] = [];

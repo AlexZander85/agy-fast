@@ -4392,7 +4392,7 @@ async function executeSingleQuery(
         isBareIdentifier(query.pattern) &&
         effectiveContextLines === 0 &&
         !query.multiline &&
-        sortedFiles.length >= 3
+        sortedFiles.length >= 1
           ? bubbleDefinitionMatches(sortedFiles, query.pattern, effectiveCaseSensitive)
           : sortedFiles;
       await annotateMatchedFilesWithHints(orderedFiles, baseCwd, budget);

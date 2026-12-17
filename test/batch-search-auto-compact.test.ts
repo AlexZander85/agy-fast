@@ -266,7 +266,7 @@ describe("batch_search auto-compact, bare-identifier bubbling, and size/symbol h
       });
       assert.ok(nonIdentRes.text.indexOf("a_caller.ts") < nonIdentRes.text.indexOf("z_billing.ts"));
 
-      // Guard 4: < 3 matched files must NOT reorder
+      // Guard 4: 2 matched files also bubble definitions first for bare-identifier text queries
       const twoDir = path.join(tmpDir, "two-files");
       await fs.mkdir(twoDir, { recursive: true });
       await fs.writeFile(path.join(twoDir, "a_use.ts"), "const x = onlyTwoFilesSym(1);\n", "utf8");
@@ -275,7 +275,7 @@ describe("batch_search auto-compact, bare-identifier bubbling, and size/symbol h
         cwd: twoDir,
         queries: [{ type: "text", pattern: "onlyTwoFilesSym" }],
       });
-      assert.ok(twoRes.text.indexOf("a_use.ts") < twoRes.text.indexOf("z_def.ts"));
+      assert.ok(twoRes.text.indexOf("z_def.ts") < twoRes.text.indexOf("a_use.ts"));
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }

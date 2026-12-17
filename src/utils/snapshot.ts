@@ -4,10 +4,15 @@ import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { formatEnvFactsSnapshotLine } from "./envfacts.js";
 import { execBinaryAsync, withNonInteractiveGitEnv } from "./exec-utils.js";
-import { DEFAULT_IGNORE_DIRS } from "./fs-utils.js";
+import { DEFAULT_IGNORE_DIRS, type WalkDirEntry } from "./fs-utils.js";
 import { detectGitLayout, type GitLayout } from "./git-layout.js";
 import { isGitignored, parseGitignoreRules, type GitignoreRule } from "./gitignore.js";
+import {
+  computeImportPageRank,
+  getOrBuildWorkspaceImportGraph,
+} from "./module-graph.js";
 import { sliceSafeChars, sliceUtf8Bytes, truncateWithByteNotice } from "./output-filter.js";
+import { isDocsFilePath, isTestFilePath } from "./smart-search.js";
 
 function parseSnapshotJsonc(raw: string): Record<string, unknown> | null {
   let out = "";
@@ -2098,6 +2103,101 @@ async function getInfraSummary(
   return count > 0 ? line : null;
 }
 
+const SNAPSHOT_HUBS_TIMEOUT_MS = 250;
+const SNAPSHOT_HUBS_MAX_FILES = 3_000;
+const SNAPSHOT_HUBS_MAX_BYTES = 140;
+const SNAPSHOT_HUBS_DISABLED = new Set(["0", "false", "off", "no"]);
+
+function isSnapshotHubsEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  let raw = env.AGY_FAST_SNAPSHOT_HUBS;
+  if (raw === undefined && process.platform === "win32") {
+    for (const [k, v] of Object.entries(env)) {
+      if (k.toLowerCase() === "agy_fast_snapshot_hubs") {
+        raw = v;
+        break;
+      }
+    }
+  }
+  if (!raw) return true;
+  return !SNAPSHOT_HUBS_DISABLED.has(raw.trim().toLowerCase());
+}
+
+/**
+ * Computes a compact 1-line `Hubs:` summary (top-5 PageRank architectural entrypoints)
+ * strictly bounded to <= 250ms and <= 140 UTF-8 bytes. Fail-open (returns `null`) on
+ * timeout, $HOME/root, non-code repos, or < 2 import edges.
+ */
+export async function getTopHubsSummary(
+  workspaceDir: string,
+  isHomeRoot: boolean,
+  deadlineMs: number,
+  env: NodeJS.ProcessEnv = process.env,
+  dirCache?: Map<string, Promise<WalkDirEntry[] | null>>,
+): Promise<string | null> {
+  if (isHomeRoot || !workspaceDir || !isSnapshotHubsEnabled(env)) return null;
+  const remaining = Math.floor(deadlineMs - performance.now());
+  const budgetMs = Math.min(SNAPSHOT_HUBS_TIMEOUT_MS, remaining);
+  if (budgetMs < 30) return null;
+
+  const hubsDeadline = performance.now() + budgetMs;
+  const resolvedWs = path.resolve(workspaceDir);
+  const graphRes = await raceWithDeadline(
+    getOrBuildWorkspaceImportGraph(resolvedWs, resolvedWs, {
+      timeoutMs: Math.max(25, budgetMs - 20),
+      maxFiles: SNAPSHOT_HUBS_MAX_FILES,
+      ...(dirCache ? { dirCache } : {}),
+    }).catch(() => null),
+    hubsDeadline,
+  );
+  if (!graphRes.ok || !graphRes.value) return null;
+  const graph = graphRes.value;
+  if (graph.files.length < 3) return null;
+
+  let totalEdges = 0;
+  for (const outs of graph.outEdges.values()) totalEdges += outs.length;
+  if (totalEdges < 2) return null;
+
+  const prScores = computeImportPageRank(graph, {
+    iterations: 12,
+    damping: 0.85,
+    excludeTests: true,
+    isTestFile: isTestFilePath,
+  });
+
+  const ranked = graph.files
+    .filter((f) => !isTestFilePath(f) && !isDocsFilePath(f) && (graph.inEdges.get(f)?.length ?? 0) > 0)
+    .map((file) => ({
+      file,
+      pr: prScores.get(file) ?? 0,
+      inDeg: graph.inEdges.get(file)?.length ?? 0,
+    }))
+    .sort((a, b) => b.pr - a.pr || b.inDeg - a.inDeg || (a.file < b.file ? -1 : a.file > b.file ? 1 : 0))
+    .slice(0, 5);
+
+  if (ranked.length === 0) return null;
+
+  const prefix = "Hubs: ";
+  const chosen: string[] = [];
+  let usedBytes = Buffer.byteLength(prefix, "utf8");
+  for (const item of ranked) {
+    const sep = chosen.length > 0 ? ", " : "";
+    const addBytes = Buffer.byteLength(sep + item.file, "utf8");
+    if (usedBytes + addBytes <= SNAPSHOT_HUBS_MAX_BYTES) {
+      chosen.push(item.file);
+      usedBytes += addBytes;
+    } else if (chosen.length === 0) {
+      const avail = SNAPSHOT_HUBS_MAX_BYTES - usedBytes - 3;
+      if (avail >= 8) {
+        chosen.push(`...${item.file.slice(-avail)}`);
+      }
+      break;
+    } else {
+      break;
+    }
+  }
+  return chosen.length > 0 ? `${prefix}${chosen.join(", ")}` : null;
+}
+
 export async function buildWorkspaceSnapshot(
   workspaceDir: string,
   options: SnapshotOptions = {},
@@ -2200,7 +2300,33 @@ export async function buildWorkspaceSnapshot(
     return promise;
   };
 
-  const [gitSummary, treeAndRules, projectAndEnv, infraSummary] = await Promise.all([
+  const toWalkEntries = (entries: readonly Dirent[]): WalkDirEntry[] =>
+    entries.map((d) => ({
+      name: d.name,
+      isDirectory: d.isDirectory(),
+      isFile: d.isFile(),
+      isSymbolicLink: d.isSymbolicLink(),
+    }));
+  const resolvedWs = path.resolve(workspaceDir);
+  const sharedDirCache = new Map<string, Promise<WalkDirEntry[] | null>>();
+  if (!isHomeRoot && topRes.ok) {
+    sharedDirCache.set(resolvedWs, Promise.resolve(toWalkEntries(topRes.value)));
+    for (const d of topRes.value) {
+      if (
+        d.isDirectory() &&
+        !shouldSkipSnapshotEntry(d.name, true, false, isHomeRoot) &&
+        !(rootIgnoreRules.length > 0 && isGitignored(d.name, true, rootIgnoreRules))
+      ) {
+        const subAbs = path.join(resolvedWs, d.name);
+        sharedDirCache.set(
+          subAbs,
+          readTopSubdir(d.name).then((r) => (r.ok ? toWalkEntries(r.value) : null)),
+        );
+      }
+    }
+  }
+
+  const [gitSummary, treeAndRules, projectAndEnv, infraSummary, hubsSummary] = await Promise.all([
     gitPromise,
     getTwoLevelTree(workspaceDir, topRes, isHomeRoot, readTopSubdir, scanDeadline, rootIgnoreRules),
     getProjectAndEnvSummary(
@@ -2213,6 +2339,7 @@ export async function buildWorkspaceSnapshot(
       rootIgnoreRules,
     ),
     getInfraSummary(workspaceDir, topRes, isHomeRoot, scanDeadline),
+    getTopHubsSummary(workspaceDir, isHomeRoot, scanDeadline, process.env, sharedDirCache),
   ]);
   const { treeSummary, rulesSummary } = treeAndRules;
   const { projectSummary, envSummary, workspacesSummary } = projectAndEnv;
@@ -2229,6 +2356,7 @@ export async function buildWorkspaceSnapshot(
     infraSummary,
     rulesSummary,
     cmdHintsSummary,
+    hubsSummary,
     treeSummary,
     gitSummary,
   ].filter((s): s is string => Boolean(s));
@@ -2261,6 +2389,7 @@ export async function buildWorkspaceSnapshot(
     (infraSummary ? 1 : 0) +
     (rulesSummary ? 1 : 0) +
     (cmdHintsSummary ? 1 : 0) +
+    (hubsSummary ? 1 : 0) +
     (treeSummary ? 1 : 0) +
     (gitSummary ? 1 : 0);
   const availableForBodies = remainingAfterHeader - nonEmptyCount; // reserve \n separators
@@ -2271,6 +2400,7 @@ export async function buildWorkspaceSnapshot(
   let infraPart = "";
   let rulesPart = "";
   let cmdHintsPart = "";
+  let hubsPart = "";
   let treePart = "";
   let gitPart = "";
   let budgetLeft = availableForBodies;
@@ -2334,6 +2464,15 @@ export async function buildWorkspaceSnapshot(
     }
   }
 
+  if (hubsSummary && budgetLeft > 0) {
+    const hubsBytes = Buffer.byteLength(hubsSummary, "utf8");
+    const minTreeReserve = treeSummary ? 64 : 0;
+    if (hubsBytes + minTreeReserve <= budgetLeft) {
+      hubsPart = hubsSummary;
+      budgetLeft -= hubsBytes;
+    }
+  }
+
   if (treeSummary && budgetLeft > 0) {
     const gitReserve = gitSummary
       ? Math.min(340, Math.floor(budgetLeft * 0.35))
@@ -2354,7 +2493,7 @@ export async function buildWorkspaceSnapshot(
     budgetLeft -= Buffer.byteLength(gitPart, "utf8");
   }
 
-  let assembled = [header, projectPart, envPart, workspacesPart, infraPart, rulesPart, cmdHintsPart, treePart, gitPart]
+  let assembled = [header, projectPart, envPart, workspacesPart, infraPart, rulesPart, cmdHintsPart, hubsPart, treePart, gitPart]
     .filter(Boolean)
     .join("\n");
   if (assembled.length > maxChars) {
